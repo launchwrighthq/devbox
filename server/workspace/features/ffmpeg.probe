@@ -1,0 +1,11 @@
+# The pin is the whole point of this feature, so the probe is a version token
+# rather than a bare name: `ffmpeg` alone reports green on any build, which is
+# how an image drifts a major version while its check keeps passing.
+#
+# ${DEVBOX_FFMPEG_VERSION} is substituted by devbox-image-check from the
+# deployment's own config, and an unset value is a refusal there for the same
+# reason the build argument refuses one here.
+ffmpeg=${DEVBOX_FFMPEG_VERSION}
+# ffprobe ships in the same package and is a separate binary that a media suite
+# calls directly, so a half-installed package is caught rather than assumed.
+ffprobe

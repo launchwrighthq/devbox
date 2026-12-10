@@ -1,0 +1,4 @@
+# A path token, not a name. This feature installs DATA and no program at all, so
+# `command -v iso-codes` would fail on a perfectly correct image; the directory
+# the test reads is the only thing worth asserting.
+/usr/share/iso-codes

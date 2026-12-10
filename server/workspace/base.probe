@@ -1,0 +1,69 @@
+# What Dockerfile.base must have produced, in the DEVBOX_REQUIRES token format.
+# devbox-image-check reads this file BEFORE any
+# feature's probes and never skips it.
+#
+# The base has a probe file at all because nothing else could ever check it. A
+# feature list names features, so socat and the dev user, which are base rather
+# than a feature, would be verified by nobody: an image missing socat fails at
+# the runner's 127.0.0.1:5435 forwarder, minutes into a gate, with an error
+# about a database connection.
+#
+# A line whose first non-blank character is # is a comment, and a comment sits on
+# its own line: a token never carries one, because # is outside the character set
+# a token may use.
+#
+# Five of the base's seven packages. ca-certificates and build-essential carry
+# no token because they cannot fail on their own: all seven names sit on ONE
+# apt-get install line, so a package that does not land stops the build and the
+# image never exists to be probed. These five catch the other failure instead,
+# an image built somewhere else and tagged as this one, where the layer this
+# file describes never ran at all.
+socat
+rsync
+git
+curl
+sudo
+# procps, for `pgrep`. devbox-runner guards its socat forwarder with
+# `docker exec <c> pgrep -f 'socat TCP-LISTEN:5435'`, so an image without it
+# makes that guard exit 127 on EVERY ensure-workspace and the runner starts a
+# second socat every run. The duplicate loses the bind and dies, so the waste is
+# invisible and the forwarder keeps working: a silent per-run failure that no
+# other probe here can see. MEASURED on live workspaces built from an image that
+# had dropped it. procps arrived with openssh-server, which
+# the base removed as unused, and nothing named it in its own right until now.
+pgrep
+# jq, which agent hooks read their JSON payload with. MEASURED: without it a
+# project's hook failed open and its gate went red on its hook tests.
+jq
+# strace, which the step runner traces a step command with. Without it every
+# step runs untraced, the gate stays green, and a step with no inputs= hashes
+# every synced file, so a Markdown edit runs it in full: a silent loss that no
+# gate result shows.
+strace
+# nftables and iproute2. Both binaries were missing from a workspace, so a test
+# that called them could not pass in a remote gate while it passed on a laptop.
+# `command -v` proves each binary is on PATH; the token format has no form that
+# runs an arbitrary flag such as `ip -V`.
+nft
+ip
+# The program the base's own CMD runs. An image that builds without it still
+# passes every other probe here and then fails at `docker run`, so the container
+# never comes up and the runner has nothing to exec into: the one failure a probe
+# set that skips the entry point cannot report. bash is the exec transport as
+# well, since the runner and the client both send `docker exec ... bash -c`, and
+# it is the dev user's login shell.
+bash
+# The dev user, by the two paths the useradd RUN made. `command -v dev` would
+# find nothing on a correct image: the user is not a program, and the token
+# format has no fourth form for a user.
+#
+# It needs none. The format's three forms describe an image, and a project's
+# DEVBOX_REQUIRES uses the same three; a form only this file could ever write
+# would split the one resolver in two, which is the drift this manifest exists to
+# remove. What proves the user here is what useradd left behind. /home/dev is the
+# home it created, and the thing every `docker exec -u dev` has to land in.
+/home/dev
+# /etc/sudoers.d/dev is the last write in that same `&&` chain, so its presence
+# means the whole chain ran, and it is the passwordless sudo a gate needs when it
+# installs a package mid-run with no tty to type a password into.
+/etc/sudoers.d/dev

@@ -1,0 +1,11 @@
+node
+# npm has its own line because a node with no npm still answers `node --version`
+# happily, and every project's install step is an npm command rather than a
+# node one.
+#
+# PINNED to the major, because a bare `npm` reports green on any build at all:
+# that is how this image sat on npm 10 while a project's lockfile needed 11. The
+# trailing dot is what keeps it a MAJOR pin, so 11.6 and a future 11.20 both
+# pass. The comparison is a substring of `npm --version`, whose entire output is
+# the version, so "11." matches no 10.x npm has ever shipped.
+npm=11.

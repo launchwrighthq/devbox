@@ -1,0 +1,10 @@
+# Version tokens, so the check reads the major back from each binary: a link
+# left pointing at another major, or a PATH that finds another initdb first,
+# fails here rather than in a test that needs 18. `initdb --version` prints
+# "initdb (PostgreSQL) 18.<minor> (Debian ...)".
+initdb=18.
+pg_ctl=18.
+# The server itself, which pg_ctl starts from the directory it lives in. The
+# links cover the two names a project requires, and this path proves the
+# binary they lead to landed.
+/usr/lib/postgresql/18/bin/postgres

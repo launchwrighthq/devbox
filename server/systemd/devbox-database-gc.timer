@@ -1,0 +1,39 @@
+# When devbox-database-gc.service runs. A collector nobody runs is a leak.
+#
+# Every six hours, which is four times what devbox-volume-gc.timer does, and the
+# difference is the accumulation rate rather than a preference. MEASURED:
+# databases appeared a few each minute while gates ran, and came back within
+# hours of a hand sweep, where volume orphans build up over days.
+#
+# There is no age floor to wait out either, and that is the other half. A volume
+# is briefly orphaned while its container starts, so that collector holds a 48
+# hour window open and a shorter period would find nothing new. These databases
+# have no such window: a gate holds a POOL GRANT while it runs, the verb skips
+# every workspace holding one, and the moment a gate ends its scratch is dead.
+# So a pass finds work every time, and waiting only lets the catalog grow.
+#
+# Not more often than six hours, because the cost this collects is the catalog
+# every CREATE DATABASE pays, and that cost rises with the COUNT rather than
+# with age. Six hours of leak is a small fraction of the count that made a
+# catalog query time out.
+#
+# MONOTONIC, on devbox-volume-gc.timer's reasoning: the work is idempotent, it
+# does not care what time of day it is, and OnBootSec keeps a box that reboots
+# often from ever going uncollected.
+#
+# The hour after boot, not the minute: a devbox that has just come up is
+# restoring containers, and the pass would rather see the settled picture than
+# race it. The grant check makes that correctness rather than politeness, but a
+# pass that finds the answer first is cheaper than one that skips half its work.
+#
+# No Unit= line: a timer activates the service of its own name, and naming it
+# here would be a second place for that pairing to be wrong.
+[Unit]
+Description=devbox: collect per-run databases four times a day
+
+[Timer]
+OnBootSec=1h
+OnUnitActiveSec=6h
+
+[Install]
+WantedBy=timers.target

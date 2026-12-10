@@ -1,0 +1,10 @@
+# The server devbox-runner starts in every workspace built from an image that
+# carries this feature. Without it the runner's guard finds no binary, starts
+# nothing, and the gate meets a refused connection on 127.0.0.1:6379 minutes in,
+# which is the shape of failure DEVBOX_REQUIRES exists to move to the front.
+redis-server
+# redis-cli comes from redis-tools, a SECOND package that redis-server depends
+# on, so it is not covered by the rule base.probe states: names that share one
+# apt-get line cannot fail on their own, and these two do not share one. It is
+# also the only way to ask a workspace's Redis anything by hand.
+redis-cli

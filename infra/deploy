@@ -1,0 +1,990 @@
+#!/bin/bash
+# The operator CLI of devbox: create a deployment directory, deploy its targets,
+# push its CI secrets, write a consumer's .devbox.env, build the Hetzner
+# snapshot, and take one host out of service and back.
+#
+# devbox holds code and no state. Every command but init reads the deployment
+# directory DEVBOX_DEPLOY_DIR names: targets/<name>.env, .env.production and
+# hetzner/snapshot.env. The ./deploy wrapper that init writes there sets it, and
+# runs this file from the devbox commit the directory pins.
+#
+# A deploy runs every target at once, and these steps for each one, in this
+# order, and every step is idempotent:
+#
+#   1. read targets/<name>.env and .env.production
+#   2. prove `ssh -o BatchMode=yes <host> true` with the operator's key
+#   3. run infra/bootstrap.sh on the host: fail2ban, and the firewall when
+#      DEVBOX_FIREWALL=1, both on the ssh port that `ssh -G` resolves
+#   4. run deploy.sh --config targets/<name>.env, with --dry-run and --yes
+#      passed through. server/install.sh creates the gate account there.
+#   5. set the gate password of devbox-gate, which install.sh leaves locked.
+#      It runs after deploy.sh, because the account does not exist before
+#      install.sh.
+#   6. write DEVBOX_ALERT_URL to /etc/devbox/alert-url, mode 0600
+#   7. print the two .devbox.env lines for the target: its address, and the
+#      pin of its ed25519 host key, read over the operator's root ssh
+#
+# The gate password and the alert URL are secrets. Each crosses to the host on
+# the stdin of a remote command whose text is a constant, so neither reaches an
+# argv on either machine (AGENTS.md, "Secrets never travel in an argv"). Neither
+# is printed, and neither is exported to deploy.sh.
+#
+# Exit codes: 0 every target is done, 2 a refusal before any target ran. With
+# targets, the first non-zero code a target gave: 1 a step failed on the host,
+# 2 the target's file was refused, 3 the host did not answer, 4 deploy.sh needs
+# --yes. Every failed target is named at the end. drain, undrain, drain-status
+# and restart take one target and add 5: the host did not go idle within
+# restart's --timeout.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: infra/deploy init <dir>
+       infra/deploy <target>... | --all  [--dry-run] [--yes]
+       infra/deploy secrets [--dry-run]
+       infra/deploy client-env <consumer checkout> [--targets a,b] [--rent runpod,hetzner]
+       infra/deploy hetzner-snapshot [--dry-run]
+       infra/deploy drain <target> [--reason <text>]
+       infra/deploy undrain <target>
+       infra/deploy drain-status <target>
+       infra/deploy restart <target> [--timeout <seconds>] [--yes]
+
+  init <dir>   write a new deployment directory from infra/template/: the
+               ./deploy wrapper, DEVBOX_VERSION (the tag of VERSION and the
+               sha of this checkout), .env.example, .env.production
+               with a new gate password at mode 0600, an example target, the
+               Hetzner snapshot config and the CI workflow. Refuses a
+               directory that exists and is not empty, and a checkout with
+               uncommitted changes to tracked files.
+  <target>     a name in targets/, such as lan1 for targets/lan1.env
+  --all        every targets/*.env, one after another
+  --dry-run    change nothing on a host: passed to deploy.sh, and the steps of
+               this file that write print what they would do
+  --yes        passed to deploy.sh: carry out a run that changes the image
+  secrets      push every key of .env.production that has a value to the
+               production environment secrets of the GitHub repository that
+               the deployment directory's git origin names
+  client-env   write or update a consumer checkout's .devbox.env from the
+               targets and the gate password
+  hetzner-snapshot
+               build the snapshot that rented Hetzner servers start from:
+               a throwaway server, bootstrap.sh and deploy.sh on it, a
+               snapshot labelled devbox=workspace, and the older ones deleted.
+               --dry-run lists what it would do and changes nothing.
+  drain        take the target's host out of service: running gates go on,
+               no new gate starts there, and a reboot keeps the drain.
+               --reason is words of letters, digits and . _ : / + -
+  undrain      put the host back into service
+  drain-status whether the host is drained, since when and why, its health
+               line, and the gates that run and wait there
+  restart      drain, wait until no gate runs (--timeout, default 8100 s),
+               reboot, wait for ssh and a fresh health line, undrain, and
+               confirm the health line reads ok. A host drained before keeps
+               its drain. Without --yes it reads the host's state, prints
+               the plan, changes nothing and exits 4.
+
+Every command but init runs in the deployment directory that DEVBOX_DEPLOY_DIR
+names. ./deploy in that directory sets it.
+
+exit: 0 done, 1 a step failed on a host, 2 a refusal, 3 a host did not answer,
+      4 deploy.sh or restart needs --yes, 5 restart: the host did not go idle
+      within --timeout, and it stays drained
+EOF
+}
+
+# This file sits at depth 2, as every client and server executable does, and
+# resolves the checkout with readlink -f for the reason deploy.sh gives: one
+# reached through a symlink must still find the checkout that holds deploy.sh.
+ROOT="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+BOOTSTRAP="$ROOT/infra/bootstrap.sh"
+DEPLOY="$ROOT/deploy.sh"
+TEMPLATE="$ROOT/infra/template"
+GATE_USER=devbox-gate
+
+die() { local rc="$1"; shift; echo "infra/deploy: $*" >&2; exit "$rc"; }
+step() { printf '==> %s\n' "$*"; }
+say()  { printf '    %s\n' "$*"; }
+
+# The deployment directory reader, the target file reader and the
+# .env.production reader, shared with infra/ci-ssh, infra/github-secrets.sh and
+# infra/devbox-env.
+# shellcheck source=infra/read.sh
+source "$ROOT/infra/read.sh"
+
+# ── init ─────────────────────────────────────────────────────────────────────
+#
+# The plain file takes the master's headers and keys in the master's order, and
+# nothing else: no top block and no key comment (the env layout rule). The
+# password is the recipe install.sh uses for /etc/devbox/pgpassword, with 48
+# bytes instead of 24. 24 bytes are 32 base64 characters BEFORE `tr` removes / +
+# and =, so about one value in eight would come out under the 32 that a deploy
+# demands.
+write_env_file() {
+  local master="$1" file="$2" pw="" line header=1 first=1
+  [ -r "$master" ] || die 2 "no $master to write $file from"
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    die 2 "$file exists, and init never overwrites it. To rotate the gate password, write a new value in it and run ./deploy --all (infra/README.md)."
+  fi
+  while [ "${#pw}" -lt 32 ]; do
+    pw="$(head -c 48 /dev/urandom | base64 | tr -d '/+=\n')"
+  done
+  # noclobber makes the redirection fail when a file appeared since the check
+  # above, and umask 077 creates it at 0600, so the value is never on disk at a
+  # wider mode, not even for a moment.
+  (
+    umask 077
+    set -o noclobber
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ "$header" = 1 ]; then
+        [ -n "$line" ] || header=0
+        continue
+      fi
+      case "$line" in
+        "") first=1; printf '\n' ;;
+        "#"*) [ "$first" = 0 ] || printf '%s\n' "$line"; first=0 ;;
+        DEVBOX_GATE_PASSWORD=*) first=0; printf 'DEVBOX_GATE_PASSWORD=%s\n' "$pw" ;;
+        *=*) first=0; printf '%s=\n' "${line%%=*}" ;;
+      esac
+    done <"$master" >"$file"
+  ) || die 2 "could not write $file"
+  chmod 0600 "$file"
+  say "wrote $file, mode 0600, with a new gate password of ${#pw} characters"
+}
+
+# A deployment directory pins the devbox commit it was made from, as its tag
+# and its sha, so the ./deploy it runs later is the code that wrote it until a
+# reviewed change of DEVBOX_VERSION moves it. The wrapper refuses a checkout at
+# any other sha, because a tag moves when a ruleset is removed. The sha is
+# HEAD of this checkout, so a checkout with uncommitted tracked changes is
+# refused: its HEAD would not describe the code that ran.
+init_dir() {
+  local dir="$1" version sha top
+  [ -d "$TEMPLATE" ] || die 2 "this checkout has no $TEMPLATE"
+  version="$(tr -d '[:space:]' <"$ROOT/VERSION")" || die 2 "cannot read $ROOT/VERSION"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 2 "$ROOT/VERSION holds '$version', not a version such as 1.0.0"
+  # A devbox copied into another repository would pin that repository's HEAD.
+  top="$(git -C "$ROOT" rev-parse --show-toplevel 2>&1)" || die 2 "$ROOT is not a Git checkout, so init has no commit to pin: $top"
+  [ "$(cd "$top" && pwd -P)" = "$(cd "$ROOT" && pwd -P)" ] \
+    || die 2 "$ROOT is not the root of its Git checkout $top, so init has no commit to pin"
+  sha="$(git -C "$ROOT" rev-parse --verify HEAD)" || die 2 "$ROOT has no commit to pin"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die 2 "HEAD of $ROOT is '$sha', not a 40-hex sha"
+  git -C "$ROOT" diff --quiet HEAD -- \
+    || die 2 "$ROOT has uncommitted changes to tracked files, so its HEAD $sha does not describe this code. Commit or discard them, then run init again."
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then die 2 "$dir exists and is not a directory"; fi
+    [ -z "$(ls -A "$dir")" ] || die 2 "$dir exists and is not empty. init writes a new deployment directory, and never writes into an existing one."
+  fi
+  mkdir -p "$dir" || die 2 "cannot create $dir"
+  dir="$(cd "$dir" && pwd -P)"
+  step "init: $dir"
+  cp -R "$TEMPLATE/." "$dir/" || die 1 "copying $TEMPLATE into $dir failed"
+  chmod 0755 "$dir/deploy"
+  printf 'v%s %s\n' "$version" "$sha" >"$dir/DEVBOX_VERSION"
+  say "wrote DEVBOX_VERSION: v$version $sha"
+  write_env_file "$dir/.env.example" "$dir/.env.production"
+  step "next, in $dir"
+  say "fill the empty keys of .env.production: .env.example names each one"
+  say "copy targets/example.env.example to targets/<name>.env for each host, and set DEVBOX_DEPLOY_HOST"
+  say "run ./deploy <name> --dry-run, then ./deploy <name> --yes"
+}
+
+# ── one host out of service, and back ────────────────────────────────────────
+#
+# MEASURED: an operator had to restart shared hosts. No setting stopped new
+# gates, so the operator waited for an idle moment and raced the next grant, and a restart
+# that lost the race would kill a running gate. `drain`, `undrain` and
+# `drain-status` run `devbox-runner drain` on the target's host over the
+# operator's root ssh, and `restart` runs the whole sequence
+# (docs/specs/2026-11-21-host-drain-design.md, section 6).
+#
+# Every remote command is a constant from a quoted heredoc, and a value
+# crosses on stdin, as the gate password does above: the reason and the
+# seconds never reach the remote command's text, so the remote shell has
+# nothing to expand. bash -c reads them with `read`, and `read -a` splits the
+# reason into words with no glob expansion.
+#
+# Exit codes: 0 done, 1 a step failed on the host, 2 a refusal, 3 the host did
+# not answer, 4 restart needs --yes, 5 the host did not go idle within
+# --timeout and stays drained.
+read -r -d '' REMOTE_DRAIN_ON <<'REMOTE' || true
+bash -c 'IFS= read -r reason || true; read -r -a words <<<"$reason"; exec devbox-runner drain on ${words[@]+"${words[@]}"}'
+REMOTE
+read -r -d '' REMOTE_DRAIN_WAIT <<'REMOTE' || true
+bash -c 'IFS= read -r seconds || true; exec devbox-runner drain wait "$seconds"'
+REMOTE
+# The host's clock and the first line of the watchdog's health record, on one
+# line: `<now> <epoch> <state> [<reason>]`, or `<now> ` with no record.
+read -r -d '' REMOTE_HEALTH <<'REMOTE' || true
+now=$(date +%s); line=$(head -n1 /run/devbox/health 2>/dev/null || true); printf '%s %s\n' "$now" "$line"
+REMOTE
+
+# How long restart waits for the host to go idle when --timeout is not given:
+# the default DEVBOX_GATE_MAX_SECONDS, 7200, past which the watchdog stops a
+# gate, plus the default DEVBOX_HOLD_PREP_SECONDS, 900, the most a grant may
+# prepare before its gate starts. A gate that started just before the drain
+# then ends, or is stopped, inside the wait. A project may set its own limit up
+# to 14400, and such a gate needs a longer --timeout.
+RESTART_IDLE_SECONDS=8100
+# How long restart waits for ssh to answer after the reboot. A server whose
+# firmware tests its memory and its disk controller takes minutes before its
+# kernel starts.
+RESTART_BOOT_SECONDS=900
+# How long restart waits for a fresh health line, and then for `ok`. The
+# watchdog writes its first line after docker and Postgres start, and
+# server/install.sh gives a restarted watchdog 45 s for it.
+RESTART_HEALTH_SECONDS=300
+# The age past which a client reads a health line as a watchdog that does not
+# run: DEVBOX_HEALTH_STALE_SECONDS in client/libexec/devbox-targets, the 90
+# server/install.sh checks too.
+RESTART_STALE_SECONDS=90
+RESTART_POLL="${DEVBOX_RESTART_POLL_SECONDS:-5}"
+RESTART_REASON="restart by infra/deploy"
+
+# One remote command on the target's host, its stdout passed through, its
+# exit code mapped. $1 says what it does, $2 is the remote command, and stdin
+# is what it reads. 255 is ssh's own code for a connection that failed.
+host_run() {
+  local what="$1" remote="$2" rc=0
+  "${HOST_SSH[@]}" "$remote" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    255) die 3 "$HOST did not answer ssh with the operator's key, so $what did not run" ;;
+    2) die 2 "$HOST refused $what (its message is above)" ;;
+    *) die 1 "$what failed on $HOST with exit $rc (its message is above)" ;;
+  esac
+}
+
+# The health record into H_NOW, H_EPOCH and H_STATE, and H_LINE, the
+# record itself. Fails when ssh does not answer.
+host_health() {
+  local out
+  H_NOW=""; H_EPOCH=""; H_STATE=""; H_LINE=""
+  # ssh's own line for a host that is still booting is dropped: the loops
+  # that call this expect it, and their own message names the host when the
+  # wait runs out.
+  out="$("${HOST_SSH[@]}" "$REMOTE_HEALTH" </dev/null 2>/dev/null)" || return 1
+  read -r H_NOW H_EPOCH H_STATE _ <<<"$out" || true
+  H_LINE="${out#"$H_NOW"}"; H_LINE="${H_LINE# }"
+  return 0
+}
+# A record the watchdog wrote in the last RESTART_STALE_SECONDS, by the host's
+# own clock.
+host_health_fresh() {
+  [[ "$H_NOW" =~ ^[0-9]+$ ]] && [[ "$H_EPOCH" =~ ^[0-9]+$ ]] \
+    && [ "$((H_NOW - H_EPOCH))" -le "$RESTART_STALE_SECONDS" ] \
+    && { [ "$H_STATE" = ok ] || [ "$H_STATE" = degraded ] || [ "$H_STATE" = down ]; }
+}
+
+host_boot_id() {
+  local id
+  # stderr dropped, for the reason host_health gives.
+  id="$("${HOST_SSH[@]}" 'cat /proc/sys/kernel/random/boot_id' </dev/null 2>/dev/null)" || return 1
+  [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || return 1
+  printf '%s' "$id"
+}
+
+host_restart() {
+  local name="$1" timeout="$2" yes="$3" status="" was_drained=0 t0 left rc=0 boot0 boot deadline line
+  step "$name: drain-status on $HOST"
+  status="$("${HOST_SSH[@]}" 'devbox-runner drain status' </dev/null)" || rc=$?
+  [ "$rc" -ne 255 ] || die 3 "$HOST did not answer ssh with the operator's key, so nothing was changed"
+  [ -n "$status" ] || die 1 "devbox-runner drain status printed nothing on $HOST; deploy this host's devbox first"
+  while IFS= read -r line; do say "$line"; done <<<"$status"
+  case "$status" in drained*) was_drained=1 ;; esac
+  rc=0
+
+  if [ "$yes" = 0 ]; then
+    step "$name: restart would"
+    if [ "$was_drained" = 1 ]; then
+      say "1. keep the drain the host already has: running gates go on, and no new gate starts"
+    else
+      say "1. drain the host ('$RESTART_REASON'): running gates go on, and no new gate starts"
+    fi
+    say "2. wait up to ${timeout}s until no gate runs, printing progress; past that, stop with exit 5 and leave the host drained"
+    say "3. reboot it with systemctl reboot, and wait up to ${RESTART_BOOT_SECONDS}s for ssh to answer with a new boot id"
+    say "4. wait up to ${RESTART_HEALTH_SECONDS}s for a health line from the watchdog no older than ${RESTART_STALE_SECONDS}s"
+    if [ "$was_drained" = 1 ]; then
+      say "5. leave the host drained, because it was drained before this restart: ./deploy undrain $name puts it back"
+    else
+      say "5. undrain it, and wait up to ${RESTART_HEALTH_SECONDS}s for the health line to read ok"
+    fi
+    die 4 "restart needs --yes; nothing was changed on $HOST"
+  fi
+
+  if [ "$was_drained" = 0 ]; then
+    step "$name: drain"
+    printf '%s\n' "$RESTART_REASON" | host_run "the drain" "$REMOTE_DRAIN_ON"
+  fi
+
+  # The wait runs on the host, which prints its progress. ssh's keepalive ends
+  # a connection whose host stopped answering in 60 s, and the wait goes on
+  # over a new one with the time that is left, so a dropped connection costs
+  # the restart nothing.
+  step "$name: wait up to ${timeout}s until no gate runs"
+  t0="$SECONDS"
+  while :; do
+    left=$((timeout - (SECONDS - t0)))
+    [ "$left" -gt 0 ] || die 5 "$name did not go idle within ${timeout}s; it stays drained. Run ./deploy restart $name again, or ./deploy undrain $name"
+    rc=0
+    printf '%s\n' "$left" | ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+      "$HOST" "$REMOTE_DRAIN_WAIT" || rc=$?
+    case "$rc" in
+      0) break ;;
+      75) die 5 "$name did not go idle within ${timeout}s; it stays drained. Run ./deploy restart $name again, or ./deploy undrain $name" ;;
+      255) say "the connection to $HOST dropped; connecting again"; sleep "$RESTART_POLL" ;;
+      *) die 1 "devbox-runner drain wait failed on $HOST with exit $rc (its message is above); the host stays drained and was not rebooted" ;;
+    esac
+  done
+
+  step "$name: reboot"
+  boot0="$(host_boot_id)" || die 1 "could not read the boot id of $HOST, so a reboot could not be told from a host that never went down; the host stays drained and was not rebooted"
+  rc=0
+  "${HOST_SSH[@]}" 'systemctl reboot' </dev/null || rc=$?
+  # 255 is the connection the reboot closed.
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 255 ] || die 1 "systemctl reboot failed on $HOST with exit $rc; the host stays drained"
+  deadline=$((SECONDS + RESTART_BOOT_SECONDS))
+  until boot="$(host_boot_id)" && [ "$boot" != "$boot0" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || die 3 "$HOST did not answer ssh with a new boot id within ${RESTART_BOOT_SECONDS}s; it stays drained. Reach it through its provider's console"
+    sleep "$RESTART_POLL"
+  done
+  say "back, with the boot id $boot"
+
+  step "$name: wait for the watchdog's health line"
+  deadline=$((SECONDS + RESTART_HEALTH_SECONDS))
+  until host_health && host_health_fresh; do
+    [ "$SECONDS" -lt "$deadline" ] || die 1 "$HOST wrote no health line in ${RESTART_HEALTH_SECONDS}s after the reboot, so its watchdog does not run; it stays drained. Read journalctl -u devbox-watchdog there"
+    sleep "$RESTART_POLL"
+  done
+  say "$H_LINE"
+
+  if [ "$was_drained" = 1 ]; then
+    step "done: $name restarted. It was drained before this restart, so it stays drained: ./deploy undrain $name puts it back"
+    return 0
+  fi
+  step "$name: undrain"
+  host_run "the undrain" 'devbox-runner drain off' </dev/null
+  deadline=$((SECONDS + RESTART_HEALTH_SECONDS))
+  until host_health && host_health_fresh && [ "$H_STATE" = ok ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      die 1 "$name is undrained, and its health line still reads '${H_LINE:-none}' after ${RESTART_HEALTH_SECONDS}s, so every client skips it until the line reads ok"
+    fi
+    sleep "$RESTART_POLL"
+  done
+  say "$H_LINE"
+  step "done: $name restarted and back in service"
+}
+
+# drain, undrain, drain-status and restart, each with one target.
+host_command() {
+  local cmd="$1" name="" reason="" timeout="$RESTART_IDLE_SECONDS" yes=0
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --reason)
+        [ "$cmd" = drain ] || die 2 "--reason belongs to drain, not $cmd"
+        [ "$#" -ge 2 ] || die 2 "--reason takes the reason as its next argument"
+        reason="$2"; shift ;;
+      --timeout)
+        [ "$cmd" = restart ] || die 2 "--timeout belongs to restart, not $cmd"
+        [ "$#" -ge 2 ] || die 2 "--timeout takes a number of seconds as its next argument"
+        timeout="$2"; shift ;;
+      --yes)
+        [ "$cmd" = restart ] || die 2 "--yes belongs to restart, not $cmd: undrain lifts a drain"
+        yes=1 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die 2 "unknown option $1 for $cmd" ;;
+      *) [ -z "$name" ] || die 2 "$cmd takes one target; run it once per target"; name="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die 2 "usage: infra/deploy $cmd <target>"
+  [[ "$timeout" =~ ^[1-9][0-9]{0,5}$ ]] || die 2 "refusing --timeout '$timeout': write a whole number of seconds from 1, six digits at most, as in $RESTART_IDLE_SECONDS"
+  [[ "$RESTART_POLL" =~ ^[0-9]{1,3}$ ]] || die 2 "DEVBOX_RESTART_POLL_SECONDS is a whole number of seconds"
+  # The host refuses a reason it cannot carry, and so does this, before
+  # anything reaches it: one rule, from the library both halves load.
+  # shellcheck source=lib/devbox-lib.sh
+  source "$ROOT/lib/devbox-lib.sh"
+  devbox_drain_reason_ok "$reason" \
+    || die 2 "refusing the reason '$reason': write words of letters, digits and . _ : / + -, one space between two, at most 100 characters, with no comma"
+  # infra_target_read checks the host key pin with the client's own rule.
+  # shellcheck source=client/libexec/devbox-config
+  source "$ROOT/client/libexec/devbox-config"
+  infra_targets_check "$name"
+  infra_target_read "$name"
+  infra_deploy_host_check
+  HOST="$TARGET_DEPLOY_HOST"
+  HOST_SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST")
+  case "$cmd" in
+    drain)
+      step "$name: drain $HOST"
+      printf '%s\n' "$reason" | host_run "the drain" "$REMOTE_DRAIN_ON" ;;
+    undrain)
+      step "$name: undrain $HOST"
+      host_run "the undrain" 'devbox-runner drain off' </dev/null ;;
+    drain-status)
+      step "$name: drain-status $HOST"
+      host_run "drain-status" 'devbox-runner drain status' </dev/null ;;
+    restart)
+      host_restart "$name" "$timeout" "$yes" ;;
+  esac
+}
+
+# ── which command ────────────────────────────────────────────────────────────
+case "${1-}" in
+  -h|--help) usage; exit 0 ;;
+  init)
+    [ "$#" -eq 2 ] || die 2 "usage: infra/deploy init <dir>"
+    case "$2" in ""|-*) die 2 "usage: infra/deploy init <dir>" ;; esac
+    init_dir "$2"
+    exit 0 ;;
+esac
+
+# Every other command reads the deployment directory, and is refused without
+# one before it reads anything else.
+infra_deploy_dir
+
+case "${1-}" in
+  secrets) shift; exec bash "$ROOT/infra/github-secrets.sh" "$@" ;;
+  client-env) shift; exec bash "$ROOT/infra/devbox-env" "$@" ;;
+  drain|undrain|drain-status|restart) host_command "$@"; exit 0 ;;
+esac
+
+NAMES=()
+ALL=0
+DRY_RUN=0
+ASSUME_YES=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --all)      ALL=1 ;;
+    --dry-run)  DRY_RUN=1 ;;
+    --yes)      ASSUME_YES=1 ;;
+    -h|--help)  usage; exit 0 ;;
+    -*) echo "infra/deploy: unknown option $1" >&2; usage >&2; exit 2 ;;
+    *)  NAMES+=("$1") ;;
+  esac
+  shift
+done
+ENV_FILE="$INFRA_ENV_FILE"
+SNAPSHOT_CONFIG="$INFRA_SNAPSHOT_CONFIG"
+
+# ── which targets ────────────────────────────────────────────────────────────
+#
+# hetzner-snapshot holds a dash, which no target name may hold, so it never names
+# a file in targets/.
+SNAPSHOT=0
+if [ "${#NAMES[@]}" -gt 0 ] && [[ " ${NAMES[*]} " == *" hetzner-snapshot "* ]]; then
+  if [ "${#NAMES[@]}" -ne 1 ] || [ "$ALL" = 1 ]; then
+    die 2 "hetzner-snapshot takes no target name and no --all; run it on its own"
+  fi
+  [ "$ASSUME_YES" = 0 ] || die 2 "hetzner-snapshot takes no --yes: its build server is new and holds no workspace, so deploy.sh always runs with --yes there"
+  SNAPSHOT=1
+fi
+if [ "$ALL" = 1 ]; then
+  [ "${#NAMES[@]}" -eq 0 ] || die 2 "--all takes no target name; name targets, or use --all"
+  mapfile -t NAMES < <(infra_target_names)
+  [ "${#NAMES[@]}" -gt 0 ] || die 2 "$INFRA_TARGETS_DIR holds no <name>.env file"
+fi
+[ "${#NAMES[@]}" -gt 0 ] || { usage >&2; exit 2; }
+
+[ "$SNAPSHOT" = 1 ] || infra_targets_check "${NAMES[@]}"
+[ -r "$DEPLOY" ] || die 2 "this checkout has no $DEPLOY"
+[ -r "$BOOTSTRAP" ] || die 2 "this checkout has no $BOOTSTRAP"
+
+# ── 1. .env.production ───────────────────────────────────────────────────────
+#
+# infra_env_read (infra/read.sh) reads it as DATA, with the parser the client
+# reads .devbox.env with, never sourced. It refuses a file other users can read
+# and an alert URL the watchdog would refuse.
+# shellcheck source=client/libexec/devbox-config
+source "$ROOT/client/libexec/devbox-config"
+infra_env_read
+
+# The snapshot sets no gate password: each rented server gets its own from the
+# client that creates it.
+[ "$SNAPSHOT" = 1 ] || infra_env_require_gate_password
+
+# ── the remote scripts ───────────────────────────────────────────────────────
+#
+# Each is a constant from a QUOTED heredoc, sent as the remote command, and the
+# secret follows on stdin. Nothing is interpolated into the command text, so the
+# remote shell has no value to expand into an argv: the failure the pgpassword
+# rotation comments in server/install.sh record (search for "REMOTE shell").
+read -r -d '' SET_PASSWORD <<'REMOTE' || true
+set -eu
+if ! id devbox-gate >/dev/null 2>&1; then
+  echo "this host has no devbox-gate account; server/install.sh creates it" >&2
+  exit 1
+fi
+chpasswd
+REMOTE
+read -r -d '' WRITE_ALERT_URL <<'REMOTE' || true
+set -eu
+umask 077
+mkdir -p /etc/devbox
+cat >/etc/devbox/alert-url.new
+chmod 0600 /etc/devbox/alert-url.new
+mv -f /etc/devbox/alert-url.new /etc/devbox/alert-url
+REMOTE
+
+# A target file may name an alias that only the operator's ~/.ssh/config
+# resolves, to an address and a port. `ssh -G` prints what ssh would connect to
+# and opens no connection. Sets RESOLVED_ADDR and RESOLVED_PORT.
+#
+# The port goes to bootstrap.sh, whose firewall accepts it and whose jail bans
+# on it. A firewall that accepted only 22 on a host whose sshd listens on 2222
+# kept the session that loaded it and dropped every later ssh to the host.
+RESOLVED_ADDR=""
+RESOLVED_PORT=""
+resolve_host() {
+  local host="$1" key value g
+  RESOLVED_ADDR=""
+  RESOLVED_PORT=""
+  g="$(ssh -G "$host" 2>/dev/null)" || return 1
+  while read -r key value; do
+    case "$key" in
+      hostname) RESOLVED_ADDR="$value" ;;
+      port) RESOLVED_PORT="$value" ;;
+    esac
+  done <<<"$g"
+  [ -n "$RESOLVED_ADDR" ] || RESOLVED_ADDR="${host#*@}"
+  # bootstrap.sh applies the same rule. The port is interpolated into the
+  # remote command below, so it is a whole number and nothing else.
+  [[ "$RESOLVED_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$RESOLVED_PORT" -le 65535 ]
+}
+
+# The .devbox.env line names the address the client dials, with :<port> when
+# the port is not 22 and brackets around an IPv6 address. DEVBOX_GATE_ADDRESS in
+# the target file wins: the deploy workflow may reach a LAN host over a
+# VPN, and ssh -G then resolves its alias to an address no laptop on the
+# LAN dials.
+devbox_env_line() {
+  local name="$1" addr="$RESOLVED_ADDR"
+  if [ -n "$TARGET_GATE_ADDRESS" ]; then
+    printf 'DEVBOX_TARGET_%s=%s' "${name^^}" "$TARGET_GATE_ADDRESS"
+    return 0
+  fi
+  if [ "$RESOLVED_PORT" != 22 ]; then
+    case "$addr" in *:*) addr="[$addr]:$RESOLVED_PORT" ;; *) addr="$addr:$RESOLVED_PORT" ;; esac
+  fi
+  printf 'DEVBOX_TARGET_%s=%s' "${name^^}" "$addr"
+}
+
+# Step 3, bootstrap.sh on the host, on stdin. A target and the Hetzner snapshot's
+# build server run the same step. resolve_host has set RESOLVED_PORT.
+run_bootstrap() {
+  local name="$1" host="$2" firewall="$3"
+  step "$name: infra/bootstrap.sh --firewall=$firewall --ssh-port=$RESOLVED_PORT"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would run infra/bootstrap.sh on $host: the fail2ban sshd jail on port $RESOLVED_PORT$([ "$firewall" = 1 ] && printf ', and the nftables input policy that accepts ssh on %s/tcp' "$RESOLVED_PORT")"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "bash -s -- --firewall=$firewall --ssh-port=$RESOLVED_PORT" <"$BOOTSTRAP" \
+      || die 1 "infra/bootstrap.sh failed on $host (its message is above)"
+  fi
+}
+
+# ── one target ───────────────────────────────────────────────────────────────
+#
+# Runs in a subshell, so a target's exit ends that target and --all goes on to
+# the next one.
+deploy_target() {
+  local name="$1" file="$INFRA_TARGETS_DIR/$1.env" host firewall fingerprint pin key_line rc=0
+  local -a ssh_cmd=()
+  step "$name: $file"
+  # infra_target_read (infra/read.sh) refuses a key that nothing reads and
+  # checks the four keys the deploy workflow and client-env read.
+  infra_target_read "$name"
+  infra_deploy_host_check
+  host="$TARGET_DEPLOY_HOST"
+  firewall="$TARGET_FIREWALL"
+  # No default. A public host whose file forgot this key would come up with no
+  # firewall, and nothing would say so.
+  case "$firewall" in
+    0|1) ;;
+    "") die 2 "$file sets no DEVBOX_FIREWALL. Write DEVBOX_FIREWALL=1 for a host the internet reaches, or 0." ;;
+    *) die 2 "refusing DEVBOX_FIREWALL '$firewall' from $file: it is 0 or 1" ;;
+  esac
+  resolve_host "$host" \
+    || die 2 "ssh -G $host gave the port '$RESOLVED_PORT', not a whole number from 1 to 65535. The firewall and the jail need the port the host's sshd listens on."
+  ssh_cmd=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host")
+
+  step "$name: ssh $host"
+  "${ssh_cmd[@]}" true \
+    || die 3 "$host did not answer ssh with the operator's key. A fresh VPS needs that key on root first: add it at order time, or run ssh-copy-id once with the root password the provider sets."
+
+  run_bootstrap "$name" "$host" "$firewall"
+
+  step "$name: deploy.sh --config $file"
+  local -a deploy_args=(--config "$file")
+  [ "$DRY_RUN" = 0 ] || deploy_args+=(--dry-run)
+  [ "$ASSUME_YES" = 0 ] || deploy_args+=(--yes)
+  bash "$DEPLOY" "${deploy_args[@]}" || rc=$?
+  [ "$rc" -eq 0 ] || die "$rc" "deploy.sh exited $rc for $name, so the gate password and the alert URL were not set"
+
+  step "$name: the password of $GATE_USER"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would set it from $ENV_FILE with chpasswd, on stdin"
+  else
+    # printf is a builtin: the value reaches the pipe and never an argv.
+    printf '%s:%s\n' "$GATE_USER" "$GATE_PASSWORD" | "${ssh_cmd[@]}" "$SET_PASSWORD" \
+      || die 1 "setting the password of $GATE_USER failed on $host"
+    say "set"
+  fi
+
+  step "$name: /etc/devbox/alert-url"
+  if [ -n "$ALERT_URL" ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      say "would write DEVBOX_ALERT_URL there, mode 0600, on stdin"
+    else
+      printf '%s\n' "$ALERT_URL" | "${ssh_cmd[@]}" "$WRITE_ALERT_URL" \
+        || die 1 "writing /etc/devbox/alert-url failed on $host"
+      say "written, mode 0600"
+    fi
+  else
+    # An empty key means no alerts, so a URL an earlier deploy wrote is removed
+    # rather than left to post after the operator cleared it.
+    if [ "$DRY_RUN" = 1 ]; then
+      say "would remove it: $ENV_FILE sets no DEVBOX_ALERT_URL, so the watchdog sends no alert"
+    else
+      "${ssh_cmd[@]}" 'rm -f /etc/devbox/alert-url' \
+        || die 1 "removing /etc/devbox/alert-url failed on $host"
+      say "none: $ENV_FILE sets no DEVBOX_ALERT_URL, so the watchdog sends no alert"
+    fi
+  fi
+
+  # The pin. A client sends the gate password only to a host whose
+  # ed25519 key has this fingerprint. The first build printed the fingerprint
+  # for a person to compare with the key a client recorded on its first
+  # contact, which nobody did, so a man in the middle on that contact received
+  # the password. The value is read here, over the operator's root ssh, whose
+  # own known_hosts this host already passed in step 2 (BatchMode refuses an
+  # unknown or changed key), and never with ssh-keyscan, which trusts whatever
+  # answers.
+  step "$name: host key"
+  fingerprint="$("${ssh_cmd[@]}" 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')" \
+    || die 1 "could not read the ed25519 host key fingerprint on $host"
+  say "$fingerprint"
+  read -r _ pin _ <<<"$fingerprint"
+  devbox_hostkey_pin_ok "$pin" \
+    || die 1 "ssh-keygen on $host printed '$fingerprint', and its second word is not a SHA256:<43 characters> fingerprint, so there is no pin to print"
+  # The deploy workflow trusts the key line the target file records, and every
+  # developer pins the fingerprint. A host whose key changed (a reinstall) while
+  # the file kept the old pair would refuse every CI deploy and every client, so
+  # the run that can see both says so.
+  if [ "$TARGET_HOST_KEY_PIN" != "$pin" ]; then
+    key_line="$("${ssh_cmd[@]}" 'cut -d" " -f1,2 /etc/ssh/ssh_host_ed25519_key.pub')" \
+      || die 1 "could not read the ed25519 host public key on $host"
+    if [ -z "$TARGET_HOST_KEY_PIN" ]; then
+      step "$name: record these two lines in $file, so the deploy workflow can trust this host"
+    else
+      step "$name: $host shows another ed25519 key than $file records"
+    fi
+    say "DEVBOX_HOST_KEY=\"$key_line\""
+    say "DEVBOX_HOST_KEY_PIN=$pin"
+    [ -z "$TARGET_HOST_KEY_PIN" ] \
+      || die 1 "$host shows the ed25519 key $pin, and $file records $TARGET_HOST_KEY_PIN. Find out why the key changed (a reinstall makes a new one), then record the two lines above and give each developer the new pin line."
+  else
+    say "the pin matches DEVBOX_HOST_KEY_PIN in $file"
+  fi
+  step "$name: for each .devbox.env that uses it, add $name to DEVBOX_TARGETS and these two lines"
+  say "$(devbox_env_line "$name")"
+  say "DEVBOX_TARGET_${name^^}_HOSTKEY=$pin"
+  say "DEVBOX_GATE_PASSWORD is the value in $ENV_FILE"
+  say "./deploy client-env <checkout> writes them into a consumer's .devbox.env"
+}
+
+# ── the Hetzner snapshot ─────────────────────────────────────────────────────
+#
+# A rented Hetzner server starts from a snapshot of a deployed devbox, so it runs
+# the same server half, pool, watchdog and workspace image as every deployed
+# target. This builds that snapshot: a throwaway server from debian-13, the same
+# bootstrap.sh and deploy.sh a target gets, a snapshot labelled devbox=workspace,
+# and then the server, its ssh key and every older devbox snapshot are deleted.
+# Clients take the newest snapshot with that label, so its id is printed and
+# never written into a file of this checkout.
+#
+# HCLOUD_TOKEN reaches curl as a header file and never an argv
+# (client/libexec/devbox-rented). The build server gets an ssh key made for this
+# one build, registered through the API, and a host key made here, in its user
+# data, so the first ssh needs no trust on first use, and an address that an
+# earlier server held does not refuse the key. ssh and scp run through two
+# wrappers in a private directory that add `-F <config>`, because deploy.sh,
+# server/install.sh and devbox-image-check call plain ssh and scp.
+SNAP_STATE=""
+SNAP_SERVER=""
+SNAP_KEY=""
+SNAP_NAME=""
+SNAP_POLL=5
+snap_api() {
+  RENTED_HTTP_WHO="infra/deploy" RENTED_HTTP_DIR="$SNAP_STATE" \
+    rented_http "$API_TOKEN" "$1" "https://api.hetzner.cloud/v1$2" "$2" "${3:-}"
+}
+# 0 once the API answers 404 for $1: a DELETE that returned 200 is a request, and
+# only a later not-found read proves the resource is gone.
+snap_gone() {
+  local i=0
+  while [ "$(snap_api GET "$1")" != null ]; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || return 1
+    sleep "$SNAP_POLL"
+  done
+}
+# Wait until $2, a jq test on the answer of GET $1, holds, for at most $3 seconds.
+snap_wait() {
+  local path="$1" test="$2" limit="$3" deadline answer
+  deadline=$((SECONDS + limit))
+  while :; do
+    answer="$(snap_api GET "$path")" || answer=""
+    if [ -n "$answer" ] && jq -e "$test" <<<"$answer" >/dev/null 2>&1; then return 0; fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep "$SNAP_POLL"
+  done
+}
+# The EXIT trap. A build that stopped part way leaves no billed server and no
+# stray key behind, and says so when a delete is not confirmed.
+# shellcheck disable=SC2317  # reached through the EXIT trap, never by name
+snap_cleanup() {
+  local rc=$? server
+  trap - EXIT
+  if [ -n "$SNAP_SERVER" ]; then
+    server="$(snap_api GET "/servers/$SNAP_SERVER" || true)"
+    if [ "$server" = null ]; then
+      :
+    elif jq -e --arg name "$SNAP_NAME" '.server.name == $name and .server.labels.devbox == "snapshot-build"' <<<"$server" >/dev/null 2>&1 \
+       && snap_api DELETE "/servers/$SNAP_SERVER" >/dev/null && snap_gone "/servers/$SNAP_SERVER"; then
+      say "deleted the build server $SNAP_SERVER"
+    else
+      echo "infra/deploy: the build server $SNAP_SERVER ($SNAP_NAME) is not confirmed deleted; delete it in the Hetzner console" >&2
+      [ "$rc" -ne 0 ] || rc=1
+    fi
+  fi
+  if [ -n "$SNAP_KEY" ]; then
+    if snap_api DELETE "/ssh_keys/$SNAP_KEY" >/dev/null && snap_gone "/ssh_keys/$SNAP_KEY"; then
+      say "deleted the build ssh key $SNAP_KEY"
+    else
+      echo "infra/deploy: the ssh key $SNAP_KEY ($SNAP_NAME) is not confirmed deleted; delete it in the Hetzner console" >&2
+      [ "$rc" -ne 0 ] || rc=1
+    fi
+  fi
+  [ -z "$SNAP_STATE" ] || rm -rf "$SNAP_STATE"
+  exit "$rc"
+}
+
+# The constant the build server runs before it is imaged. Each rented server must
+# boot as a new machine: cloud-init runs its user data again only when its state is
+# gone, and every server from one image would otherwise share one machine id. The
+# build key leaves root's authorized_keys, and the gate account stays locked until
+# a rental's runtime sets a password of its own.
+read -r -d '' SNAPSHOT_PREPARE <<'REMOTE' || true
+set -eu
+passwd -l devbox-gate >/dev/null
+rm -f /etc/devbox/alert-url /root/.ssh/authorized_keys
+cloud-init clean --logs
+: >/etc/machine-id
+sync
+REMOTE
+
+hetzner_snapshot() {
+  local out build_type build_location firewall images new_id answer action ip i real_ssh real_scp
+  local -a kv=() old_ids=()
+  [ -r "$SNAPSHOT_CONFIG" ] || die 2 "the deployment directory has no $SNAPSHOT_CONFIG"
+  # A Hetzner Cloud token is letters and digits. The check also keeps a quote or a
+  # newline out of the header file that carries it.
+  [[ "$API_TOKEN" =~ ^[A-Za-z0-9]{1,256}$ ]] \
+    || die 2 "$ENV_FILE sets no HCLOUD_TOKEN of letters and digits. Write the API token of the Hetzner Cloud project for devbox there."
+  for i in jq curl ssh-keygen; do
+    command -v "$i" >/dev/null 2>&1 || die 2 "hetzner-snapshot needs $i on this laptop"
+  done
+  # Sourced in a subshell with every DEVBOX_ and HCLOUD_ name unset first, as
+  # deploy_target reads a target file.
+  out="$(
+    set -euo pipefail
+    while IFS= read -r _n; do unset -v "$_n" || true; done < <(compgen -v DEVBOX_ || true; compgen -v HCLOUD_ || true)
+    # shellcheck source=infra/template/hetzner/snapshot.env
+    . "$SNAPSHOT_CONFIG" >/dev/null
+    printf '%s\n%s\n%s\n.' "${HCLOUD_BUILD_SERVER_TYPE:-}" "${HCLOUD_BUILD_LOCATION:-}" "${DEVBOX_FIREWALL:-}"
+  )" || die 2 "reading $SNAPSHOT_CONFIG failed; it is plain KEY=value shell and must not exit non-zero"
+  mapfile -t kv <<<"${out%$'\n.'}"
+  [ "${#kv[@]}" -eq 3 ] || die 2 "$SNAPSHOT_CONFIG sets a value that holds a newline"
+  build_type="${kv[0]}"; build_location="${kv[1]}"; firewall="${kv[2]}"
+  [[ "$build_type" =~ ^[a-z0-9-]{1,32}$ ]] || die 2 "$SNAPSHOT_CONFIG sets no HCLOUD_BUILD_SERVER_TYPE. Set it to a Hetzner server type whose disk holds the image"
+  [[ "$build_location" =~ ^[a-z0-9-]{1,16}$ ]] || die 2 "$SNAPSHOT_CONFIG sets no HCLOUD_BUILD_LOCATION. Set it to a Hetzner location that offers the build server type"
+  case "$firewall" in 0|1) ;; *) die 2 "$SNAPSHOT_CONFIG sets no DEVBOX_FIREWALL of 0 or 1" ;; esac
+  SNAP_POLL="${DEVBOX_HETZNER_POLL_SECONDS:-5}"
+  [[ "$SNAP_POLL" =~ ^[0-9]{1,3}$ ]] || die 2 "DEVBOX_HETZNER_POLL_SECONDS is a whole number of seconds"
+  # shellcheck source=client/libexec/devbox-rented
+  source "$ROOT/client/libexec/devbox-rented"
+  SNAP_STATE="$(mktemp -d)" || die 1 "mktemp -d failed"
+  chmod 0700 "$SNAP_STATE"
+  trap snap_cleanup EXIT
+  SNAP_NAME="devbox-snapshot-$(date -u +%Y%m%d%H%M%S)"
+
+  step "hetzner-snapshot: the snapshots labelled devbox=workspace now"
+  images="$(snap_api GET '/images?type=snapshot&label_selector=devbox%3Dworkspace&per_page=50')" \
+    || die 1 "the Hetzner API refused the image list (the reason is above)"
+  mapfile -t old_ids < <(jq -r '.images[]? | select(.type == "snapshot" and .labels.devbox == "workspace") | .id' <<<"$images")
+  if [ "${#old_ids[@]}" -eq 0 ]; then say "none"; else say "${old_ids[*]}"; fi
+
+  if [ "$DRY_RUN" = 1 ]; then
+    step "hetzner-snapshot: the plan"
+    say "would register a throwaway ssh key and create $SNAP_NAME, $build_type in $build_location, from debian-13"
+    say "would run infra/bootstrap.sh --firewall=$firewall, then deploy.sh --config $SNAPSHOT_CONFIG --yes with the build server as DEVBOX_DEPLOY_HOST"
+    say "would lock devbox-gate, clear root's authorized_keys, the cloud-init state and the machine id, and power off"
+    say "would create a snapshot labelled devbox=workspace, then delete the build server and its ssh key"
+    say "would delete the older snapshots: ${old_ids[*]:-none}"
+    step "dry run: nothing was created and nothing was deleted"
+    return 0
+  fi
+
+  step "hetzner-snapshot: the build server $SNAP_NAME, $build_type in $build_location"
+  ssh-keygen -q -t ed25519 -N '' -C "$SNAP_NAME" -f "$SNAP_STATE/id" || die 1 "ssh-keygen failed"
+  ssh-keygen -q -t ed25519 -N '' -C "$SNAP_NAME" -f "$SNAP_STATE/hostkey" || die 1 "ssh-keygen failed"
+  # The jq programs name their own variables.
+  # shellcheck disable=SC2016
+  jq -n --arg name "$SNAP_NAME" --rawfile key "$SNAP_STATE/id.pub" \
+    '{name: $name, public_key: ($key | rtrimstr("\n")), labels: {devbox: "snapshot-build"}}' >"$SNAP_STATE/key.json" || die 1 "jq failed"
+  answer="$(snap_api POST /ssh_keys "$SNAP_STATE/key.json")" || die 1 "the Hetzner API refused the ssh key (the reason is above)"
+  SNAP_KEY="$(jq -er '.ssh_key.id | numbers' <<<"$answer")" || die 1 "the ssh key answer named no id"
+  # debian-13, the release server/install.sh is proven on. On a debian-12 build
+  # server, deploy.sh's `docker build` failed at its first RUN: "AppArmor enabled
+  # on system but the docker-default profile could not be loaded", because
+  # apparmor_parser was not installed. MEASURED.
+  # The jq program names its own variables.
+  # shellcheck disable=SC2016
+  jq -n --arg name "$SNAP_NAME" --arg type "$build_type" --arg location "$build_location" --argjson key "$SNAP_KEY" \
+    --rawfile hostkey "$SNAP_STATE/hostkey" --rawfile hostpub "$SNAP_STATE/hostkey.pub" '
+    {name: $name, server_type: $type, location: $location, image: "debian-13", ssh_keys: [$key],
+     start_after_create: true, labels: {devbox: "snapshot-build"}, public_net: {enable_ipv4: true, enable_ipv6: false},
+     user_data: ("#cloud-config\n" + ({ssh_deletekeys: true, ssh_genkeytypes: [],
+       ssh_keys: {ed25519_private: $hostkey, ed25519_public: $hostpub}} | tojson))}' >"$SNAP_STATE/server.json" || die 1 "jq failed"
+  answer="$(snap_api POST /servers "$SNAP_STATE/server.json")" || die 1 "the Hetzner API refused the build server (the reason is above)"
+  rm -f "$SNAP_STATE/hostkey" "$SNAP_STATE/server.json"
+  SNAP_SERVER="$(jq -er '.server.id | numbers' <<<"$answer")" || die 1 "the server answer named no id"
+  ip="$(jq -r '.server.public_net.ipv4.ip // empty' <<<"$answer")"
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die 1 "the server answer named no IPv4 address"
+  say "server $SNAP_SERVER at $ip"
+  printf '%s %s\n' "$ip" "$(cut -d' ' -f1,2 "$SNAP_STATE/hostkey.pub")" >"$SNAP_STATE/known_hosts"
+  printf '%s\n' 'Host *' '  User root' "  IdentityFile \"$SNAP_STATE/id\"" '  IdentitiesOnly yes' \
+    "  UserKnownHostsFile \"$SNAP_STATE/known_hosts\"" '  GlobalKnownHostsFile /dev/null' \
+    '  StrictHostKeyChecking yes' >"$SNAP_STATE/ssh_config"
+  real_ssh="$(command -v ssh)" || die 2 "ssh is not installed"
+  real_scp="$(command -v scp || true)"
+  mkdir -p "$SNAP_STATE/bin"
+  # shellcheck disable=SC2016  # "$@" belongs to the wrapper
+  printf '#!/bin/bash\nexec %q -F %q "$@"\n' "$real_ssh" "$SNAP_STATE/ssh_config" >"$SNAP_STATE/bin/ssh"
+  # shellcheck disable=SC2016  # "$@" belongs to the wrapper
+  [ -z "$real_scp" ] || printf '#!/bin/bash\nexec %q -F %q "$@"\n' "$real_scp" "$SNAP_STATE/ssh_config" >"$SNAP_STATE/bin/scp"
+  chmod 0700 "$SNAP_STATE/bin/ssh"
+  [ -z "$real_scp" ] || chmod 0700 "$SNAP_STATE/bin/scp"
+  export PATH="$SNAP_STATE/bin:$PATH"
+
+  step "hetzner-snapshot: ssh root@$ip"
+  # A server that is still booting refuses the connection, and one whose cloud-init
+  # has not yet put the host key in place shows another key, which ssh refuses
+  # before it authenticates. Both pass within a few minutes.
+  i=$((SECONDS + 600))
+  until ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$ip" true 2>/dev/null; do
+    [ "$SECONDS" -lt "$i" ] || die 3 "the build server $SNAP_SERVER at $ip did not answer ssh in 600s"
+    sleep "$SNAP_POLL"
+  done
+  # apt in bootstrap.sh would wait on the lock that cloud-init's own package step holds.
+  ssh -o BatchMode=yes "root@$ip" 'cloud-init status --wait >/dev/null 2>&1 || true' || true
+  resolve_host "root@$ip" || die 2 "ssh -G root@$ip gave the port '$RESOLVED_PORT'"
+  run_bootstrap hetzner-snapshot "root@$ip" "$firewall"
+
+  step "hetzner-snapshot: deploy.sh --config $SNAPSHOT_CONFIG --yes"
+  { cat "$SNAPSHOT_CONFIG"; printf '\nDEVBOX_DEPLOY_HOST=root@%s\n' "$ip"; } >"$SNAP_STATE/snapshot.env"
+  i=0
+  bash "$DEPLOY" --config "$SNAP_STATE/snapshot.env" --yes || i=$?
+  [ "$i" -eq 0 ] || die "$i" "deploy.sh exited $i on the build server, so no snapshot was taken"
+
+  step "hetzner-snapshot: prepare the build server for imaging, and power it off"
+  ssh -o BatchMode=yes "root@$ip" "$SNAPSHOT_PREPARE" || die 1 "preparing the build server failed (the reason is above)"
+  # ACPI first, so the disk is clean, and the hard power off only when that does
+  # not stop the server in 5 minutes.
+  snap_api POST "/servers/$SNAP_SERVER/actions/shutdown" >/dev/null || die 1 "the Hetzner API refused the shutdown"
+  if ! snap_wait "/servers/$SNAP_SERVER" '.server.status == "off"' 300; then
+    snap_api POST "/servers/$SNAP_SERVER/actions/poweroff" >/dev/null || die 1 "the Hetzner API refused the power off"
+    snap_wait "/servers/$SNAP_SERVER" '.server.status == "off"' 300 || die 1 "the build server did not power off"
+  fi
+
+  step "hetzner-snapshot: the snapshot"
+  # jq owns $description.
+  # shellcheck disable=SC2016
+  jq -n --arg description "devbox workspace $(date -u +%Y-%m-%dT%H:%MZ) $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
+    '{type: "snapshot", description: $description, labels: {devbox: "workspace"}}' >"$SNAP_STATE/image.json" || die 1 "jq failed"
+  answer="$(snap_api POST "/servers/$SNAP_SERVER/actions/create_image" "$SNAP_STATE/image.json")" \
+    || die 1 "the Hetzner API refused the snapshot (the reason is above)"
+  new_id="$(jq -er '.image.id | numbers' <<<"$answer")" || die 1 "the snapshot answer named no image id"
+  action="$(jq -er '.action.id | numbers' <<<"$answer")" || die 1 "the snapshot answer named no action id"
+  snap_wait "/actions/$action" '.action.status != "running"' 3600 || die 1 "the snapshot $new_id did not finish in an hour"
+  [ "$(snap_api GET "/actions/$action" | jq -r '.action.status')" = success ] || die 1 "the snapshot $new_id failed"
+  say "snapshot $new_id, labelled devbox=workspace"
+
+  step "hetzner-snapshot: delete the build server and its ssh key"
+  snap_api DELETE "/servers/$SNAP_SERVER" >/dev/null || die 1 "the Hetzner API refused to delete the build server"
+  snap_gone "/servers/$SNAP_SERVER" || die 1 "the build server $SNAP_SERVER is not confirmed deleted"
+  say "server $SNAP_SERVER deleted"
+  SNAP_SERVER=""
+  snap_api DELETE "/ssh_keys/$SNAP_KEY" >/dev/null || die 1 "the Hetzner API refused to delete the ssh key"
+  snap_gone "/ssh_keys/$SNAP_KEY" || die 1 "the ssh key $SNAP_KEY is not confirmed deleted"
+  say "ssh key $SNAP_KEY deleted"
+  SNAP_KEY=""
+
+  # Only now, with the new snapshot available: a build that failed above leaves
+  # the old one for every client.
+  step "hetzner-snapshot: delete the older snapshots"
+  for i in ${old_ids[@]+"${old_ids[@]}"}; do
+    [ "$i" != "$new_id" ] || continue
+    snap_api DELETE "/images/$i" >/dev/null || die 1 "the Hetzner API refused to delete the snapshot $i"
+    snap_gone "/images/$i" || die 1 "the snapshot $i is not confirmed deleted"
+    say "snapshot $i deleted"
+  done
+  step "done: snapshot $new_id. Every new rental starts from it. A rented server that runs now keeps its image until it deletes itself, or until 'devbox hetzner down' in its checkout."
+}
+
+if [ "$SNAPSHOT" = 1 ]; then
+  hetzner_snapshot
+  exit $?
+fi
+
+# Every target deploys at once, each in its own subshell. One after another, a
+# deploy of several hosts took the sum of their deploys, nearly all of it the
+# image build, install.sh and the image proof on one host, while the others
+# sat idle. Each target's stdout and stderr go to its own files, printed as one
+# block per target in file order, because interleaved build logs cannot be
+# read. The exit code and the failed list keep file order too.
+outdir="$(mktemp -d)" || die 1 "mktemp -d failed, so no target ran"
+trap 'rm -rf "$outdir"' EXIT
+declare -A PIDS=()
+for name in "${NAMES[@]}"; do
+  ( deploy_target "$name" ) >"$outdir/$name.out" 2>"$outdir/$name.err" </dev/null &
+  PIDS[$name]=$!
+done
+echo "infra/deploy: deploying ${NAMES[*]} at once; each target's log follows when it ends"
+failed=()
+first_rc=0
+for name in "${NAMES[@]}"; do
+  rc=0
+  wait "${PIDS[$name]}" || rc=$?
+  cat "$outdir/$name.out"
+  cat "$outdir/$name.err" >&2
+  if [ "$rc" -ne 0 ]; then
+    failed+=("$name (exit $rc)")
+    [ "$first_rc" -ne 0 ] || first_rc="$rc"
+  fi
+done
+if [ "${#failed[@]}" -gt 0 ]; then
+  list="${failed[0]}"
+  for f in "${failed[@]:1}"; do list="$list, $f"; done
+  echo "infra/deploy: ${#failed[@]} of ${#NAMES[@]} target(s) failed: $list" >&2
+  exit "$first_rc"
+fi
+step "done: ${NAMES[*]}"
+# A deploy that changes the image would ideally refresh the snapshot. A target
+# deploy does not build it: the build rents a server for most of an hour,
+# and a deploy that changed only a pool value needs none. Without this line, a
+# deploy that bumped DEVBOX_PROTOCOL_VERSION left every new rental on the old
+# snapshot, and nothing named the cause until a rental's handshake failed.
+if [ "$DRY_RUN" = 0 ]; then
+  step "the Hetzner snapshot is not part of a target deploy. When this deploy changed the image or the server half, run './deploy hetzner-snapshot', or every new rental starts from the older snapshot."
+fi

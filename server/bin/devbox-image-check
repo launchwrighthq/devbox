@@ -1,0 +1,400 @@
+#!/bin/bash
+# Assert the workspace image carries every tool a gate needs.
+#
+# This exists because the first remote run of a project reported green after
+# the tests that need a system tool errored: the image lacked that tool. A gate that is
+# quietly weaker than the local one is worse than no remote gate, so the image
+# is checked rather than assumed.
+#
+# WHAT to check is no longer written here. It comes from the feature manifest in
+# server/workspace: one <name>.probe beside each <name>.Dockerfile, plus the
+# base's own probe, each holding tokens in the format a project's DEVBOX_REQUIRES
+# uses. The seven checks this file used to hardcode were a THIRD copy of a
+# requirement written nowhere authoritative, and a third copy is the one that
+# goes stale: adding a feature now adds its check, which a hardcoded list can
+# never do.
+set -euo pipefail
+# The shared library, resolved with the snippet every other executable here uses:
+# beside the checkout two levels up, and /usr/local/lib/devbox on a provisioned
+# host, where install.sh puts it and also puts a copy of this file. Only one
+# function is wanted, devbox_version_match_text, and it is loaded from here
+# rather than written again below because devbox-runner check-requires compares
+# the SAME `name=version` pin. Two hand-written rules for one token format is what
+# let a pin pass this file and fail that one.
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DEVBOX_LIB=""
+for _c in "$_here/../../lib/devbox-lib.sh" /usr/local/lib/devbox/devbox-lib.sh; do
+  [ -r "$_c" ] && { DEVBOX_LIB="$_c"; break; }
+done
+[ -n "$DEVBOX_LIB" ] || { echo "devbox-image-check: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; exit 2; }
+# shellcheck source=/dev/null
+source "$DEVBOX_LIB"
+HOST="${1:?usage: devbox-image-check <ssh-host> [image] [feature...]}"
+
+# Image precedence, highest first: the second argument, the environment,
+# /etc/devbox/config, then the default. The config file is read in a SUBSHELL
+# and only the image name comes back, because that file assigns
+# DEVBOX_WORKSPACE_IMAGE unconditionally and would otherwise overwrite what the
+# caller exported. install.sh now installs this script onto the server, where
+# /etc/devbox/config always exists, so sourcing it into THIS shell also let it
+# clobber HOST and the feature list, which the caller supplies. A config file
+# must never override an argument the operator typed.
+#
+# This check runs FROM a laptop over ssh, so the config read here is the
+# LAPTOP's and not the remote host's. A laptop usually has no
+# /etc/devbox/config, which is why the argument comes first: it is the form a
+# laptop actually has, and it lets one laptop check two hosts running two
+# different images.
+#
+# The default names no machine. An image named after one host is wrong on every
+# other host, and this repository is published; a deployed host keeps its own
+# image name in /etc/devbox/config, which install.sh writes.
+config_image="$(
+  # shellcheck source=/dev/null
+  [ -r /etc/devbox/config ] && . /etc/devbox/config
+  printf '%s' "${DEVBOX_WORKSPACE_IMAGE:-devbox-workspace-base:latest}"
+)"
+IMAGE="${2:-${DEVBOX_WORKSPACE_IMAGE:-$config_image}}"
+
+# The name is interpolated into a remote shell command below, so it is checked
+# against the character set a Docker reference can actually use. Anything else
+# would be an argv this script builds out of its own arguments and hands to
+# another machine's shell. install.sh applies this same check to the same
+# value, and the two must agree: a name install.sh refuses must not reach a
+# remote shell through this file instead. All three sources above are checked,
+# because the environment and /etc/devbox/config are no more trusted than this
+# script's own arguments.
+case "$IMAGE" in
+  ""|*[!A-Za-z0-9._:/@-]*) echo "devbox-image-check: refusing image name '$IMAGE': allowed characters are A-Za-z0-9._:/@-" >&2; exit 2 ;;
+esac
+
+# The feature list has the same precedence, read in its own subshell for the same
+# reason: an argument beats the environment, the environment beats
+# /etc/devbox/config, and nothing in that file may overwrite what the caller
+# exported. Every argument after the image is a feature name, so both
+# `devbox-image-check host img "node python"` and
+# `devbox-image-check host img node python` say the same thing, which matters
+# because the config file spells the list as one space-separated string.
+#
+# Each arm is asked whether the key is SET, never whether it is non-empty, and
+# the three are told apart. An empty list and an absent list are different
+# answers with different fixes, and reading them as one is what put the
+# hardcoded defaults below. The subshell reports through its EXIT STATUS,
+# because a config that sets DEVBOX_FEATURES="" and a config that never mentions
+# the key both print nothing.
+#
+# DEVBOX_FEATURES is unset inside that subshell first, so what comes back
+# describes /etc/devbox/config and nothing else. Without the unset, a caller who
+# exported the key would see its own value reported back as the host's record,
+# which is the one thing the config arm exists to tell it.
+config_features=""
+config_features_set=0
+if config_features="$(
+      unset DEVBOX_FEATURES
+      # shellcheck source=/dev/null
+      [ -r /etc/devbox/config ] && . /etc/devbox/config
+      [ -n "${DEVBOX_FEATURES+x}" ] || exit 1
+      printf '%s' "$DEVBOX_FEATURES"
+    )"; then
+  config_features_set=1
+fi
+
+# No default list, and the manifest design says there must not be one. The three
+# names that used to sit here were a survival of the seven-tool list this file's
+# header records: a base-only deployment failed deploy.sh step 7 for
+# postgres-client, node and python it never selected, and the FAIL lines named
+# tools the operator had not asked for. An EMPTY list is now base only, which is
+# a real deployment and checks base.probe alone; a list that NO source supplies
+# is a refusal, because a run that guesses reports green over a list the
+# deployment never built.
+FEATURES=""
+features_origin=""
+if [ "$#" -gt 2 ]; then
+  shift 2
+  FEATURES="$*"
+  features_origin="the arguments after the image"
+elif [ -n "${DEVBOX_FEATURES+x}" ]; then
+  FEATURES="$DEVBOX_FEATURES"
+  features_origin="DEVBOX_FEATURES in this environment"
+elif [ "$config_features_set" = 1 ]; then
+  FEATURES="$config_features"
+  features_origin="DEVBOX_FEATURES in /etc/devbox/config"
+else
+  echo "devbox-image-check: no feature list from any source: no feature arguments, no DEVBOX_FEATURES in this environment, and no DEVBOX_FEATURES in /etc/devbox/config" >&2
+  echo "devbox-image-check: name the features after the image, or export DEVBOX_FEATURES, or run 'deploy.sh' so install.sh records this host's list in /etc/devbox/config. For an image built from the base alone, pass DEVBOX_FEATURES=\"\" and the base probes still run." >&2
+  exit 2
+fi
+
+# The manifest is resolved rather than assumed, the way every executable here
+# resolves the shared library: beside the checkout one level up, and
+# /usr/local/lib/devbox/workspace on a provisioned host, where install.sh puts
+# it. DEVBOX_FEATURES_DIR overrides both, for a deployment that renders from a
+# directory of its own. $_here is the one the library resolver at the top of this
+# file already computed, so the manifest and the library are always looked for
+# beside the same resolved copy of this script.
+FEATURES_DIR="${DEVBOX_FEATURES_DIR:-}"
+if [ -z "$FEATURES_DIR" ]; then
+  for _c in "$_here/../workspace/features" /usr/local/lib/devbox/workspace/features; do
+    [ -d "$_c" ] && { FEATURES_DIR="$_c"; break; }
+  done
+fi
+[ -n "$FEATURES_DIR" ] || {
+  echo "devbox-image-check: no workspace manifest beside $_here or in /usr/local/lib/devbox/workspace" >&2
+  echo "devbox-image-check: deploy it with 'devbox server install $HOST', or set DEVBOX_FEATURES_DIR" >&2
+  exit 2
+}
+# The base's probes sit beside the base itself, one directory up from the
+# features. Read through the resolved features directory rather than resolved
+# again, so a DEVBOX_FEATURES_DIR override moves both together and can never
+# check one manifest's features against another manifest's base.
+BASE_PROBE="$FEATURES_DIR/../base.probe"
+
+# The rule client/libexec/devbox-verify's require_safe_name applies, applied here
+# for the same reason. A feature name becomes a PATH under the features
+# directory, and a probe token becomes part of a command that runs as ROOT on the
+# devbox, so both are checked against the characters they may contain before
+# either leaves this script. Both come from files somebody else writes: a
+# deployment's config, a feature's probe, and eventually a project's committed
+# DEVBOX_REQUIRES.
+require_safe_name() {
+  local label="$1" value="$2" origin="$3"
+  case "$value" in
+    ""|-*|*[!A-Za-z0-9._-]*) ;;
+    # Stripping the dots tests every all-dots value at once. Listing them
+    # instead is what left `.` and `...` accepted while `..` was refused.
+    *) [ -z "${value//./}" ] || return 0 ;;
+  esac
+  echo "devbox-image-check: refusing $label '$value' from $origin: allowed characters are A-Za-z0-9._-, and it may not be all dots or start with a dash" >&2
+  exit 2
+}
+# A path token is the same rule plus the separator. It is not checked for `..`,
+# which `test -e` inside a throwaway container may harmlessly follow; it is
+# checked for everything a shell would act on, because this value is what the
+# remote root shell parses.
+require_safe_path() {
+  local value="$1" origin="$2"
+  case "$value" in
+    /*) [ -z "${value//[A-Za-z0-9._\/-]/}" ] && return 0 ;;
+  esac
+  echo "devbox-image-check: refusing path probe '$value' from $origin: it must be absolute and use only A-Za-z0-9._/-" >&2
+  exit 2
+}
+
+# ${DEVBOX_...} in a probe is filled from the environment, and nothing else is.
+# A probe file is READ, never evaluated: no eval and no source, so a token can
+# name a variable but can never run a command.
+#
+# An unset or empty variable is a refusal rather than a token with a hole in it.
+# That is the same guard ffmpeg.Dockerfile puts on its build argument, and for
+# the same reason: an empty pin turns "ffmpeg=7.1.0" into "ffmpeg=", which every
+# version string in the world contains, so the one check that catches a drifted
+# image would report ok on all of them.
+expand_token() {
+  local tok="$1" origin="$2" name value passes=0
+  while [[ "$tok" =~ \$\{(DEVBOX_[A-Z0-9_]+)\} ]]; do
+    name="${BASH_REMATCH[1]}"
+    value="${!name:-}"
+    if [ -z "$value" ]; then
+      echo "devbox-image-check: $origin needs $name, which is unset or empty; set it in the deployment config or in this environment" >&2
+      return 1
+    fi
+    tok="${tok//\$\{$name\}/$value}"
+    # A value that itself spells ${DEVBOX_...} would substitute forever. Eight
+    # passes is more nesting than a version string can have, and the ninth is a
+    # refusal rather than a hang nobody can interrupt over ssh.
+    passes=$((passes + 1))
+    if [ "$passes" -gt 8 ]; then
+      echo "devbox-image-check: $origin expands through more than eight variables; one of them refers to another" >&2
+      return 1
+    fi
+  done
+  printf '%s' "$tok"
+}
+
+# Name the image in the output. A FAIL that does not say which image failed
+# sends the reader to the wrong host when a laptop checks more than one. The
+# feature list is printed for the same reason one step further back: a report
+# that does not say which list it derived from cannot be told apart from a
+# report that derived a short one. The ORIGIN is printed with the list for the
+# same reason one step further back again: three sources can supply it, and a
+# green report that named the list but not where it came from is what let this
+# file report over its own guess.
+printf 'checking %s on %s\n' "$IMAGE" "$HOST"
+printf 'features %s (from %s)\n' "${FEATURES:-none, so the base alone}" "$features_origin"
+
+# One `docker run --rm` per probe. Only the image name and a tool NAME or PATH
+# ever reach that remote root shell, and each is checked against a character set
+# first. A version string is never sent at all: the binary reports its version,
+# the output comes back here, and the comparison happens on this machine.
+in_image() { ssh -o BatchMode=yes "$HOST" "docker run --rm $IMAGE $*"; }
+
+fail=0
+run_probe() {
+  local origin="$1" tok="$2" name want got first
+  case "$tok" in
+    /*)
+      if in_image test -e "$tok" >/dev/null 2>&1; then
+        printf '  ok   %s is in the image\n' "$tok"
+      else
+        printf '  FAIL %s is not in the image, and %s requires it\n' "$tok" "$origin"
+        fail=1
+      fi ;;
+    *=*)
+      name="${tok%%=*}"
+      want="${tok#*=}"
+      # A Debian pin carries an epoch (7:7.1.0); the binary prints 7.1.0-1+deb13u1
+      # and has never heard of one. Comparing the raw pin makes a correctly
+      # pinned image report FAIL on every single run, and a check that always
+      # fails is a check nobody reads. The epoch is dropped for the COMPARISON
+      # only: the fragment still installs the pin exactly as the deployment
+      # wrote it.
+      #
+      # That rule now lives in devbox_version_match_text, in the shared library,
+      # because devbox-runner check-requires compares the same token format and
+      # DID NOT drop the epoch. One token passing here and failing there is two
+      # rules for one format. The collect pass below already refused every pin
+      # this call can reject, so a failure here is unreachable rather than
+      # unhandled; set -e ends the run if that ever stops being true.
+      want="$(devbox_version_match_text "$want")"
+      # `|| got=""` matters: with the program entirely missing, the remote
+      # command exits 127, and set -e would otherwise treat that as fatal right
+      # here, killing the script before this exact mismatch is ever reported:
+      # the one case this check exists to catch.
+      #
+      # The tool's stderr is merged INSIDE the container, and docker's own stderr
+      # is still dropped outside it. Both halves of that matter.
+      #
+      # Merged, because a version banner is not reliably on stdout: `ffmpeg
+      # --version` writes to STDERR and leaves stdout empty, while `ffmpeg
+      # -version` writes to stdout. This ran `--version` with stderr dropped, so
+      # a correctly built image reported ffmpeg as "(missing)" and the first real
+      # deploy against a live host refused to finish over an image that was fine.
+      # The hardcoded check this replaced used `-version` and never saw it; the
+      # generic rewrite assumed every tool answers `--version` on stdout.
+      #
+      # Inside, because docker's own failure text quotes the image reference, so
+      # an image tagged with a version string would otherwise satisfy a version
+      # probe out of an error message. The redirection is in the container's
+      # shell, so only the TOOL's stderr is captured.
+      #
+      # This is deliberately the same probe devbox-runner check-requires builds
+      # for the same token format. Two implementations of one rule that disagreed
+      # is what produced that false FAIL: this side dropped the stream the other
+      # side merged.
+      # `|| true`, NOT `|| got=""`. The verdict is the OUTPUT, never the exit
+      # status, because a tool may print its version and then fail: `ffmpeg
+      # --version` writes the whole banner and exits non-zero with
+      # "Unrecognized option '-version'". Clearing the capture on failure threw
+      # that banner away and reported a correctly built image as "(missing)",
+      # which is what made the first real deploy against a live host refuse to
+      # finish. The clause is only here so `set -e` does not end the run before
+      # the mismatch below is printed, which is the one case this check exists
+      # to catch.
+      #
+      # A tool that is genuinely absent leaves "not found" in $got, which
+      # contains no version and fails the comparison with a message naming what
+      # the image actually said. That is a better report than "(missing)".
+      #
+      # devbox-runner check-requires reaches the same verdict by piping into
+      # `grep -qF`, so the pipeline's status is grep's and the tool's exit code
+      # never enters into it. Same rule, arrived at from the other side.
+      got="$(in_image "sh -c '$name --version 2>&1'")" || true
+      first="${got%%$'\n'*}"
+      case "$got" in
+        *"$want"*)
+          printf '  ok   %s reports "%s", matching the pin %s\n' "$name" "$first" "$want" ;;
+        *)
+          printf '  FAIL %s reports "%s", and %s pins %s; two builds encode different bytes, so a gate that asserts on encoded output passes on one machine and fails on the other\n' \
+            "$name" "${first:-(missing)}" "$origin" "$want"
+          fail=1 ;;
+      esac ;;
+    *)
+      # `command -v` rather than `test -x`, because PATH is what a gate uses and
+      # a binary outside it is a binary the gate cannot run. The single quotes
+      # are the remote shell's: $tok passed require_safe_name, so it holds no
+      # quote of its own to close them with.
+      if in_image "sh -c 'command -v $tok'" >/dev/null 2>&1; then
+        printf '  ok   %s is installed\n' "$tok"
+      else
+        printf '  FAIL %s is not installed, and %s requires it\n' "$tok" "$origin"
+        fail=1
+      fi ;;
+  esac
+}
+
+# ── every probe is collected and checked before one runs ─────────────────────
+#
+# Two passes, and the split is the point. A refusal that arrives after a screen
+# of `ok` lines reads as a partial pass, and the refusals here are the ones an
+# operator most needs to see whole: an unset pin, an unknown feature, a token
+# that may not reach a remote root shell. Nothing is run until every token in
+# every probe file has a value and has passed its character check.
+origins=()
+tokens=()
+
+# One probe per line, and a line may hold several space-separated tokens, because
+# that is exactly how a project spells DEVBOX_REQUIRES. Read into an array rather
+# than left unquoted: word splitting is wanted, pathname expansion is not, and an
+# unquoted /usr/share/* would otherwise be matched against THIS machine's disk.
+# A line whose first non-blank character is # is a comment; a token can never
+# hold one, since # is outside the character set a token may use.
+collect_probe_file() {
+  local file="$1" origin="$2" line trimmed raw tok
+  local -a words=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in ''|'#'*) continue ;; esac
+    read -r -a words <<<"$trimmed"
+    for raw in "${words[@]}"; do
+      tok="$(expand_token "$raw" "$origin")" || exit 2
+      case "$tok" in
+        /*)  require_safe_path "$tok" "$origin" ;;
+        *=*)
+          require_safe_name "probe" "${tok%%=*}" "$origin"
+          # Asked of the SHARED rule, in the collect pass, so a pin that names no
+          # version once its epoch is removed is refused before any probe runs.
+          # `ffmpeg=7:` passes a plain non-empty test and then compares as the
+          # empty string, which every version banner contains, so the one check
+          # that catches a drifted image would report ok on all of them.
+          devbox_version_match_text "${tok#*=}" >/dev/null \
+            || { echo "devbox-image-check: $origin probe '$raw' names no version after the =" >&2; exit 2; } ;;
+        *)   require_safe_name "probe" "$tok" "$origin" ;;
+      esac
+      origins+=("$origin")
+      tokens+=("$tok")
+    done
+  done <"$file"
+}
+
+# The base is collected first and is not optional. socat and the dev user live in
+# Dockerfile.base rather than in a feature, so no feature list would ever name
+# them, and an image missing socat fails at the runner's 127.0.0.1:5435
+# forwarder minutes into a gate, reported as a database error.
+[ -r "$BASE_PROBE" ] || {
+  echo "devbox-image-check: no base probe at $BASE_PROBE; the manifest beside $FEATURES_DIR is incomplete" >&2
+  exit 2
+}
+collect_probe_file "$BASE_PROBE" "the workspace base"
+
+# read -r -a rather than an unquoted $FEATURES, for the reason above: word
+# splitting is wanted and pathname expansion is not. A list holding a `*` would
+# otherwise expand against this laptop's working directory and be checked as
+# whatever files happen to sit there.
+read -r -a feature_list <<<"$FEATURES"
+for feature in ${feature_list[@]+"${feature_list[@]}"}; do
+  require_safe_name "feature" "$feature" "the resolved feature list"
+  probe="$FEATURES_DIR/$feature.probe"
+  if [ ! -r "$probe" ]; then
+    echo "devbox-image-check: unknown feature '$feature': there is no $probe" >&2
+    echo "devbox-image-check: an unchecked feature is a layer nobody can prove landed, so this is a refusal rather than a skip" >&2
+    exit 2
+  fi
+  collect_probe_file "$probe" "feature $feature"
+done
+
+i=0
+while [ "$i" -lt "${#tokens[@]}" ]; do
+  run_probe "${origins[$i]}" "${tokens[$i]}"
+  i=$((i + 1))
+done
+exit "$fail"

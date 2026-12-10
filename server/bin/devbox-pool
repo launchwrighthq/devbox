@@ -1,0 +1,3749 @@
+#!/bin/bash
+# A counting semaphore over the devbox's vCPUs, with no daemon.
+#
+# MEASURED: on a small host, one large parallel job already saturated every
+# core, and more workers bought almost nothing. So the pool exists to stop a
+# SECOND large job from halving both, not to pack the machine.
+#
+# MEASURED on a larger host: two gates held all the tokens between them, a
+# third job was refused for want of tokens, and the load average was a fraction
+# of the core count with most memory free. The pool was full and the machine
+# was mostly idle.
+#
+# A token is a RESERVATION and not a core. Test work waits on subprocesses, on
+# Postgres and on the disk, so a job can reserve several times the CPU it uses,
+# and a gate's critical path is single threaded in places, such as a type check.
+# Nobody has measured what a large box should hand one gate, so this file states
+# the gap rather than inventing a new figure, and `status` prints the load
+# average beside the reservation so a person reading it sees the same gap.
+#
+# State, all under $DEVBOX_POOL_DIR:
+#   lock          the flock target guarding every read-modify-write
+#   grants/<pid>  one file per running job, holding its token count
+#   meta/<pid>    that grant's identity, age and label: "<starttime> <granted epoch> <slug>",
+#                 then lines read by their first word, never by position:
+#                 "max-seconds <N>" when the caller set one, "container <ws-name>"
+#                 and "container-id <64 hex>" for a docker exec run,
+#                 "run <run id>" when the client sent one, and
+#                 "go <epoch>" once the gate starts
+#   queue/<seq>.<pid>  FIFO tickets, so a large job is not starved by small ones:
+#                 "<want> <min> <slug>", then lines read by their first word:
+#                 "starttime <N>", and "run <run id>" when the client sent one
+#   history/<slug>  up to HISTORY_KEEP finished durations, newest last
+#   stopped/<pid>.<starttime>  why the watchdog or the cancel verb stopped that
+#                 run, read by the run: the reason, then "cancel" for a cancel
+#   seeds/<slug>  the span of the last seed of that workspace, written by
+#                 devbox-runner seed: "<pid> <starttime> <start epoch> <end
+#                 epoch or ->", read by a held run of that workspace (_hold)
+#
+# A grant is keyed by PID and reaped when that PID is gone. That is the whole
+# crash-safety story: a killed job leaks nothing, because nothing but the
+# process itself asserts the grant is live.
+#
+# That story covers a job that DIES and none of a job that HANGS. Measured three
+# times in one day: a leaked test transaction left a gate blocked forever on
+# a Postgres lock, `kill -0` answered "alive" on every pass, and the job's
+# tokens never came back. On a laptop that wedges one developer; on a shared
+# devbox it starves every other project, which is this file's fault and not the
+# branch's. meta/<pid> records the two things liveness cannot see, the process
+# IDENTITY and the grant's AGE.
+#
+# This file only REPORTS on them. `devbox-runner reconcile` owns every reclaim,
+# because taking a grant back from a gate that is merely SLOW causes exactly the
+# over-subscription the pool exists to prevent.
+set -uo pipefail
+
+DIR="${DEVBOX_POOL_DIR:-/run/devbox-pool}"
+
+# Where a deployment records this host's capacity. server/install.sh writes
+# DEVBOX_TOTAL_TOKENS and DEVBOX_MAX_JOBS here, and until this read existed
+# nothing on the host consumed either one: this file never sourced the config
+# and no systemd unit puts those names in an environment, so every capacity line
+# ever written there fell through to nproc and 3. A key that looks effective and
+# is not is a defect this repository has already shipped once.
+#
+# The path is a literal and is never taken from the environment. A settable
+# config path would let any caller pick a file for this program to source, which
+# is a way to run code, not a way to set a number.
+CONFIG_FILE=/etc/devbox/config
+
+# The operator's drain (lib/devbox-lib.sh, devbox_drain_read). While it exists
+# this pool grants nothing, under either admission rule, and every running
+# grant goes on. A literal, for the reason CONFIG_FILE gives, and so a test
+# rewrites this one line in a copy of the file.
+DRAIN_FILE=/etc/devbox/drain
+
+# Where the kernel reports pressure stall information, the share of wall time
+# in which runnable work waited for memory or I/O. MEASURED on a host whose
+# load average read calm: a small memory pressure, with swap in use, was the
+# one figure that named its shortage, and a token count saw none of it. CPU is
+# judged by idle cores instead, and PROC_STAT below says why. A literal, for
+# the reason MEMINFO gives below; tests rewrite this one line in a copy of the
+# file.
+PRESSURE_DIR=/proc/pressure
+
+# Does that file source at all? A line an operator typed as
+# `DEVBOX_TOTAL_TOKENS=40 tokens` is valid shell: it sets the name for the
+# duration of a command called `tokens`, which does not exist, so the assignment
+# never happens and the import below reads the key as absent. That is this
+# work's own defect wearing another face, a capacity line that looks effective
+# and is not, and it must not pass without a word.
+#
+# It is REPORTED and never fatal. `.` answers with the status of the file's LAST
+# line, so this sees a bad line at the end and not one in the middle; it is a
+# warning for that reason, and because refusing here would stop a pool that
+# works today over a config that ends in a test that is merely false. The pool
+# is what stands between two large gates and a thrashing box, so it does not
+# stop itself over a file it can carry on without.
+#
+# The probe runs in a SUBSHELL like the imports, so nothing it assigns reaches
+# this shell. Its stdout is dropped, because a config that prints is not this
+# program's output; its stderr is kept, because bash names the failing line
+# there and that line is the repair. The imports below silence their own copy of
+# that message, so a person is told once rather than three times.
+CONFIG_SOURCES=1
+if [ -r "$CONFIG_FILE" ]; then
+  # shellcheck source=/dev/null
+  ( . "$CONFIG_FILE" ) >/dev/null || CONFIG_SOURCES=0
+fi
+
+# Import ONE named key from that file, in a SUBSHELL, and take back nothing
+# else.
+#
+# The DEVBOX_TOTAL_TOKENS comment below records why the pool's total may never
+# come from DEVBOX_TOKENS. The config file is a THIRD place that name can
+# appear, and `. /etc/devbox/config` in THIS shell would import it: a pool
+# command invoked from inside an already-granted job would then read one job's
+# grant, e.g. 4, as the whole pool's total and over-grant from there, which is
+# the exact bug that comment describes. The subshell also keeps every other
+# assignment in that file out of this program. DEVBOX_POOL_DIR above, and
+# DEVBOX_MAX_GRANT_SECONDS and the deadline below, are read from the environment
+# alone: a line recorded in a config file must not be able to move this pool's
+# state directory or turn its age check off.
+#
+# The key is unset inside the subshell first, so what comes back describes the
+# FILE and nothing else. Without that, a caller who exported the key would read
+# its own value back as the host's record.
+#
+# The answer is the EXIT STATUS, and the value is only what it carries. A file
+# that says DEVBOX_TOTAL_TOKENS= and a file that never mentions the key both
+# print nothing, and they are different answers with different repairs: the
+# first is an operator who wrote a line and meant something by it, and it is
+# refused below rather than replaced by nproc. An absent file, an unreadable one
+# and a file that never names the key report "not set" and fall through.
+_config_key() {
+  local key="$1"
+  [ -r "$CONFIG_FILE" ] || return 1
+  (
+    unset "$key"
+    # Both streams go nowhere, and only the key comes back on the line below.
+    # The redirect binds to the source alone, never to that printf. A config
+    # that echoes anything would otherwise have its own output read as part of
+    # the value, and this program would refuse a host over a message rather than
+    # over a capacity. The probe above drops the same two streams for the same
+    # reason, and it is what tells a person the file misbehaved.
+    # shellcheck source=/dev/null
+    # PARSING and RUNNING are two different failures, and only the first one
+    # makes the file untrustworthy.
+    #
+    # A file that does not parse is refused whole: bash stops at the syntax
+    # error, so it may already have set some names and not others, and half a
+    # capacity is worse than none. That is what falls back to nproc and 3.
+    #
+    # A file that parses but whose LAST command returns non-zero is a file whose
+    # capacity lines are perfectly good. Sourcing returns that last status, so
+    # gating on it discarded the whole config and dropped the pool back to nproc,
+    # which is the exact defect this reader was written to end, on a condition
+    # nobody would think to test.
+    #
+    # bash -n asks the first question on its own, so the source below can ignore
+    # the second.
+    bash -n "$CONFIG_FILE" 2>/dev/null || exit 1
+    # shellcheck source=/dev/null
+    . "$CONFIG_FILE" >/dev/null 2>&1 || true
+    [ -n "${!key+x}" ] || exit 1
+    printf '%s' "${!key}"
+  )
+}
+
+# Precedence, highest first: this environment, then $CONFIG_FILE, then nproc for
+# the total and 3 for the jobs, exactly as before this file read anything. An
+# operator who exports DEVBOX_TOTAL_TOKENS and runs the pool by hand must beat
+# what a host recorded months ago, a host's record must beat a default that only
+# ever describes the hardware, and an un-redeployed host must not move at all.
+#
+# Each arm asks whether the name is SET, never whether it holds something. An
+# operator who writes DEVBOX_TOTAL_TOKENS= wrote a line and meant something by
+# it, and reading that as "unset" would answer a deliberate blank with nproc.
+# The refusal below names the empty value and the file it is in.
+#
+# Each value carries the NAME of the place it came from, because the refusal
+# below has to send a person somewhere. "refusing '16x'" names no file to edit.
+#
+# DEVBOX_TOKENS also names the per-job grant count cmd_run exports to the
+# command it wraps, below. Reading the pool's total from that same name would
+# make a pool command invoked from inside an already-granted job (nothing
+# does this today, but nothing stops it either) see its own grant, e.g. 4, as
+# the whole pool's total, and over-grant from there: the one thing this file
+# exists to prevent. DEVBOX_TOTAL_TOKENS names the total unambiguously; the
+# fallback to DEVBOX_TOKENS keeps today's callers and tests working unchanged.
+#
+# That legacy name sits BELOW the config file, and the rank is the point. Every
+# process inside a granted job carries DEVBOX_TOKENS=<that job's grant>, because
+# cmd_run puts it there. On a host that records a total, a pool command run from
+# inside a 10-token job must read the machine's 40 and not that job's 10: the
+# config file is a statement about the MACHINE, and DEVBOX_TOKENS in an
+# environment may be a statement about one JOB. On a host that records nothing
+# the legacy name still names the total, which is what keeps today's callers
+# working. DEVBOX_TOKENS is never imported from the config file either, for the
+# same reason, and _config_key above is what guarantees it.
+#
+# One function, run at start-up and again by _capacity_reread on every pass of
+# cmd_acquire's wait, so a waiting run and a new run read the same rule. It sets
+# the CAP_ names and nothing else, because the wait compares them with the
+# values it holds before it takes them. The memory pair is read here too, for
+# the reasons the memory section below gives.
+_capacity_read() {
+  if [ -n "${DEVBOX_TOTAL_TOKENS+x}" ]; then
+    CAP_TOTAL="$DEVBOX_TOTAL_TOKENS"; CAP_TOTAL_FROM="DEVBOX_TOTAL_TOKENS in this environment"
+  elif CAP_TOTAL="$(_config_key DEVBOX_TOTAL_TOKENS)"; then
+    CAP_TOTAL_FROM="DEVBOX_TOTAL_TOKENS in $CONFIG_FILE"
+  elif [ -n "${DEVBOX_TOKENS+x}" ]; then
+    CAP_TOTAL="$DEVBOX_TOKENS"; CAP_TOTAL_FROM="DEVBOX_TOKENS in this environment"
+  else
+    CAP_TOTAL="$(nproc)"; CAP_TOTAL_FROM="nproc, which this file falls back to"
+  fi
+  if [ -n "${DEVBOX_MAX_JOBS+x}" ]; then
+    CAP_MAX_JOBS="$DEVBOX_MAX_JOBS"; CAP_MAX_JOBS_FROM="DEVBOX_MAX_JOBS in this environment"
+  elif CAP_MAX_JOBS="$(_config_key DEVBOX_MAX_JOBS)"; then
+    CAP_MAX_JOBS_FROM="DEVBOX_MAX_JOBS in $CONFIG_FILE"
+  else
+    CAP_MAX_JOBS=3; CAP_MAX_JOBS_FROM="this file's own default of 3"
+  fi
+  # The headroom the box keeps for everything that is not a gate: the OS,
+  # docker, the shared Postgres and the shared broker. 6g is a typical sum of
+  # the four. An empty value in the environment reads as unset, and an empty
+  # line in the file is kept, as both always were: _memory_admits reads a value
+  # it cannot parse as "cannot say", and status names it.
+  if [ -n "${DEVBOX_MEMORY_RESERVE:-}" ]; then
+    CAP_RESERVE="$DEVBOX_MEMORY_RESERVE"; CAP_RESERVE_FROM="DEVBOX_MEMORY_RESERVE in this environment"
+  elif CAP_RESERVE="$(_config_key DEVBOX_MEMORY_RESERVE)"; then
+    CAP_RESERVE_FROM="DEVBOX_MEMORY_RESERVE in $CONFIG_FILE"
+  else
+    CAP_RESERVE=6g; CAP_RESERVE_FROM="this file's own default of 6g"
+  fi
+  # The free memory a new job must find beyond the reserve. 12g is a round
+  # default, and a deployment sets it to the peak of its own gates.
+  if [ -n "${DEVBOX_MEMORY_HEADROOM:-}" ]; then
+    CAP_HEADROOM="$DEVBOX_MEMORY_HEADROOM"; CAP_HEADROOM_FROM="DEVBOX_MEMORY_HEADROOM in this environment"
+  elif CAP_HEADROOM="$(_config_key DEVBOX_MEMORY_HEADROOM)"; then
+    CAP_HEADROOM_FROM="DEVBOX_MEMORY_HEADROOM in $CONFIG_FILE"
+  else
+    CAP_HEADROOM=12g; CAP_HEADROOM_FROM="this file's own default of 12g"
+  fi
+  # The admission rule and its six keys (docs/pool.md section 3.2). Read here
+  # beside the capacity, so a queued run picks up a changed rule or limit on
+  # its next pass, as it does a changed job limit.
+  _capacity_key DEVBOX_ADMISSION pressure CAP_ADMISSION
+  _capacity_key DEVBOX_ADMIT_SETTLE 30 CAP_ADMIT_SETTLE
+  _capacity_key DEVBOX_ADMIT_BUSY_DELAY 60 CAP_ADMIT_BUSY_DELAY
+  _capacity_key DEVBOX_ADMIT_CPU_IDLE 25 CAP_ADMIT_CPU_IDLE
+  _capacity_key DEVBOX_ADMIT_MEMORY_PRESSURE 5 CAP_ADMIT_MEMORY_PRESSURE
+  _capacity_key DEVBOX_ADMIT_IO_PRESSURE 10 CAP_ADMIT_IO_PRESSURE
+}
+# One key by the memory pair's precedence: a non-empty value in this
+# environment, then $CONFIG_FILE, then the default $2. Sets the variable named
+# $3, and its origin in $3_FROM. The four arms above were written out before the
+# five admission keys came, and five more copies of one rule is where two of
+# them drift.
+_capacity_key() {
+  local key="$1" default="$2" var="$3" v
+  if [ -n "${!key:-}" ]; then
+    printf -v "$var" '%s' "${!key}"; printf -v "${var}_FROM" '%s' "$key in this environment"
+  elif v="$(_config_key "$key")"; then
+    printf -v "$var" '%s' "$v"; printf -v "${var}_FROM" '%s' "$key in $CONFIG_FILE"
+  else
+    printf -v "$var" '%s' "$default"; printf -v "${var}_FROM" '%s' "this file's own default of $default"
+  fi
+}
+# The config file's identity: inode, size and mtime in seconds, or "none" when
+# it is absent or unreadable. Taken BEFORE each read, so an edit that lands
+# while the file is read is still a change on the next pass. stat's complaint
+# about an absent file is dropped, because "none" is the answer to that.
+#
+# An edit in the same second as the stamp, to a file of the same size, written
+# in place, leaves the stamp unchanged. So a stamp whose mtime is this very
+# second is kept as "unsettled", and _capacity_reread reads the file again on
+# the next pass whatever the stamp says.
+_capacity_stamp() {
+  local now
+  CAP_STAMP="$(stat -c '%i %s %Y' "$CONFIG_FILE" 2>/dev/null)" || CAP_STAMP=none
+  printf -v now '%(%s)T' -1
+  CAP_SETTLED=1
+  [ "${CAP_STAMP##* }" != "$now" ] || CAP_SETTLED=0
+}
+_capacity_stamp
+_capacity_read
+TOTAL="$CAP_TOTAL"; TOTAL_FROM="$CAP_TOTAL_FROM"
+MAX_JOBS="$CAP_MAX_JOBS"; MAX_JOBS_FROM="$CAP_MAX_JOBS_FROM"
+MEMORY_RESERVE="$CAP_RESERVE"
+# shellcheck disable=SC2034  # read as ${!from_var} in _capacity_take, which shellcheck cannot follow
+MEMORY_RESERVE_FROM="$CAP_RESERVE_FROM"
+MEMORY_HEADROOM="$CAP_HEADROOM"
+# shellcheck disable=SC2034  # read as ${!from_var} in _capacity_take, which shellcheck cannot follow
+MEMORY_HEADROOM_FROM="$CAP_HEADROOM_FROM"
+
+# Said after both origins are settled, so it can name what this pool is really
+# running on. A host whose config records 40 and whose nproc is 40 shows nothing
+# in its numbers, and the line above it is the only evidence the file was read
+# at all.
+[ "$CONFIG_SOURCES" = 1 ] || echo "devbox-pool: $CONFIG_FILE did not source cleanly, so a capacity recorded in it may never have been assigned. This pool is running on $TOTAL_FROM for its total and $MAX_JOBS_FROM for its job limit" >&2
+
+# Both values reach `[ -ge ]` inside pool_may_grant, and `[ x -ge y ]` on a word
+# prints an error and answers FALSE. False reads here as "does not fit yet", so
+# a typo in a config file would not fail: it would make every acquire wait out
+# the deadline while the pool reported a limit that is really off. That is the
+# same silent green as the DEVBOX_MAX_GRANT_SECONDS check below, and it takes
+# the same exit 2, because 1 is this file's "not yet".
+#
+# ZERO is refused with the rest. A total of 0 or a job limit of 0 grants
+# nothing, ever, which is a stopped pool wearing the face of a configured one.
+#
+# A LEADING ZERO is refused too, and that one is not pedantry: bash arithmetic
+# reads 010 as octal 8, so a config that wrote 016 would run a 14-token pool and
+# say 016 everywhere it printed the number.
+#
+# One test, used by the start-up check and by _capacity_reread. The second copy
+# of a check is where the two drift.
+#
+# Bounded to 9 digits as well as shaped. Bash arithmetic is int64, and the pool
+# SPENDS this number: `total - held` on a value past that range wraps negative,
+# pool_may_grant then refuses every request, or grants one it should not, and it
+# does so with exit 0 and nothing on stderr. A limit that turns itself off
+# silently is the failure this whole file exists to prevent, so the length is
+# checked here rather than discovered in the arithmetic.
+_is_positive_int() { [[ "$1" =~ ^[1-9][0-9]{0,8}$ ]]; }
+_require_positive_int() {
+  local value="$1" label="$2" origin="$3" example="$4"
+  _is_positive_int "$value" && return 0
+  echo "devbox-pool: refusing '$value' as $label, from $origin: write a positive integer with no leading zero, as in $example" >&2
+  exit 2
+}
+_require_positive_int "$TOTAL" "this pool's total tokens" "$TOTAL_FROM" 40
+_require_positive_int "$MAX_JOBS" "this pool's job limit" "$MAX_JOBS_FROM" 3
+
+# The admission keys (docs/pool.md section 3.2). Checked after the capacity,
+# because under pressure the total this pool reports is the host's core count
+# rather than DEVBOX_TOTAL_TOKENS, and _admission_apply sets it below.
+_is_admission() { [ "$1" = pressure ] || [ "$1" = tokens ]; }
+# A whole percent from 1 to 100, with no leading zero: a pressure limit. 0
+# would refuse every second job on a host whose idle pressure reads 0.00, and
+# above 100 no reading can reach.
+_is_percent() { [[ "$1" =~ ^[1-9][0-9]?$ ]] || [ "$1" = 100 ]; }
+# Whole seconds from 0, six digits at most, no leading zero: the busy wait,
+# where 0 turns it off. server/install.sh's delay class takes the same values.
+_is_seconds() { [[ "$1" =~ ^(0|[1-9][0-9]{0,5})$ ]]; }
+# Each admission key with the test it takes, the rule a refusal names and the
+# example it shows: "<key>|<variable>|<test>|<rule>|<example>". One table read
+# at start-up and by _capacity_reread, so the two refuse the same values.
+ADMISSION_KEYS=(
+  "DEVBOX_ADMISSION|ADMISSION|_is_admission|pressure or tokens|pressure"
+  "DEVBOX_ADMIT_SETTLE|ADMIT_SETTLE|_is_positive_int|a positive whole number of seconds with no leading zero|30"
+  "DEVBOX_ADMIT_BUSY_DELAY|ADMIT_BUSY_DELAY|_is_seconds|a whole number of seconds from 0, six digits at most, with no leading zero|60"
+  "DEVBOX_ADMIT_CPU_IDLE|ADMIT_CPU_IDLE|_is_percent|a whole percent from 1 to 100 with no leading zero|25"
+  "DEVBOX_ADMIT_MEMORY_PRESSURE|ADMIT_MEMORY_PRESSURE|_is_percent|a whole percent from 1 to 100 with no leading zero|5"
+  "DEVBOX_ADMIT_IO_PRESSURE|ADMIT_IO_PRESSURE|_is_percent|a whole percent from 1 to 100 with no leading zero|10"
+)
+# A typo in one of these must stop the pool, for the reason _require_positive_int
+# gives above: a limit that reads as "no limit" while every line says the rule
+# is on is the failure this file exists to prevent. _capacity_read set each
+# value in CAP_<variable> and its origin in CAP_<variable>_FROM.
+for _row in "${ADMISSION_KEYS[@]}"; do
+  IFS='|' read -r _key _var _test _rule _example <<<"$_row"
+  _cap="CAP_$_var"; _from="CAP_${_var}_FROM"
+  if ! "$_test" "${!_cap}"; then
+    echo "devbox-pool: refusing '${!_cap}' as $_key, from ${!_from}: write $_rule, as in $_example" >&2
+    exit 2
+  fi
+  printf -v "$_var" '%s' "${!_cap}"
+  printf -v "${_var}_FROM" '%s' "${!_from}"
+done
+
+# ── admission on pressure ────────────────────────────────────────────────────
+#
+# MEASURED with DEVBOX_CPU_LIMIT=0: the share of tokens granted ran far above
+# the share of cores in use. Hosts held every token, with a run queued, while
+# most of their cores stood idle; most of the large grants were still in npm ci
+# or rsync; and one small grant used several times its token count in cores. A
+# token is a number each project guesses once, and with the CPU limit off it
+# caps nothing, so it was wrong in both directions.
+#
+# So under DEVBOX_ADMISSION=pressure the head of the queue is granted when no
+# job runs, or when fewer than DEVBOX_MAX_JOBS jobs run, the host is healthy,
+# the newest grant is at least DEVBOX_ADMIT_SETTLE seconds old and the head has
+# queued for its busy wait (_pressure_admits). The grant is a worker hint
+# (_worker_hint), and the held and total this pool reports are the sum of the
+# running hints and the core count. DEVBOX_ADMISSION=tokens keeps the token
+# rule of pool_may_grant, untouched, as the rollback switch.
+
+# avg10 of the `some` or `full` line of one file under $PRESSURE_DIR, in
+# hundredths of a percent, or nothing when this host cannot say. The kernel
+# writes `avg10=<int>.<2 digits>`, and a percent never needs more than three
+# whole digits, so a longer field is not a reading and never reaches the
+# arithmetic. stderr is redirected before the open, for the reason
+# _pid_starttime gives: a missing file is an answer here, not a message.
+_pressure_avg10() {
+  local file="$1" kind="$2" k a
+  while read -r k a _; do
+    [ "$k" = "$kind" ] || continue
+    [[ "$a" =~ ^avg10=([0-9]{1,3})\.([0-9]{2})$ ]] || return 1
+    printf '%s' "$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]}))"
+    return 0
+  done 2>/dev/null <"$PRESSURE_DIR/$file"
+  return 1
+}
+
+# The two pressure readings admission takes, into PRESSURE_MEMORY and
+# PRESSURE_IO, each in hundredths of a percent. Fails, with PRESSURE_WHY, when
+# either cannot be read. The memory figure is `some`: any runnable task waited.
+# The I/O figure is `full`: every runnable task waited, because a gate's own
+# rsync and npm ci keep `some` I/O pressure up while the host still serves
+# every other run. CPU is judged by idle cores instead (_cpu_idle_sample).
+_pressure_read() {
+  PRESSURE_WHY=""
+  PRESSURE_MEMORY="$(_pressure_avg10 memory some)" || { PRESSURE_WHY="$PRESSURE_DIR/memory holds no some avg10"; return 1; }
+  PRESSURE_IO="$(_pressure_avg10 io full)" || { PRESSURE_WHY="$PRESSURE_DIR/io holds no full avg10"; return 1; }
+}
+
+# Hundredths of a percent as the kernel prints them.
+_pct() { printf '%d.%02d' "$(($1 / 100))" "$(($1 % 100))"; }
+
+# ── CPU: the idle share of all cores ─────────────────────────────────────────
+#
+# CPU is judged by idle cores, never by CPU pressure. MEASURED over samples
+# every 30 s: about one in seven samples at or above 20 % CPU `some` pressure
+# had fewer than half the cores busy, each one a host running a single gate.
+# The kernel weighs each CPU's stall time by that CPU's non-idle time, so a
+# fork-heavy gate on a few cores reads as pressure on the whole host, and a CPU
+# pressure limit would have refused a second run there while most of its cores
+# stood idle. The idle share counts every core.
+#
+# The figure is idle plus iowait over all time of the aggregate `cpu` line of
+# $PROC_STAT, as the difference of two readings. A queued pool process keeps
+# its own readings across its passes, never in a file, and takes the
+# difference against the kept reading closest to 10 s old and at least 2 s
+# old, so the figure is about as smooth as the avg10 of a pressure file. With
+# no such reading, on its first pass, it reads twice, 1 s apart. A literal,
+# for the reason MEMINFO gives; tests rewrite this one line in a copy.
+PROC_STAT=/proc/stat
+CPU_SEEN_T=(); CPU_SEEN_IDLE=(); CPU_SEEN_ALL=()
+CPU_IDLE=""
+CPU_IDLE_WHY=""
+
+# The aggregate `cpu` line of $PROC_STAT into STAT_IDLE (idle + iowait) and
+# STAT_ALL (user, nice, system, idle, iowait, irq, softirq and steal; guest
+# time is already inside user). Each field is held to 18 digits, so the sums
+# stay inside bash's int64.
+_stat_read() {
+  local name u n s i w q sq st v
+  read -r name u n s i w q sq st _ 2>/dev/null <"$PROC_STAT" || return 1
+  [ "$name" = cpu ] || return 1
+  for v in "$u" "$n" "$s" "$i" "$w" "$q" "$sq" "$st"; do
+    [[ "$v" =~ ^[0-9]{1,18}$ ]] || return 1
+  done
+  STAT_IDLE=$((i + w))
+  STAT_ALL=$((u + n + s + i + w + q + sq + st))
+}
+
+# The idle share of all cores now, into CPU_IDLE in hundredths of a percent,
+# or empty with CPU_IDLE_WHY. Run OUTSIDE the pool lock: the first reading of a
+# process sleeps 1 s, and every acquire on this host polls that lock.
+#
+# A $PROC_STAT that cannot be read leaves CPU_IDLE empty, and _pressure_healthy
+# reads that as not healthy for this pass, rather than admit on a CPU figure it
+# does not have. Rule 1 still grants on an empty host, and a missing
+# /proc/pressure, not this file, is what sends a host back to tokens.
+_cpu_idle_sample() {
+  local now i age d best=-1 pick=-1 base_idle base_all
+  local -a keep_t=() keep_i=() keep_a=()
+  CPU_IDLE=""; CPU_IDLE_WHY=""
+  printf -v now '%(%s)T' -1
+  if ! _stat_read; then
+    CPU_IDLE_WHY="$PROC_STAT holds no cpu line this program reads"
+    return 1
+  fi
+  for i in "${!CPU_SEEN_T[@]}"; do
+    age=$((now - CPU_SEEN_T[i]))
+    [ "$age" -ge 2 ] || continue
+    d=$((age - 10)); [ "$d" -ge 0 ] || d=$((-d))
+    if [ "$best" -lt 0 ] || [ "$d" -lt "$best" ]; then best="$d"; pick="$i"; fi
+  done
+  if [ "$pick" -ge 0 ]; then
+    base_idle="${CPU_SEEN_IDLE[pick]}"; base_all="${CPU_SEEN_ALL[pick]}"
+  else
+    base_idle="$STAT_IDLE"; base_all="$STAT_ALL"
+    CPU_SEEN_T+=("$now"); CPU_SEEN_IDLE+=("$STAT_IDLE"); CPU_SEEN_ALL+=("$STAT_ALL")
+    sleep 1
+    printf -v now '%(%s)T' -1
+    if ! _stat_read; then
+      CPU_IDLE_WHY="$PROC_STAT holds no cpu line this program reads"
+      return 1
+    fi
+  fi
+  CPU_SEEN_T+=("$now"); CPU_SEEN_IDLE+=("$STAT_IDLE"); CPU_SEEN_ALL+=("$STAT_ALL")
+  # Kept: the readings of the last 30 s, eight at most. A pass every
+  # DEVBOX_POOL_POLL seconds needs about six to always hold one near 10 s old.
+  for i in "${!CPU_SEEN_T[@]}"; do
+    [ $((now - CPU_SEEN_T[i])) -le 30 ] || continue
+    keep_t+=("${CPU_SEEN_T[i]}"); keep_i+=("${CPU_SEEN_IDLE[i]}"); keep_a+=("${CPU_SEEN_ALL[i]}")
+  done
+  while [ "${#keep_t[@]}" -gt 8 ]; do
+    keep_t=("${keep_t[@]:1}"); keep_i=("${keep_i[@]:1}"); keep_a=("${keep_a[@]:1}")
+  done
+  CPU_SEEN_T=("${keep_t[@]}"); CPU_SEEN_IDLE=("${keep_i[@]}"); CPU_SEEN_ALL=("${keep_a[@]}")
+  # A counter that did not move, or that moved backwards, is no reading.
+  if [ $((STAT_ALL - base_all)) -le 0 ] || [ $((STAT_IDLE - base_idle)) -lt 0 ]; then
+    CPU_IDLE_WHY="$PROC_STAT did not advance between two readings"
+    return 1
+  fi
+  CPU_IDLE=$(( (STAT_IDLE - base_idle) * 10000 / (STAT_ALL - base_all) ))
+}
+
+# The rule this pool runs, from DEVBOX_ADMISSION and what the host can report:
+# ADMIT_MODE is pressure or tokens, and PRESSURE_MISSING is 1 when pressure was
+# asked for and the host gives no readings. A kernel built without PSI, or
+# booted with psi=0, has no /proc/pressure or answers every read with an error,
+# and such a host cannot judge health at all, so it admits on tokens and says
+# so (cmd_acquire, status and the doctor line).
+#
+# Under pressure the total is the host's core count, which the worker hint
+# divides and the probe line and `status` report. CAP_TOTAL is replaced here,
+# so start-up and _capacity_reread take the same value from the same rule.
+# nproc answers the cores this process may run on, which on a host is all of
+# them.
+PRESSURE_MISSING=0
+ADMIT_MODE=tokens
+_admission_apply() {
+  local cores
+  ADMIT_MODE=tokens; PRESSURE_MISSING=0
+  [ "$ADMISSION" = pressure ] || return 0
+  if ! _pressure_read; then
+    PRESSURE_MISSING=1
+    return 0
+  fi
+  ADMIT_MODE=pressure
+  cores="$(nproc 2>/dev/null)" || cores=""
+  CAP_TOTAL="$cores"
+  CAP_TOTAL_FROM="this host's core count from nproc, because the admission is pressure, from $ADMISSION_FROM"
+}
+_admission_apply
+if [ "$ADMIT_MODE" = pressure ]; then
+  TOTAL="$CAP_TOTAL"; TOTAL_FROM="$CAP_TOTAL_FROM"
+  _require_positive_int "$TOTAL" "this pool's total" "$TOTAL_FROM" 16
+fi
+
+# The one line a run prints when pressure was asked for and the host gives no
+# readings. Once per process: a queued run passes the grant check every
+# DEVBOX_POOL_POLL seconds.
+PRESSURE_SAID=0
+_pressure_missing_say() {
+  [ "$PRESSURE_MISSING" = 1 ] && [ "$PRESSURE_SAID" = 0 ] || return 0
+  PRESSURE_SAID=1
+  echo "devbox-pool: no pressure readings, admitting on tokens" >&2
+}
+
+# Is this host drained? Sets DRAIN_SINCE and DRAIN_REASON for devbox_drain_text.
+_drained() { devbox_drain_read "$DRAIN_FILE"; }
+
+# The one line a queued run prints when it meets a drain, once per drain it
+# meets: the run waits on, and a person reading the pool's stderr must see
+# why its turn does not come while the host looks idle.
+DRAIN_SAID=""
+_drain_say() {
+  if ! _drained; then DRAIN_SAID=""; return 0; fi
+  [ "$DRAIN_SAID" != "$DRAIN_SINCE" ] || return 0
+  DRAIN_SAID="$DRAIN_SINCE"
+  echo "devbox-pool: $(devbox_drain_text "$DRAIN_FILE"), so this run keeps its place in the queue and is granted nothing until devbox-runner drain off" >&2
+}
+
+# Seconds until the newest running grant is DEVBOX_ADMIT_SETTLE old, 0 when it
+# is, or when no grant runs. Called under the pool lock.
+#
+# Read from the granted epoch of every meta/<pid>, which cmd_acquire writes
+# under the same lock as the grant, rather than from a timestamp of its own.
+# A run waits in the queue of every eligible target and takes the first grant,
+# so the grants it gets elsewhere end in an abort within seconds. A timestamp
+# would hold such a host for the whole settle time after a grant that never
+# ran; the meta file goes with its grant. A grant whose meta file cannot be
+# read has an unknown age, never 0, and is left out here: the idle and
+# pressure limits still judge the load it makes.
+_settle_left() {
+  local f granted_at newest=0 now left
+  now="$(date +%s)"
+  for f in "$DIR"/grants/*; do
+    [ -e "$f" ] || continue
+    granted_at=""
+    read -r _ granted_at _ 2>/dev/null <"$DIR/meta/${f##*/}" || true
+    [[ "$granted_at" =~ ^[0-9]+$ ]] || continue
+    [ "$granted_at" -le "$newest" ] || newest="$granted_at"
+  done
+  left=$((newest + ADMIT_SETTLE - now))
+  [ "$left" -gt 0 ] || left=0
+  printf '%s' "$left"
+}
+
+# Healthy (docs/pool.md section 3.2): the idle share of all cores, which
+# _cpu_idle_sample took before the lock, at least DEVBOX_ADMIT_CPU_IDLE, and
+# each pressure reading below its limit. A reading that cannot be taken now is
+# not healthy, so one bad read refuses a pass rather than admit blind; rule 1
+# below still grants on an empty host.
+_pressure_healthy() {
+  [ -n "$CPU_IDLE" ] || return 1
+  [ "$CPU_IDLE" -ge "$((ADMIT_CPU_IDLE * 100))" ] || return 1
+  _pressure_read || return 1
+  [ "$PRESSURE_MEMORY" -lt "$((ADMIT_MEMORY_PRESSURE * 100))" ] \
+    && [ "$PRESSURE_IO" -lt "$((ADMIT_IO_PRESSURE * 100))" ]
+}
+
+# _cpu_idle_sample before a decision that may need it: under pressure, when a
+# job runs, because rule 1 needs no reading and the first one costs 1 s. The
+# glob runs outside the lock, so a grant made after it is a job this pass
+# judges with no CPU figure, which refuses that one pass.
+_cpu_idle_if_needed() {
+  local f
+  CPU_IDLE=""; CPU_IDLE_WHY="no job ran when this pass looked"
+  [ "$ADMIT_MODE" = pressure ] || return 0
+  for f in "$DIR"/grants/*; do
+    [ -e "$f" ] || continue
+    _cpu_idle_sample || true
+    return 0
+  done
+}
+
+# The busy wait (docs/pool.md section 3.2). MEASURED: a run waits in the queue
+# of every eligible target and takes the first grant, and gates landed on a
+# crowded host that granted first at a short idle moment, while another host
+# had most of its cores free. Those gates ran two to three times slower than
+# they would have there. So with a job running, the head also waits
+# DEVBOX_ADMIT_BUSY_DELAY times the share of its want this host cannot give
+# now: a host with the whole want free waits 0 s and grants first, a host with
+# no core free waits the whole delay, and the run takes a freer host's grant in
+# the meantime. No host is named and no host refuses work it would grant: it
+# grants it later. 0 turns the wait off.
+#
+# The free cores, into BUSY_FREE: the idle share _cpu_idle_sample took this
+# pass times the core count, rounded down, or empty with no reading.
+_busy_free() {
+  BUSY_FREE=""
+  [ -z "$CPU_IDLE" ] || BUSY_FREE=$((CPU_IDLE * TOTAL / 10000))
+}
+# The busy wait of an ask of $1 cores with $2 cores free, into BUSY_WAIT:
+# DEVBOX_ADMIT_BUSY_DELAY times the missing share of the want, rounded down.
+# An empty $2 is no reading, and waits the whole delay.
+_busy_wait_for() {
+  local want="$1" free="$2" missing
+  if [ "$ADMIT_BUSY_DELAY" -eq 0 ] || [ "$want" -eq 0 ]; then
+    BUSY_WAIT=0
+  elif [ -z "$free" ]; then
+    BUSY_WAIT="$ADMIT_BUSY_DELAY"
+  else
+    missing=$((want - free))
+    [ "$missing" -gt 0 ] || missing=0
+    BUSY_WAIT=$((ADMIT_BUSY_DELAY * missing / want))
+  fi
+}
+# The seconds left of the busy wait of an ask of $1 cores queued since second
+# $2, into BUSY_LEFT, with BUSY_FREE and BUSY_WAIT beside it. The queued time
+# counts from the ticket's arrival, so the wait overlaps the settle time and
+# every other wait, and it follows the idle share of each pass: a host that
+# frees cores grants sooner, and one whose load rises waits longer.
+_busy_left() {
+  local now
+  _busy_free
+  _busy_wait_for "$1" "$BUSY_FREE"
+  now="$(date +%s)"
+  BUSY_LEFT=$(($2 + BUSY_WAIT - now))
+  [ "$BUSY_LEFT" -gt 0 ] || BUSY_LEFT=0
+}
+
+# May the head of the queue be granted now, with $1 jobs running? $2 and $3,
+# when given, are the head's want and the second its ticket arrived. Under the
+# pool lock.
+#
+#   1. no job runs. A host whose own services hold the pressure up would
+#      otherwise refuse every run, and one job is still bounded by its cgroup.
+#   2. fewer than DEVBOX_MAX_JOBS jobs run, the memory rule of _memory_admits,
+#      the newest grant settled, the host healthy, and the head's busy wait
+#      passed. The settle time lets the last grant's load show in the pressure
+#      before the next decision: one admission at a time.
+#
+# The job limit was once left out here, because in a live test it refused the
+# same tickets the idle share refused. MEASURED later: a host ran more gates
+# than its limit, because a gate in npm ci or rsync leaves its cores idle, so
+# each new gate found the host healthy, and minutes later all of them ran
+# their tests at once with every core busy. A reading taken at grant time cannot see
+# the load a running gate has not reached yet, and the job limit can.
+_pressure_admits() {
+  local jobs="$1" want="${2-}" arrived="${3-}"
+  [ "$jobs" -gt 0 ] || return 0
+  [ "$jobs" -lt "$MAX_JOBS" ] || return 1
+  _memory_admits "$jobs" || return 1
+  [ "$(_settle_left)" -eq 0 ] || return 1
+  _pressure_healthy || return 1
+  [ -n "$want" ] || return 0
+  _busy_left "$want" "$arrived"
+  [ "$BUSY_LEFT" -eq 0 ]
+}
+
+# The admission record of the probe verb (lib/devbox-lib.sh,
+# devbox_admission_line) with $1 jobs running, the readings the pool judges
+# by. Under the pool lock, after _cpu_idle_if_needed took the idle share
+# outside it.
+_admission_record() {
+  local jobs="$1" idle="" mem="" io="" room=short
+  if [ "$ADMIT_MODE" != pressure ]; then
+    devbox_admission_line tokens "$jobs" - - - - - - - -
+    return
+  fi
+  [ -z "$CPU_IDLE" ] || idle="$(_pct "$CPU_IDLE")"
+  if _pressure_read; then mem="$(_pct "$PRESSURE_MEMORY")"; io="$(_pct "$PRESSURE_IO")"; fi
+  ! _memory_admits "$jobs" || room=fits
+  devbox_admission_line pressure "$jobs" "$idle" "$ADMIT_CPU_IDLE" "$mem" "$ADMIT_MEMORY_PRESSURE" \
+    "$io" "$ADMIT_IO_PRESSURE" "$(_settle_left)" "$room"
+}
+
+# The worker hint a grant hands out with $1 jobs already running: the cores
+# split over the running jobs and this one, rounded down, at least 2 and at most
+# the run's want, into WORKER_HINT. It reaches the gate as DEVBOX_TOKENS, as a
+# grant always did, so a runner that sizes its workers from it needs no change.
+_worker_hint() {
+  local jobs="$1" want="$2"
+  WORKER_HINT=$((TOTAL / (jobs + 1)))
+  [ "$WORKER_HINT" -ge 2 ] || WORKER_HINT=2
+  [ "$WORKER_HINT" -le "$want" ] || WORKER_HINT="$want"
+}
+
+# ── what the machine can actually hold, beside what the count allows ─────────
+#
+# DEVBOX_MAX_JOBS is a WORST CASE. It is the box's RAM divided by the
+# per-workspace cap: for example, a 10g cap on a 32G host gives 3. That
+# arithmetic assumes every running gate has grown to its cap, and they do not.
+# MEASURED on a shared host: three gates held under half their cap each, the
+# pool read 3/3 and refused a fourth, a third of the tokens sat unusable, jobs
+# queued behind it, and the CPU was mostly idle with almost no iowait.
+#
+# So the count stays as a CEILING and the real question is asked of the machine:
+# is there a fixed headroom free beyond a reserve? The host reads one number,
+# MemAvailable, at the moment of the grant, and the operator sets the other two.
+#
+# It only ever NARROWS. A job must pass both this and DEVBOX_MAX_JOBS, so a host
+# that cannot answer the memory question behaves exactly as it did before, and
+# raising the ceiling can never oversubscribe the RAM.
+#
+# MemAvailable rather than MemFree, because the kernel's own estimate of what a
+# new workload can have counts the page cache it would evict. On a host with a
+# large page cache, MemFree can read a fifth of MemAvailable, and a gate is
+# served by the second.
+#
+# The rule used to charge every new job the full per-workspace cap, and every
+# job younger than DEVBOX_MEMORY_RAMP_SECONDS a DEVBOX_MEMORY_RAMP_ESTIMATE on
+# top. MEASURED with that rule: one host refused a job with three quarters of a
+# cap free beyond the reserve and the ramp while its CPU ran at under a third,
+# and admitted two thirds of its job limit. Across every host the median
+# lifetime peak of a workspace was between a sixth and three quarters of the
+# cap.
+#
+# The ramp guarded a real incident, and that incident stays recorded here. A
+# host with no swap ran out of RAM: every gate on it had been admitted against
+# the same free memory minutes apart, their workers then grew at once, and the
+# kernel killed test workers in several workspaces and the shared RabbitMQ. One
+# gate that lost its workers then hung for hours. The guard against that burst
+# is no longer an estimate in this rule. server/install.sh gives every host
+# DEVBOX_SWAP_SIZE of swap, and devbox-runner gives every workspace a
+# memory.high below its memory.max, so the same burst now pages and slows the
+# gates that grew instead of killing a process. The watchdog's health line
+# reads degraded when swap use passes DEVBOX_HEALTH_SWAP_MAX_PCT, so clients
+# stop sending gates to a host that keeps paging.
+#
+# DEVBOX_MEMORY_RESERVE and DEVBOX_MEMORY_HEADROOM are read by _capacity_read
+# above, beside the job limit they narrow, so a waiting run re-reads all four.
+# The one path every memory figure is read from. A literal, never taken from the
+# environment, for the reason CONFIG_FILE gives. Tests rewrite this one line in
+# a copy of the file.
+MEMINFO=/proc/meminfo
+
+# An integer with an optional k, m or g, to bytes. Prints nothing when the value
+# is not that shape, and every caller treats "nothing" as "cannot say".
+_bytes_of() {
+  local v="${1-}" n unit
+  [[ "$v" =~ ^([0-9]+)([kKmMgG]?)$ ]] || return 1
+  n="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[2]}"
+  case "$unit" in
+    k|K) printf '%s' "$((n * 1024))" ;;
+    m|M) printf '%s' "$((n * 1024 * 1024))" ;;
+    g|G) printf '%s' "$((n * 1024 * 1024 * 1024))" ;;
+    *)   printf '%s' "$n" ;;
+  esac
+}
+
+# One field of $MEMINFO in bytes, or nothing when this host cannot say.
+_meminfo_bytes() {
+  local key="$1" kb
+  kb="$(awk -v k="$key:" '$1 == k {print $2; exit}' "$MEMINFO" 2>/dev/null)" || return 1
+  [[ "$kb" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$((kb * 1024))"
+}
+
+# MemAvailable in bytes, or nothing when this host cannot say.
+_mem_available_bytes() { _meminfo_bytes MemAvailable; }
+
+# Swap in use and swap in total, in bytes, as "<used> <total>", or nothing when
+# this host cannot say. Swap is what now absorbs a burst that the admission
+# rule let in, so a host that pages is the signal an operator watches.
+_swap_bytes() {
+  local total free
+  total="$(_meminfo_bytes SwapTotal)" || return 1
+  free="$(_meminfo_bytes SwapFree)" || return 1
+  [ "$free" -le "$total" ] || return 1
+  printf '%s %s' "$((total - free))" "$total"
+}
+
+# Is there DEVBOX_MEMORY_HEADROOM free beyond the reserve?
+#
+# Admits when it cannot say, for the reason above: this narrows MAX_JOBS and
+# never widens it, so an unreadable /proc/meminfo or a headroom this file cannot
+# parse leaves the pool exactly as conservative as the count alone made it.
+# `status` names both cases, so neither passes without a word.
+#
+# The FIRST job is always admitted. Whatever else on the box is holding memory,
+# refusing every gate turns a busy devbox into an idle one that nobody can use,
+# and that one job is still bounded by its own cgroup cap.
+_memory_admits() {
+  local running="$1" avail reserve headroom
+  [ "$running" -gt 0 ] || return 0
+  headroom="$(_bytes_of "$MEMORY_HEADROOM")" || return 0
+  reserve="$(_bytes_of "$MEMORY_RESERVE")" || reserve=0
+  avail="$(_mem_available_bytes)" || return 0
+  [ "$((avail - reserve))" -ge "$headroom" ]
+}
+MIN_WAIT="${DEVBOX_MIN_WAIT:-60}"
+POLL="${DEVBOX_POOL_POLL:-2}"
+# A hard ceiling on how long cmd_acquire will ever loop. MIN_WAIT's "take
+# what's free" fallback handles the ordinary case of a big job waiting behind
+# a small one, but an error we did not foresee (state dir gone, permissions
+# changed under us) must not spin forever either, so this is deliberately far
+# above any real wait: a legitimate gate can sit behind another for minutes.
+DEADLINE="${DEVBOX_POOL_DEADLINE:-3600}"
+# DEADLINE bounds how long a job WAITS. Nothing bounded how long a job HOLDS,
+# and that gap is the leak above: a gate blocked on a database lock keeps its
+# tokens for the life of the box. This cap is the age at which a reader calls a
+# grant stale. It is deliberately far above any real gate, which runs in
+# minutes, because a cap near a real runtime would name a healthy job.
+#
+# Nothing here acts on it. cmd_status MARKS a grant past the cap and
+# `devbox-runner reconcile` decides what to do about it.
+MAX_GRANT="${DEVBOX_MAX_GRANT_SECONDS:-3600}"
+# How many finished durations one label keeps. The pool knew how long a grant
+# had been HELD, from meta/<pid>, and that is an AGE. It never knew how long a
+# grant LASTED, so `how long until my turn` had no measured input at all and
+# any answer would have been a guess with a number's face on it.
+#
+# Twenty, because a median over twenty means something and the whole file is
+# still read in one loop on every estimate. The ring is rewritten rather than
+# appended to, so a busy host cannot grow an unbounded file in /run.
+HISTORY_KEEP=20
+# Validated at the one place it is read, rather than at each comparison. `[ x
+# -ge y ]` on a non-integer prints an error and answers false, so a typo in a
+# deployment's config would quietly turn the age check off and leave the pool
+# reporting a week-old grant as healthy: the same silent green this repository
+# keeps finding in its own history. Exit 2 for the reason the checks below give:
+# 1 is this file's "not yet".
+if ! [[ "$MAX_GRANT" =~ ^[0-9]+$ ]]; then
+  echo "devbox-pool: DEVBOX_MAX_GRANT_SECONDS must be a non-negative integer, got '$MAX_GRANT'" >&2
+  exit 2
+fi
+# How long work that cmd_run stops gets between TERM and KILL. Ten seconds, not
+# the thirty `devbox-runner reconcile` gives an orphan: this wait runs while the
+# grant is still held, so every second of it is a second the pool counts tokens
+# for a gate whose client has already gone. Bounded to four digits for the
+# reason _require_positive_int gives, and checked here so a typo is refused
+# rather than read as "no grace".
+KILL_GRACE="${DEVBOX_POOL_KILL_GRACE_SECONDS:-10}"
+if ! [[ "$KILL_GRACE" =~ ^[0-9]{1,4}$ ]]; then
+  echo "devbox-pool: DEVBOX_POOL_KILL_GRACE_SECONDS must be a non-negative integer of at most four digits, got '$KILL_GRACE'" >&2
+  exit 2
+fi
+
+# ── a grant is a CPU limit ───────────────────────────────────────────────────
+#
+# MEASURED: every workspace container on one host read `max` in its cpu.max. A
+# token count only set DEVBOX_TOKENS and PYTEST_WORKERS, so a gate used up to
+# nearly twice its granted tokens in cores, and a host with a full pool ran at a
+# load average of about twice its core count. A gate's duration then depended on
+# its neighbours as much as on its grant, and the queue estimate is built on
+# those durations.
+#
+# So the grant writes the granted tokens in cores into the container's cpu.max,
+# and the release writes DEVBOX_IDLE_CPUS back. DEVBOX_CPU_LIMIT=0 writes `max`
+# at the grant and nothing at the release, the operator's way to run a gate the
+# limit makes too slow before its project raises its tokens. Both keys are checked where they are read, for the
+# reason DEVBOX_MAX_GRANT_SECONDS is: a typo must be refused, never read as "no
+# limit" while every line still says the limit is on.
+CPU_LIMIT="${DEVBOX_CPU_LIMIT:-$(_config_key DEVBOX_CPU_LIMIT || printf 1)}"
+if ! [[ "$CPU_LIMIT" =~ ^[01]$ ]]; then
+  echo "devbox-pool: DEVBOX_CPU_LIMIT must be 1 (write a CPU limit for each grant) or 0 (no limit: max), got '$CPU_LIMIT'" >&2
+  exit 2
+fi
+IDLE_CPUS="${DEVBOX_IDLE_CPUS:-$(_config_key DEVBOX_IDLE_CPUS || printf 1)}"
+if ! [[ "$IDLE_CPUS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+  echo "devbox-pool: DEVBOX_IDLE_CPUS must be a positive whole number of cores, as in 1, got '$IDLE_CPUS'" >&2
+  exit 2
+fi
+
+# The shared library is the compatibility surface between the two halves, so it
+# is resolved rather than assumed: beside the checkout or package two levels up,
+# and /usr/local/lib/devbox on a provisioned server, where install.sh puts it.
+# install.sh copies this file to /usr/local/bin/devbox-pool, so the old relative
+# path found the library only because the provisioner also made a
+# /usr/local/bin/lib symlink pointing at it. The resolver reads the real
+# location, so that symlink can go.
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DEVBOX_LIB=""
+for _c in "$_here/../../lib/devbox-lib.sh" /usr/local/lib/devbox/devbox-lib.sh; do
+  [ -r "$_c" ] && { DEVBOX_LIB="$_c"; break; }
+done
+# Exit 2, not 1, for the same reason as the two checks below: 1 is this file's
+# "not yet", and `run` hands back the wrapped command's status, so a missing
+# library reported as 1 reads to the caller as a failed gate.
+[ -n "$DEVBOX_LIB" ] || { echo "devbox-pool: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; exit 2; }
+# shellcheck source=/dev/null
+source "$DEVBOX_LIB"
+
+# Unchecked, a state dir we cannot write to (gone /run after reboot, wrong
+# permissions) would leave $DIR/lock missing, flock would fail opening it,
+# and the acquire loop below would read that failure as "no tokens free yet"
+# forever instead of the "cannot even start" that it actually is.
+#
+# meta/ is created here beside the other two and never inside grants/, for the
+# reason cmd_acquire's comment gives: pool_held sums every file under grants/.
+#
+# A function, because cmd_acquire calls it again when a waiter finds queue/ or
+# the lock gone under it, and a second list of the directories would drift.
+_make_state() {
+  mkdir -p "$DIR/grants" "$DIR/queue" "$DIR/meta" "$DIR/history" "$DIR/stopped" || { echo "devbox-pool: cannot create $DIR" >&2; return 1; }
+  touch "$DIR/lock" || { echo "devbox-pool: cannot create $DIR/lock" >&2; return 1; }
+}
+_make_state || exit 2
+
+# Field 22 of /proc/<pid>/stat: the process start time, in clock ticks since
+# boot. It is what defeats PID REUSE. `kill -0 <pid>` answers for whatever
+# process holds that number NOW, so a recycled PID pins its predecessor's tokens
+# forever; a recycled PID cannot carry the same start time.
+#
+# The line is cut at the LAST ')' rather than split from the beginning. Field 2
+# is the executable name in parentheses and a process may put spaces and
+# parentheses inside it, so counting columns across the whole line reads the
+# wrong field for a process called `(pool name) x`. Everything after the last
+# ')' starts at field 3, which puts field 22 at index 19 of that remainder.
+#
+# Every failure prints nothing and returns non-zero, for the reason
+# devbox_lib_fingerprint records in the library: a caller that read a failure as
+# a value would compare the empty string against a recorded start time and call
+# a healthy grant stale.
+_pid_starttime() {
+  local pid="${1-}" line rest st
+  # /proc is reached with this value, so it is checked before it is used rather
+  # than after.
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  # stderr is redirected BEFORE the open. The other order let the open of a gone
+  # pid's stat file print "No such file or directory", once per dead ticket on
+  # every reap, after _reap began to judge tickets with this function.
+  read -r line 2>/dev/null <"/proc/$pid/stat" || return 1
+  rest="${line##*)}"
+  # No ')' at all is not a stat line. Without this the whole line would be
+  # re-split from field 1 and index 19 would answer with some other number.
+  [ "$rest" != "$line" ] || return 1
+  local -a f
+  read -r -a f <<<"$rest"
+  st="${f[19]:-}"
+  [[ "$st" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$st"
+}
+
+# Write the grant's identity and age. Called under the SAME flock as the grant
+# file itself, so no reader ever sees a grant without its meta file and reports
+# a healthy job's age as unknown.
+#
+# A start time that cannot be read is NOT fatal: the grant stands and the meta
+# file is skipped. Refusing a token over a bookkeeping failure would turn a
+# diagnostic into an outage. Such a grant reads as age UNKNOWN, which is also
+# how every grant taken before this file existed reads, and an unknown age is
+# never reclaimed.
+_write_meta() {
+  local pid="${1-}" slug="${2-}" st now
+  st="$(_pid_starttime "$pid")" || {
+    echo "devbox-pool: cannot read the start time of pid $pid, so this grant gets no meta file and its age is unknown" >&2
+    return 0
+  }
+  now="$(date +%s)" || return 0
+  # Three fields now, and the third may be empty. _status_grants reads all
+  # three with the same `read` and discards the label, so a labelled grant's
+  # age is not lost inside it, and _record_duration is what treats an empty
+  # third field as "record nothing".
+  #
+  # The gate's wall-clock limit goes on a SECOND line, never as a fourth field.
+  # The label may be empty, and `read` folds the two spaces around an empty
+  # field into one, so "<st> <epoch>  3600" would hand every reader above a
+  # label of 3600: _record_duration would write a duration ring for a slug
+  # nobody ran, and queue-estimate would wait behind it. Every reader of this
+  # file reads its first line with one `read`, so a second line reaches none
+  # of them. The second line is read through grant_max_seconds of
+  # lib/devbox-lib.sh: the watchdog stops a gate past it, and reconcile and
+  # this file's status, through devbox_grant_cap, call no gate stuck inside it.
+  #
+  # Every line after the first is read by its first word, never by its
+  # position, because which lines exist depends on the run. `container` names
+  # the workspace whose CPU limit this grant raises, so reconcile can tell a
+  # raised limit with a grant from one a dead run left behind. `go` is the
+  # moment the gate started, which the watchdog's wall clock and stall rule
+  # count from. A plain run starts its gate at the grant. A held run starts it
+  # only when the client sends `go`, and the preparation before that has its
+  # own limit, DEVBOX_HOLD_PREP_SECONDS. A watchdog that counted from the grant
+  # would charge a cold workspace's setup to the gate.
+  {
+    printf '%s %s %s\n' "$st" "$now" "$slug"
+    [ -z "$MAX_SECONDS" ] || printf 'max-seconds %s\n' "$MAX_SECONDS"
+    [ -z "$RUN_CONTAINER" ] || printf 'container %s\n' "$RUN_CONTAINER"
+    # The ticket's run id, which the ticket file loses at the grant. The
+    # `cancel` verb finds a gate by it, so a newer gate of one checkout stops
+    # the older one's grant and never another run of the same slug.
+    [ -z "$CLIENT_RUN_ID" ] || printf 'run %s\n' "$CLIENT_RUN_ID"
+    [ "$HOLD" = 1 ] || printf 'go %s\n' "$now"
+  } >"$DIR/meta/$pid" \
+    || echo "devbox-pool: cannot write $DIR/meta/$pid, so this grant's age is unknown" >&2
+  return 0
+}
+
+# Add one keyed line to this process's meta file, under the lock. A grant whose
+# meta file was never written stays without one, for the reason _write_meta
+# gives, rather than gain a file whose first line is not the identity.
+#
+# A failed append is said on stderr and the run goes on, for the reason
+# _write_meta gives: a bookkeeping failure must not become an outage. It was
+# dropped in silence, and the `go` line goes through here: a gate with no `go`
+# line is one the watchdog skips, so neither DEVBOX_GATE_MAX_SECONDS nor the
+# stall rule would ever stop it, and nobody would know why.
+_meta_append() {
+  ( flock 9; [ ! -e "$DIR/meta/$$" ] || printf '%s\n' "$1" >>"$DIR/meta/$$" ) 9>"$DIR/lock" \
+    || echo "devbox-pool: cannot add '${1%% *}' to $DIR/meta/$$, so the watchdog may not judge this gate by it" >&2
+  return 0
+}
+
+# ── the CPU limit of one run's grant ─────────────────────────────────────────
+#
+# Written straight into the workspace container's cgroup v2 files, as root, at
+# the directory the library's container_cgroup_dir finds. devbox-runner reads
+# a container's figures and writes its memory.high through the same lookup, so
+# a limit lands where `status` reads it back.
+#
+# Only the container this run's `docker exec` names is ever limited. The shared
+# Postgres, the broker and the host's own services get nothing from this file.
+#
+#   CPU_ID      the container id the limit went to, read once from docker
+#   CPU_RAISED  1 from the first write of a granted limit until the idle one
+#   CPU_TRY     0 once a write failed for a reason a second try cannot change
+#   CPU_WHY     the reason of the last failure, for the one line below
+CPU_ID=""
+CPU_RAISED=0
+CPU_TRY=1
+CPU_WHY=""
+CPU_WARNED=0
+# 1 once meta/<pid> names CPU_ID, until the release.
+CPU_ID_RECORDED=0
+
+# Write <cpus> cores and <weight> into the cgroup directory $1, or no quota at
+# all when <cpus> is `max`. A <weight> of `-` leaves cpu.weight alone, because
+# under pressure _weigh_by_age owns it. A missing file
+# is a failure, never a file this program creates: in a real cgroup the kernel
+# owns every file, and cpu.max is absent where the cpu controller is not enabled.
+#
+# stderr is closed BEFORE each redirect, so a write the kernel refuses says so
+# in CPU_WHY and not in an unprefixed bash message on the client's terminal.
+_cpu_write() {
+  local dir="$1" cpus="$2" weight="$3" f quota=max
+  [ "$cpus" = max ] || quota=$((cpus * 100000))
+  for f in cpu.max cpu.weight; do
+    if [ ! -e "$dir/$f" ]; then
+      CPU_WHY="$dir has no $f, so the cpu controller is not enabled there"
+      return 1
+    fi
+  done
+  if ! printf '%s 100000\n' "$quota" 2>/dev/null >"$dir/cpu.max"; then
+    CPU_WHY="cannot write $dir/cpu.max"
+    return 1
+  fi
+  [ "$weight" != - ] || return 0
+  if ! printf '%s\n' "$weight" 2>/dev/null >"$dir/cpu.weight"; then
+    CPU_WHY="cannot write $dir/cpu.weight"
+    return 1
+  fi
+}
+
+# Raise this run's container to <granted> cores, or to no quota when $1 is
+# `max`. 0 written, 1 it cannot be, 3 docker knows no such container yet, or
+# knows one that is not running yet. CPU_WHY holds the reason of 1 and 3.
+#
+# A grant of 0 tokens is limited as 1 core. cpu.max refuses a quota below 1000
+# and cpu.weight refuses 0, and a partial grant can hand out 0 when the min is
+# 0.
+#
+# Under pressure the weight is the grant's age, not its size, and
+# _weigh_by_age writes it under the pool lock: a weight written here on every
+# poll of a held run would undo the order it sets.
+_cpu_limit_raise() {
+  local cpus="$1" weight=100 dir id
+  if [ "$cpus" != max ]; then
+    [ "$cpus" -ge 1 ] || cpus=1
+    weight=$((cpus * 100))
+    [ "$weight" -le 10000 ] || weight=10000
+  fi
+  [ "$ADMIT_MODE" != pressure ] || weight=-
+  if [ -z "$CPU_ID" ]; then
+    id="$(docker inspect -f '{{.Id}}' "$RUN_CONTAINER" 2>/dev/null)" || id=""
+    if ! [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+      CPU_WHY="docker knows no container $RUN_CONTAINER"
+      return 3
+    fi
+    CPU_ID="$id"
+  fi
+  if ! dir="$(container_cgroup_dir "$CPU_ID")"; then
+    # A container that `docker run` has created and not yet started, or one
+    # docker is restarting, has no cgroup directory for a moment. Read as
+    # permanent, that moment ended every later try of the run, printed a false
+    # line on the client's terminal and left the release no limit to put back.
+    # Only a RUNNING container with no directory is a host that has none.
+    if [ "$(docker inspect -f '{{.State.Running}}' "$CPU_ID" 2>/dev/null)" != true ]; then
+      CPU_WHY="container ${CPU_ID:0:12} is not running, so it has no cgroup directory yet"
+      CPU_ID=""
+      return 3
+    fi
+    # Looked up again AFTER docker said running. A container that started
+    # between the first lookup and the docker call answered running with no
+    # directory found, and that read as a host with no cgroup v2. In the test
+    # suite, under a load average of one to two times the core count, about one
+    # held run in five whose container started late printed this false line,
+    # never raised the limit and left the release nothing to put back, so on a
+    # host that run's whole gate had no CPU limit.
+    if ! dir="$(container_cgroup_dir "$CPU_ID")"; then
+      CPU_WHY="no cgroup v2 directory for container ${CPU_ID:0:12}, so this host has no cgroup v2 or docker keeps that container's cgroup elsewhere"
+      return 1
+    fi
+  fi
+  # `max` is no limit to put back, so the release writes no quota after it.
+  # Under pressure the id is still recorded, because the weight by age needs
+  # it whether or not this host limits cores.
+  if [ "$cpus" = max ]; then
+    [ "$ADMIT_MODE" != pressure ] || _cpu_record_id
+    _cpu_write "$dir" max "$weight"
+    return
+  fi
+  # Marked before the write, so a write that fails half way is still put back.
+  CPU_RAISED=1
+  _cpu_record_id
+  _cpu_write "$dir" "$cpus" "$weight"
+}
+
+# The id goes into meta/<pid> once, because _reap restores a dead holder's
+# limit, and _weigh_by_age writes every running workspace's weight, under the
+# pool lock, where a docker call would stall every acquire.
+_cpu_record_id() {
+  [ "$CPU_ID_RECORDED" = 0 ] || return 0
+  CPU_ID_RECORDED=1
+  _meta_append "container-id $CPU_ID"
+}
+
+# The one line a run whose limit cannot be set prints, once. A limit that
+# silently does nothing is the failure the limit exists to remove, so this line
+# is never dropped, and the gate runs on without it.
+_cpu_limit_warn() {
+  [ "$CPU_WARNED" = 0 ] || return 0
+  CPU_WARNED=1
+  # The lane's slug, from its container. LABEL is lane 1's slug, the history,
+  # and named lane 1's workspace for a failure on lane 2's.
+  echo "devbox-pool: no CPU limit for ${RUN_CONTAINER#ws-}: $CPU_WHY" >&2
+}
+
+# The grant's limit, at the grant and, in hold mode, on every poll until `go`.
+# $2 is 1 while a container that does not exist yet may still appear: a held
+# run on a lane with no workspace gets its container from ensure-workspace
+# after the grant, and that run's setup is inside the grant too.
+#
+# Written again on every call rather than once. ensure-workspace writes the
+# idle limit right after it creates a container, and a poll that raised the
+# limit between the two would otherwise leave the setup at the idle limit.
+#
+# DEVBOX_CPU_LIMIT=0 writes `max`, no quota, rather than nothing. Writing
+# nothing left every workspace at the idle limit its last release wrote, so an
+# operator who turned the limit off because gates ran too slow got every gate
+# at DEVBOX_IDLE_CPUS cores. A failure then prints nothing: the operator chose
+# no limit, and reconcile check 6 reports a workspace it cannot reset.
+_cpu_limit_grant() {
+  local rc=0 cpus="$1"
+  [ -n "$RUN_CONTAINER" ] && [ "$CPU_TRY" = 1 ] || return 0
+  case "$CPU_LIMIT" in
+    1) ;;
+    0) cpus=max ;;
+    *) return 0 ;;
+  esac
+  _cpu_limit_raise "$cpus" || rc=$?
+  case "$rc" in
+    0) [ "$ADMIT_MODE" != pressure ] || _weigh_locked ;;
+    3) [ "${2:-0}" = 1 ] || { CPU_TRY=0; [ "$CPU_LIMIT" = 0 ] || _cpu_limit_warn; } ;;
+    *) CPU_TRY=0; [ "$CPU_LIMIT" = 0 ] || _cpu_limit_warn ;;
+  esac
+  return 0
+}
+
+# Back to DEVBOX_IDLE_CPUS at the release, the abort and the prep limit. A
+# container whose cgroup is gone was stopped or removed, and nothing is left to
+# limit.
+#
+# Under pressure with DEVBOX_CPU_LIMIT=0 no quota was raised, and the weight
+# alone goes back to 100, so an idle workspace never keeps the weight of the
+# oldest gate. A weight that cannot be written there is left: the run's
+# _cpu_limit_warn line already named a cgroup this host cannot write, and the
+# next grant or release writes every running weight again.
+_cpu_limit_idle() {
+  local dir
+  if [ "$CPU_RAISED" = 1 ]; then
+    CPU_RAISED=0
+    CPU_ID_RECORDED=0
+    dir="$(container_cgroup_dir "$CPU_ID")" || return 0
+    _cpu_write "$dir" "$IDLE_CPUS" 100 || _cpu_limit_warn
+    return 0
+  fi
+  [ "$CPU_ID_RECORDED" = 1 ] || return 0
+  CPU_ID_RECORDED=0
+  dir="$(container_cgroup_dir "$CPU_ID")" || return 0
+  # Ignored for the reason above.
+  _weight_write "$dir" 100 || true
+}
+
+# One cpu.weight, and nothing else. The kernel owns the file, so a missing one
+# is a failure and never a file this program creates.
+_weight_write() {
+  [ -e "$1/cpu.weight" ] || return 1
+  printf '%s\n' "$2" 2>/dev/null >"$1/cpu.weight"
+}
+
+# ── the weight by age ────────────────────────────────────────────────────────
+#
+# Pressure admits a run while the host is healthy, and two runs admitted a
+# settle time apart can both burst once their preparation ends. Pausing one is
+# no answer: a frozen gate keeps its Postgres rows and advisory locks, so other
+# gates block behind it, and its broker heartbeats and test timeouts fire while
+# it is frozen. So the pool writes cpu.weight by grant order, under the pool
+# lock, at every grant and release: the oldest running gate 1000, each newer
+# one half the one before it, none below 100. Weight acts only when cores are
+# short, so on a calm host it changes nothing, and under contention the oldest
+# run keeps its pace and finishes first.
+#
+# Grant order is the granted epoch of meta/<pid>, then the pid for a grant in
+# the same second. A grant with no readable epoch has an unknown age, never 0,
+# so it takes no place in the order and keeps the weight it has. A grant whose
+# container is not named yet still takes its place, because it is a running
+# gate older than the next one. A weight that cannot be written is left, and
+# nothing is printed, for the reason _reap_cpu_limit gives: this runs inside
+# other callers' output. The next grant or release writes every weight again.
+_weigh_by_age() {
+  [ "$ADMIT_MODE" = pressure ] || return 0
+  local f pid granted_at id k v weight=1000 dir
+  local -a rows=()
+  for f in "$DIR"/grants/*; do
+    [ -e "$f" ] || continue
+    pid="${f##*/}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    granted_at=""; id=""
+    {
+      read -r _ granted_at _ || true
+      while read -r k v _; do
+        if [ "$k" = container-id ]; then id="$v"; fi
+      done
+    } 2>/dev/null <"$DIR/meta/$pid"
+    [[ "$granted_at" =~ ^[0-9]+$ ]] || continue
+    rows+=("$granted_at $pid ${id:--}")
+  done
+  [ "${#rows[@]}" -gt 0 ] || return 0
+  while read -r granted_at pid id; do
+    if [[ "$id" =~ ^[0-9a-f]{64}$ ]] && dir="$(container_cgroup_dir "$id")"; then
+      # Ignored for the reason above.
+      _weight_write "$dir" "$weight" || true
+    fi
+    weight=$((weight / 2))
+    [ "$weight" -ge 100 ] || weight=100
+  done < <(printf '%s\n' "${rows[@]}" | sort -n -k1,1 -k2,2)
+}
+
+# _weigh_by_age from outside the lock: the grant's first limit, and each poll
+# of a held run, which writes its container's cpu.max again.
+_weigh_locked() {
+  ( flock 9; _weigh_by_age ) 9>"$DIR/lock"
+}
+
+# A dead holder's raised limit back to idle, from the container-id line of its
+# meta file. Called by _reap under the pool lock, so it reads files and writes
+# two, and calls no docker.
+#
+# It prints nothing, because _reap runs inside other callers' output: status,
+# snapshot and every waiting run's acquire. A line there would name another
+# run's workspace on a stranger's terminal. A write that fails is not lost:
+# `devbox-runner reconcile` restores the idle limit of any workspace that has a
+# raised limit and no grant, and reports what it changed.
+#
+# A container that another live grant names keeps that grant's limit.
+#
+# Under pressure with DEVBOX_CPU_LIMIT=0 the weight alone goes back to 100, for
+# the reason _cpu_limit_idle gives.
+_reap_cpu_limit() {
+  local pid="$1" id="" k v f dir
+  [ "$CPU_LIMIT" = 1 ] || [ "$ADMIT_MODE" = pressure ] || return 0
+  [ -r "$DIR/meta/$pid" ] || return 0
+  while read -r k v _; do
+    if [ "$k" = container-id ]; then id="$v"; fi
+  done 2>/dev/null <"$DIR/meta/$pid"
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 0
+  for f in "$DIR"/meta/*; do
+    [ "${f##*/}" != "$pid" ] || continue
+    [ -e "$DIR/grants/${f##*/}" ] || continue
+    grep -qxF "container-id $id" "$f" 2>/dev/null && return 0
+  done
+  dir="$(container_cgroup_dir "$id")" || return 0
+  if [ "$CPU_LIMIT" = 1 ]; then
+    # Ignored for the reason above: reconcile is the second try, and it reports.
+    _cpu_write "$dir" "$IDLE_CPUS" 100 || true
+  else
+    # Ignored for the reason above. Reconcile does not read cpu.weight, and an
+    # idle container that keeps a high weight costs nothing until it uses CPU.
+    _weight_write "$dir" 100 || true
+  fi
+}
+
+# Drop grants and tickets whose process is gone. Called under the lock.
+#
+# `kill -0` is a LIVENESS test and nothing else. It cannot see a PID recycled
+# under a grant, and it answers "alive" for a gate blocked forever on a database
+# lock. Neither is reclaimed here on purpose: this function runs on the acquire
+# path of every waiting job, and a reclaim made from there would take tokens
+# from a gate that is merely slow. cmd_status reports both, `devbox-runner
+# reconcile` acts on them.
+_reap() {
+  local f pid reaped=0
+  for f in "$DIR"/grants/*; do
+    [ -e "$f" ] || continue
+    pid="$(basename "$f")"
+    kill -0 "$pid" 2>/dev/null && continue
+    # The meta file describes this grant, so it goes when the grant goes, and
+    # the CPU limit it raised goes back to idle first.
+    _reap_cpu_limit "$pid"
+    rm -f "$f" "$DIR/meta/$pid"
+    reaped=1
+  done
+  # A reaped grant is a release, so every newer gate moves up one place.
+  [ "$reaped" = 0 ] || _weigh_by_age
+  for f in "$DIR"/queue/*; do
+    [ -e "$f" ] || continue
+    pid="${f##*.}"
+    # A real ticket's name always ends in its pid, but cmd_acquire's ticket is
+    # now written to a "<seq>.<pid>.tmp" name and moved into place, so this
+    # loop can see one of those mid-write. `${f##*.}` on that name is the
+    # literal text "tmp", never a real pid, so `kill -0 "tmp"` always answers
+    # false regardless of whether the write it belongs to is still running,
+    # and `rm -f` below would delete a ticket another process is actively
+    # writing. Skipped instead, the same rule _head_ticket already applies to
+    # a malformed sequence.
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    _ticket_live "$f" "$pid" || rm -f "$f"
+  done
+  # A meta file whose grant is gone is bookkeeping for tokens nobody holds. It
+  # costs no capacity, because pool_held sums grants/ and never meta/, but left
+  # to accumulate it makes every later reader (this file's status, and
+  # `devbox-runner reconcile`) report a PID that was released cleanly hours ago.
+  for f in "$DIR"/meta/*; do
+    [ -e "$f" ] || continue
+    pid="${f##*/}"
+    [ -e "$DIR/grants/$pid" ] && continue
+    _reap_cpu_limit "$pid"
+    rm -f "$f"
+  done
+  # history/ is the first state here not keyed to a live pid: a RING outlives
+  # every process that ever wrote to it, on purpose. Only its own write's temp
+  # file is reaped, the same way an orphaned meta file is: a crash between
+  # _record_duration's redirect and its mv leaves "$DIR/history/,<pid>.<slug>.tmp"
+  # behind for the life of the boot, and a later reader that globs history/*
+  # would otherwise read it as a label literally named ",<pid>.<slug>.tmp".
+  for f in "$DIR"/history/,*; do
+    [ -e "$f" ] || continue
+    pid="${f##*/,}"; pid="${pid%%.*}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$pid" 2>/dev/null || rm -f "$f"
+  done
+  # A watchdog reason whose run is gone. The run removes its own file when it
+  # releases its grant, so one left here belongs to a run that died before it
+  # could: a KILL, or the OOM killer. Left in place, it would name a later run that
+  # happened to get the same pid and start time, which a reboot makes possible.
+  for f in "$DIR"/stopped/*; do
+    [ -e "$f" ] || continue
+    pid="${f##*/}"; pid="${pid%%.*}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$pid" 2>/dev/null || rm -f "$f"
+  done
+}
+
+# Is the waiter that wrote ticket $1, pid $2, still the process that holds $2?
+#
+# A ticket is judged by pid AND start time, the identity reconcile judges a
+# grant by. `kill -0` alone answers for whatever process holds the number now,
+# so a dead waiter's ticket on a recycled pid would keep its place at the head
+# of the queue, where only its holder may take tokens. A ticket that records no
+# start time (a pool from before the second line) or a pid whose start time
+# cannot be read falls back to `kill -0`, the old rule, so no live waiter loses
+# a ticket on a reading this function could not make.
+_ticket_live() {
+  local f="$1" pid="$2" cur rec="" k v
+  if cur="$(_pid_starttime "$pid")"; then
+    # The ticket can be removed by its own waiter between the glob and this
+    # read. stderr is redirected first, so the failed open's own complaint is
+    # dropped too, and a read that fails leaves rec empty: kept, which is what
+    # a live pid gets anyway.
+    {
+      read -r _ || true
+      while read -r k v _; do
+        if [ "$k" = starttime ]; then rec="$v"; fi
+      done
+    } 2>/dev/null <"$f"
+    [ -z "$rec" ] || [ "$rec" = "$cur" ]
+    return
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
+_jobs() {
+  local n=0 f
+  for f in "$DIR"/grants/*; do
+    [ -e "$f" ] || continue
+    n=$((n + 1))
+  done
+  printf '%d' "$n"
+}
+
+# The lowest live ticket. Only its holder may take tokens, which is what makes
+# the pool FIFO: without it a stream of small jobs starves a large one.
+_head_ticket() {
+  local f base seq low_seq="" low_pid=""
+  # Globbed, not `ls`: word-splitting ls output broke apart a ticket name that
+  # held whitespace, and the FIFO order the pool depends on went with it. The
+  # name is <seq>.<pid> and seq comes from `date +%s%N`, so this scan compares
+  # seq NUMERICALLY. A lexical sort reorders the whole queue the day that
+  # sequence gains a digit, which is the starvation this function prevents.
+  for f in "$DIR"/queue/*; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"
+    seq="${base%.*}"
+    # A file this script did not create carries no sequence, and `-lt` on it
+    # would print an error on every poll of the acquire loop. Skip it rather
+    # than let it head the queue and block every real ticket behind it.
+    [[ "$seq" =~ ^[0-9]+$ ]] || continue
+    if [ -z "$low_seq" ] || [ "$seq" -lt "$low_seq" ]; then
+      low_seq="$seq"; low_pid="${base##*.}"
+    fi
+  done
+  HEAD_SEQ="$low_seq"; HEAD_PID="$low_pid"
+  printf '%s' "$low_pid"
+}
+
+# The head ticket's want and the second it arrived, into HEAD_WANT and
+# HEAD_ARRIVED, for the busy wait the status and admission lines name. Fails,
+# with both empty, when no ticket is queued or the head's first line does not
+# read: a ticket can go between the scan and the read.
+_head_ask() {
+  local w=""
+  HEAD_WANT=""; HEAD_ARRIVED=""
+  _head_ticket >/dev/null
+  [ -n "$HEAD_SEQ" ] || return 1
+  read -r w _ 2>/dev/null <"$DIR/queue/$HEAD_SEQ.$HEAD_PID" || return 1
+  [[ "$w" =~ ^[0-9]+$ ]] || return 1
+  HEAD_WANT="$w"; HEAD_ARRIVED=$((HEAD_SEQ / 1000000000))
+}
+
+# One line per grant: who holds it, how much, and for how long. Called under the
+# lock and after _reap, so every grant it prints is one a live PID still holds.
+#
+# "held/total jobs/max" alone cannot show a leak. A full pool reads identically
+# for two healthy gates and for one gate stuck since yesterday, so the only way
+# to see the leak was to list /run/devbox-pool/grants by hand and know what the
+# numbers in it mean. This is what a person reads instead.
+#
+# Seven spaces of indent, which is devbox-doctor's continuation column. That is
+# not decoration: doctor prints this whole output inside one `ok` line, and its
+# own rule is that a status line starts at column 3 and carries ok, FAIL or
+# skip. A detail line indented by two would start in that column with the word
+# `pid` where a status belongs, and doctor's list stops being scannable. At
+# seven it lands exactly where doctor's own `say` puts a continuation.
+_status_grants() {
+  local f pid tokens st_rec granted_at now age note st_now
+  now="$(date +%s)" || return 0
+  for f in "$DIR"/grants/*; do
+    [ -e "$f" ] || continue
+    pid="${f##*/}"
+    tokens=""
+    read -r tokens <"$f" || true
+    [ -n "$tokens" ] || tokens="?"
+    st_rec=""; granted_at=""
+    # A third argument to `read`, discarded, because meta/<pid> now carries a
+    # label after the two fields this loop cares about. Without it, a LABELLED
+    # grant's label would land inside $granted_at (read gives every leftover
+    # field to the last variable named), the `^[0-9]+$` check below would fail
+    # on that trailing text, and a labelled grant's age would report unknown
+    # forever: exactly the STALE detection this function exists to do, silently
+    # off for the one kind of grant a caller bothered to name.
+    [ -r "$DIR/meta/$pid" ] && { read -r st_rec granted_at _ <"$DIR/meta/$pid" || true; }
+    note=""
+    if [[ "$granted_at" =~ ^[0-9]+$ ]]; then
+      age="$((now - granted_at))s"
+      # The cap reconcile and the watchdog judge by, devbox_grant_cap: the
+      # host cap, or the grant's own longer DEVBOX_GATE_MAX_SECONDS from its
+      # go. MEASURED with the host cap alone: this line read STALE twice for a
+      # gate well inside the longer limit its project set, and the gate finished.
+      devbox_grant_cap "$DIR/meta/$pid" "$granted_at" "$MAX_GRANT"
+      if [ "$((now - granted_at))" -ge "$GRANT_CAP" ]; then
+        if [ "$GRANT_CAP_OWN" = 1 ]; then
+          note="  STALE held past $GRANT_CAP_TEXT"
+        else
+          note="  STALE held past DEVBOX_MAX_GRANT_SECONDS=$MAX_GRANT"
+        fi
+      fi
+    else
+      # UNKNOWN, never 0. An age of 0 would read as a grant taken this second
+      # and hide a grant that has been running all day, which is the one thing
+      # this line exists to show. A grant taken before meta/ existed lands here,
+      # and so does one whose start time could not be read.
+      age="unknown"
+      note="  (no usable $DIR/meta/$pid, so this grant's age cannot be judged)"
+    fi
+    # The identity test, and the reason meta/ records a start time at all. A
+    # start time we cannot read NOW is left unmarked rather than called stale:
+    # the process can exit between _reap and this line, and reporting before
+    # reclaiming means never accusing a grant on a reading that failed.
+    if [[ "$st_rec" =~ ^[0-9]+$ ]] && st_now="$(_pid_starttime "$pid")" \
+       && [ "$st_now" != "$st_rec" ]; then
+      note="$note  STALE pid $pid was recycled: this grant recorded start $st_rec, the process holding that pid now started $st_now"
+    fi
+    printf '       pid %s tokens %s age %s%s\n' "$pid" "$tokens" "$age" "$note"
+  done
+}
+
+# What the machine is doing, printed beside what the pool has promised.
+#
+# held/total is a RESERVATION and reads the same whatever the box is doing.
+# MEASURED: two gates reserved every token, a third job was refused, and the
+# load average was a fraction of the core count. The count said full and the
+# machine was mostly idle, and nothing in this output said which of those
+# two numbers was measured. This line does, so nobody reads a reservation as a
+# measurement and tunes the wrong thing.
+#
+# /proc/loadavg's first three fields are the 1, 5 and 15 minute averages. A read
+# that fails prints a line saying so and is never fatal: status is a diagnostic
+# and the grant list below it is what a person came for.
+#
+# Each field is checked against the shape the kernel writes rather than passed
+# through as found. Everything else on this report is written by this file, and
+# a value copied unchecked out of a file could put any text on a line
+# devbox-doctor prints as its own.
+#
+# The words STALE and unknown are deliberately absent from every line here.
+# Both are verdicts on a GRANT, and this line is about the machine: a reader,
+# and the tests that grep this output, must not find either word on it.
+#
+# Seven spaces of indent, for the reason _status_grants gives above.
+_status_load() {
+  local one five fifteen cores f
+  if ! read -r one five fifteen _ </proc/loadavg 2>/dev/null; then
+    printf '       cannot read /proc/loadavg, so the line above stands with no measurement beside it\n'
+    return 0
+  fi
+  for f in "$one" "$five" "$fifteen"; do
+    if ! [[ "$f" =~ ^[0-9]+\.[0-9]+$ ]]; then
+      printf '       /proc/loadavg does not hold three load averages, so the line above stands with no measurement beside it\n'
+      return 0
+    fi
+  done
+  # nproc is asked again rather than assumed to be TOTAL: the total above may
+  # come from a config file, and a load average means nothing without the number
+  # of cores it is spread over. A core count this file cannot read is left out
+  # rather than guessed.
+  cores="$(nproc 2>/dev/null)" || cores=""
+  [[ "$cores" =~ ^[1-9][0-9]*$ ]] || cores=""
+  # Under pressure the held figure is the running jobs' worker hints and the
+  # total is the core count, so the line says that rather than "reserved".
+  if [ "$ADMIT_MODE" = pressure ]; then
+    printf '       the line above is the worker hints of the running jobs over %s. Measured now: load average %s %s %s (1m 5m 15m)%s\n' \
+      "$TOTAL_FROM" "$one" "$five" "$fifteen" "${cores:+ on $cores cores}"
+    return 0
+  fi
+  printf '       the line above is RESERVED tokens, from %s. Measured now: load average %s %s %s (1m 5m 15m)%s\n' \
+    "$TOTAL_FROM" "$one" "$five" "$fifteen" "${cores:+ on $cores cores}"
+}
+
+# The three readings beside their limits, after a _pressure_read that passed
+# and a _cpu_idle_sample, which may not have.
+_pressure_text() {
+  local cpu
+  if [ -n "$CPU_IDLE" ]; then cpu="cpu idle $(_pct "$CPU_IDLE") (at least $ADMIT_CPU_IDLE)"
+  else cpu="cpu idle not read: $CPU_IDLE_WHY"; fi
+  printf '%s, memory some %s (limit %s), io full %s (limit %s)' \
+    "$cpu" "$(_pct "$PRESSURE_MEMORY")" "$ADMIT_MEMORY_PRESSURE" \
+    "$(_pct "$PRESSURE_IO")" "$ADMIT_IO_PRESSURE"
+}
+
+# Why _pressure_admits granted an ask of $2 with $1 jobs running, in words.
+_admission_reason() {
+  if [ "$1" -eq 0 ]; then
+    printf 'no job runs on this host'
+  elif _pressure_read; then
+    _busy_free
+    printf '%s jobs run of at most %s, %s, each within its limit, the newest grant is past the %ss settle time, and %s cores are free for a want of %s, so the busy wait is 0s' \
+      "$1" "$MAX_JOBS" "$(_pressure_text)" "$ADMIT_SETTLE" "$BUSY_FREE" "$2"
+  else
+    printf '%s' "$PRESSURE_WHY"
+  fi
+}
+
+# Why the hold of _simulate_queue refuses the head now, with $1 jobs running,
+# in words: each rule that refuses. After _cpu_idle_sample, under the lock.
+_hold_text() {
+  local why=""
+  [ "$1" -lt "$MAX_JOBS" ] || why="$1 of at most $MAX_JOBS jobs run"
+  _memory_admits "$1" || why="${why:+$why, }MemAvailable less DEVBOX_MEMORY_RESERVE is below DEVBOX_MEMORY_HEADROOM"
+  if ! _pressure_read; then
+    why="${why:+$why, }$PRESSURE_WHY"
+  elif ! _pressure_healthy; then
+    why="${why:+$why, }$(_pressure_text)"
+  fi
+  printf '%s' "$why"
+}
+
+# The busy wait in words, with $1 jobs running: the delay, the free cores, the
+# head's want and the seconds of its wait left. After _cpu_idle_sample.
+_busy_text() {
+  if [ "$ADMIT_BUSY_DELAY" -eq 0 ]; then
+    printf 'busy wait off'
+    return 0
+  fi
+  _busy_free
+  if [ -z "$BUSY_FREE" ]; then
+    printf 'busy wait up to %ss, free cores not read' "$ADMIT_BUSY_DELAY"
+    return 0
+  fi
+  printf 'busy wait up to %ss, %s of %s cores free' "$ADMIT_BUSY_DELAY" "$BUSY_FREE" "$TOTAL"
+  if ! _head_ask; then
+    printf ', no run queued'
+  elif [ "$1" -eq 0 ]; then
+    printf ', the head wants %s and waits no busy time, because no job runs' "$HEAD_WANT"
+  else
+    _busy_left "$HEAD_WANT" "$HEAD_ARRIVED"
+    printf ', the head wants %s and has %ss of its %ss busy wait left' "$HEAD_WANT" "$BUSY_LEFT" "$BUSY_WAIT"
+  fi
+}
+
+# Which admission rule this pool runs, and under pressure its readings and
+# whether the next job fits. A reader who meets a free job slot and a queue
+# needs to see that a pressure limit or the settle time refused, as
+# _status_memory shows the memory rule. Seven spaces of indent, for the reason
+# _status_grants gives.
+_status_admission() {
+  local text left verdict jobs
+  # The drain decides before either rule, so the line names it and no rule's
+  # verdict: a "the next job fits" on a drained host would be false.
+  if _drained; then
+    printf '       admission: %s, so this pool grants nothing until devbox-runner drain off; running grants go on\n' \
+      "$(devbox_drain_text "$DRAIN_FILE")"
+    return 0
+  fi
+  if [ "$ADMIT_MODE" = pressure ]; then
+    if _pressure_read; then text="$(_pressure_text)"; else text="$PRESSURE_WHY"; fi
+    left="$(_settle_left)"
+    jobs="$(_jobs)"
+    # The head's busy wait counts when a run is queued. With none, the next
+    # job is an ask nobody made yet, and its wait depends on its want.
+    if _head_ask; then
+      if _pressure_admits "$jobs" "$HEAD_WANT" "$HEAD_ARRIVED"; then verdict="fits"; else verdict="waits"; fi
+    elif _pressure_admits "$jobs"; then verdict="fits"; else verdict="waits"; fi
+    printf '       admission: pressure, from %s: %s, the newest grant settles in %ss of %ss, %s, %s of at most %s jobs run, so the next job %s\n' \
+      "$ADMISSION_FROM" "$text" "$left" "$ADMIT_SETTLE" "$(_busy_text "$jobs")" "$jobs" "$MAX_JOBS" "$verdict"
+  elif [ "$PRESSURE_MISSING" = 1 ]; then
+    printf '       admission: tokens, because %s gives no pressure readings, so the counts above decide\n' "$PRESSURE_DIR"
+  else
+    printf '       admission: tokens, from %s, so the counts above decide\n' "$ADMISSION_FROM"
+  fi
+}
+
+# devbox-pool admission: one line, the body of the `admission` line of
+# gate-root's doctor verb. `ok pressure: <readings>` when this pool admits on
+# pressure, `skipped <reason>` otherwise, never `ok` for a rule that cannot
+# run: a host with no pressure readings admits on tokens, and a doctor that
+# called it healthy would hide that.
+#
+# A $PROC_STAT that cannot be read is `skipped` too: the pool then refuses
+# every pass that has a job running, and an `ok` would hide that.
+#
+# A drained host is `skipped` with the drain's words: no rule runs while the
+# operator holds the host out, and `failed` would name a config key to fix.
+cmd_admission() {
+  if _drained; then
+    printf 'skipped %s, so the pool grants nothing until devbox-runner drain off\n' "$(devbox_drain_text "$DRAIN_FILE")"
+    return 0
+  fi
+  if [ "$ADMIT_MODE" = pressure ]; then
+    if ! _pressure_read; then
+      printf 'skipped %s\n' "$PRESSURE_WHY"
+    elif ! _cpu_idle_sample; then
+      printf 'skipped %s, so every pass with a job running refuses\n' "$CPU_IDLE_WHY"
+    else
+      printf 'ok pressure: %s, settle %ss, at most %s jobs, %s\n' "$(_pressure_text)" "$ADMIT_SETTLE" "$MAX_JOBS" "$(_busy_text "$(_jobs)")"
+    fi
+  elif [ "$PRESSURE_MISSING" = 1 ]; then
+    printf 'skipped no pressure readings in %s, so the pool admits on tokens\n' "$PRESSURE_DIR"
+  else
+    printf 'skipped tokens, from %s\n' "$ADMISSION_FROM"
+  fi
+}
+
+# Why a job waits when the count says it should not, and the other way round.
+#
+# DEVBOX_MAX_JOBS is a ceiling computed from the per-workspace cap; this line is
+# what the machine says right now. A reader who sees 2/3 jobs and a queue needs
+# to know which of the two refused, and until this line existed neither the
+# status nor the queue estimate could tell them.
+#
+# Seven spaces of indent, for the reason _status_grants gives above.
+#
+# Swap in use stands beside MemAvailable. Swap is what absorbs a burst the
+# headroom let in, so a host that pages is a host whose headroom is too low for
+# its gates, and this is the line an operator reads to see it.
+_status_memory() {
+  local avail reserve headroom swap="" used total verdict rest="the job limit above is the only admission rule"
+  # Under pressure the idle and pressure limits of the admission line below
+  # judge beside the job limit.
+  [ "$ADMIT_MODE" != pressure ] || rest="the job limit and the idle and pressure limits of the admission line below judge"
+  if ! headroom="$(_bytes_of "$MEMORY_HEADROOM")"; then
+    printf '       DEVBOX_MEMORY_HEADROOM is %s, which is not a size this file reads (write it as 12g), so %s\n' "$MEMORY_HEADROOM" "$rest"
+    return 0
+  fi
+  reserve="$(_bytes_of "$MEMORY_RESERVE")" || reserve=0
+  if ! avail="$(_mem_available_bytes)"; then
+    printf '       %s cannot be read here, so %s\n' "$MEMINFO" "$rest"
+    return 0
+  fi
+  if read -r used total <<<"$(_swap_bytes)" && [ -n "${total:-}" ]; then
+    if [ "$total" -gt 0 ]; then
+      swap="swap $(_gib "$used")G in use of $(_gib "$total")G"
+    else
+      swap="no swap"
+    fi
+  else
+    swap="swap unknown"
+  fi
+  # The first job is always admitted, which _memory_admits says on its own.
+  if _memory_admits "$(_jobs)"; then verdict="fits"; else verdict="waits"; fi
+  printf '       memory: %sG available, %sG reserved, a job needs %sG headroom, %s, so the next job %s\n' \
+    "$(_gib "$avail")" "$(_gib "$reserve")" "$(_gib "$headroom")" "$swap" "$verdict"
+}
+
+# Bytes as GiB with one decimal. Swap use is often under one GiB, and a whole
+# number would print a host that pages 900M as one with 0G in use.
+_gib() {
+  local tenths=$(( $1 * 10 / 1024 / 1024 / 1024 ))
+  printf '%s.%s' "$((tenths / 10))" "$((tenths % 10))"
+}
+
+# The label a caller attaches to its grant. Parsed ONCE, in the dispatch
+# below, and never inside a cmd_ function: cmd_run calls cmd_acquire, so a
+# second parse there would read `<want> <min>` as the whole argument list and
+# reset the label cmd_run had already taken.
+#
+# Options come before <want>, and the loop stops at the first argument that is
+# not one. `run` separates its command with `--`, and nothing here may eat that
+# separator or the command behind it.
+#
+# --label names the HISTORY a run's duration goes to, and for a worktree with
+# several lanes that is lane 1's slug, whichever lane ran. The queue estimate of
+# a worktree then rests on all its runs rather than on a few per lane.
+#
+# --hold makes `run` stop after the grant and wait for `go` (cmd_run says why).
+# --env-header-dir is where a held run writes the env header it reads after
+# `go`. --run-id is the client's name for one run, which it sends to every
+# target it queues on; the ticket carries it so `devbox status` can show the
+# tickets of one run on several targets as one run.
+LABEL=""
+MAX_WAIT=""
+MAX_SECONDS=""
+HOLD=0
+ENV_HEADER_DIR=""
+CLIENT_RUN_ID=""
+POOL_ARGS=()
+_parse_pool_opts() {
+  LABEL=""; MAX_WAIT=""; MAX_SECONDS=""; HOLD=0; ENV_HEADER_DIR=""; CLIENT_RUN_ID=""; POOL_ARGS=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --label)      [ "$#" -ge 2 ] || { echo "devbox-pool: --label needs a value" >&2; exit 2; }
+                    LABEL="$2"; shift 2 ;;
+      --label=*)    LABEL="${1#--label=}"; shift ;;
+      --hold)       HOLD=1; shift ;;
+      --env-header-dir)   [ "$#" -ge 2 ] || { echo "devbox-pool: --env-header-dir needs a value" >&2; exit 2; }
+                          ENV_HEADER_DIR="$2"; shift 2 ;;
+      --env-header-dir=*) ENV_HEADER_DIR="${1#--env-header-dir=}"; shift ;;
+      --run-id)     [ "$#" -ge 2 ] || { echo "devbox-pool: --run-id needs a value" >&2; exit 2; }
+                    CLIENT_RUN_ID="$2"; shift 2 ;;
+      --run-id=*)   CLIENT_RUN_ID="${1#--run-id=}"; shift ;;
+      --max-wait)   [ "$#" -ge 2 ] || { echo "devbox-pool: --max-wait needs a value" >&2; exit 2; }
+                    MAX_WAIT="$2"; shift 2 ;;
+      --max-wait=*) MAX_WAIT="${1#--max-wait=}"; shift ;;
+      --max-seconds)   [ "$#" -ge 2 ] || { echo "devbox-pool: --max-seconds needs a value" >&2; exit 2; }
+                       MAX_SECONDS="$2"; shift 2 ;;
+      --max-seconds=*) MAX_SECONDS="${1#--max-seconds=}"; shift ;;
+      *) break ;;
+    esac
+  done
+  # The gate's wall-clock limit, which the pool only RECORDS: `devbox-runner
+  # watchdog` reads it out of meta/<pid> and stops a run past it. It is written
+  # into a file a root program reads, so it is checked before it is used. Bounded
+  # to nine digits for the reason _require_positive_int gives; gate-root holds
+  # the client to the four-hour ceiling before this program is ever reached.
+  if [ -n "$MAX_SECONDS" ] && ! [[ "$MAX_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "devbox-pool: --max-seconds must be a positive integer, got '$MAX_SECONDS'" >&2
+    exit 2
+  fi
+  # Checked here rather than at the comparison in the loop, for the reason
+  # DEVBOX_MAX_GRANT_SECONDS is checked where it is read: `[ x -ge y ]` on a
+  # word prints an error and answers FALSE, and false in that loop means "not
+  # yet". A typo would turn a ceiling into no ceiling and the caller would wait
+  # out the whole deadline believing it had asked for less.
+  #
+  # Zero is not a refusal. It means NO ceiling, which is what an unset
+  # DEVBOX_MAX_QUEUE_WAIT means on the client, and normalising it to empty here
+  # keeps the loop's test to one condition.
+  if [ -n "$MAX_WAIT" ]; then
+    if ! [[ "$MAX_WAIT" =~ ^[0-9]+$ ]]; then
+      echo "devbox-pool: --max-wait must be a non-negative integer, got '$MAX_WAIT'" >&2
+      exit 2
+    fi
+    [ "$MAX_WAIT" -gt 0 ] || MAX_WAIT=""
+  fi
+  # The run id is written into a ticket that `devbox-runner status` copies to a
+  # client, and the library's guard is the shape both ends agree on.
+  if [ -n "$CLIENT_RUN_ID" ]; then
+    DEVBOX_GUARD_WHO=devbox-pool require_run_id "$CLIENT_RUN_ID" "the --run-id option"
+  fi
+  # A directory this program, as root, creates a file of secrets in. Absolute
+  # and existing, or refused before the run takes a ticket: a relative path
+  # would land in whatever directory the caller ran from.
+  if [ -n "$ENV_HEADER_DIR" ]; then
+    case "$ENV_HEADER_DIR" in
+      /*) ;;
+      *) echo "devbox-pool: --env-header-dir must be an absolute path, got '$ENV_HEADER_DIR'" >&2; exit 2 ;;
+    esac
+    [ -d "$ENV_HEADER_DIR" ] || { echo "devbox-pool: --env-header-dir $ENV_HEADER_DIR is not a directory" >&2; exit 2; }
+  fi
+  POOL_ARGS=("$@")
+}
+
+# The label becomes a FILENAME under $DIR/history, in a program running as root
+# and reached over ssh. So it is checked against the characters it may contain
+# before it is used, never after. `..` climbs out of that directory, a leading
+# dash is read as an option by the next command to see it, and an all-dots
+# value names the directory itself.
+#
+# The rule alone, so _record_duration can apply it again below to a slug it
+# reads back OUT of a file, without a second copy of the case statement for
+# the two to drift apart.
+_label_is_safe() {
+  local value="$1"
+  case "$value" in
+    ""|-*|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  [ -n "${value//./}" ]
+}
+
+# lib/devbox-lib.sh's require_safe_name applies this exact rule (same charset,
+# same all-dots and leading-dash refusal) to DEVBOX_PROJECT on its own side,
+# and the second copy is deliberate rather than redundant: that check runs on
+# the laptop before the string is built, and this one is what a remote caller
+# actually reaches. The library's OTHER guard, require_safe_token, allows a
+# wider charset for a DEVBOX_REQUIRES token, a value of a different shape; that
+# is a different policy for a different value, not the one this function
+# mirrors.
+_require_safe_label() {
+  local value="$1"
+  _label_is_safe "$value" && return 0
+  echo "devbox-pool: refusing '$value' as a label: allowed characters are A-Za-z0-9._-, and it may not be all dots or start with a dash" >&2
+  exit 2
+}
+
+# The middle of a sorted sample, and the LOWER middle of an even one.
+#
+# Lower rather than upper, and this is a safety choice rather than a rounding
+# one. A SHORTER estimate keeps more runs on the devbox; a longer one sends
+# more of them to a laptop, and the laptop is the machine that can run a gate
+# quietly weaker than the remote one. Every approximation in this file leans
+# the same way for that reason.
+#
+# A line that is not a non-negative integer is skipped rather than read as
+# zero. A zero sample would drag a median toward a duration no gate ever ran.
+# An empty or unreadable file returns non-zero and prints nothing, which is
+# what the caller turns into the verdict `unknown`.
+_median() {
+  local f="$1" line n
+  local -a v=() s=()
+  [ -r "$f" ] || return 1
+  while read -r line; do
+    [[ "$line" =~ ^[0-9]+$ ]] || continue
+    v+=("$line")
+  done <"$f"
+  n="${#v[@]}"
+  [ "$n" -gt 0 ] || return 1
+  mapfile -t s < <(printf '%s\n' "${v[@]}" | sort -n)
+  printf '%s' "${s[$(( (n - 1) / 2 ))]}"
+}
+
+# How many usable samples a label has. Counted with the same rule _median
+# applies, so the number reported beside an estimate describes the sample that
+# estimate actually used.
+_history_count() {
+  local f="$1" line n=0
+  [ -r "$f" ] || { printf '0'; return 0; }
+  while read -r line; do
+    [[ "$line" =~ ^[0-9]+$ ]] || continue
+    n=$((n + 1))
+  done <"$f"
+  printf '%d' "$n"
+}
+
+cmd_status() {
+  # The idle share for the admission line, outside the lock for the reason
+  # _cpu_idle_sample gives. A share it cannot read is named on that line, so
+  # its failure is not lost here.
+  [ "$ADMIT_MODE" != pressure ] || _cpu_idle_sample || true
+  (
+    flock 9
+    _reap
+    local held
+    held="$(pool_held "$DIR/grants")" || exit 2
+    # This first line is a protocol. devbox-verify, devbox-doctor,
+    # server/install.sh and tests/test-devbox-pool.sh all read it, so it keeps
+    # its exact shape and the detail goes AFTER it. A pool of 4.1.3 or earlier
+    # wrote `-` for the job limit under pressure, and every reader takes both.
+    # devbox-doctor and server/install.sh print this line and parse none of it,
+    # in every 3.x release.
+    printf '%s/%s %s/%s\n' "$held" "$TOTAL" "$(_jobs)" "$MAX_JOBS"
+    _status_load
+    _status_memory
+    _status_admission
+    _status_grants
+  ) 9>"$DIR/lock"
+}
+
+# When would a job asking for <want> tokens, joining the queue now, be granted?
+#
+# A SIMULATION of the rule cmd_acquire applies, run over the state on disk:
+# what is running, when each running job is projected to end, who is queued
+# ahead, and what each of them takes when its turn comes. That is why it is
+# testable at all: the answer is a pure function of files, so a case writes a
+# state directory and reads one line back rather than waiting out a real queue.
+#
+# It will not guess. Any input this pool has never measured makes the whole
+# answer `unknown`, with no partial estimate and no zero standing in for a
+# missing sample. A client once showed the defect that avoids: devbox doctor
+# invented a literal 16g cap when the host recorded none, while devbox
+# verify faces the same case and refuses to quote a number the laptop made up.
+# A number a program made up reads exactly like one it measured.
+#
+# The first line is a PROTOCOL, the way cmd_status's first line is, and the
+# detail goes after it. devbox-verify reads that line and nothing else:
+#   <verdict> <seconds> <samples> <held>/<total> <jobs>/<max_jobs> <queued>
+# A pool of 4.1.3 or earlier wrote `-` for <max_jobs> under pressure. The
+# second line is the admission record (_admission_record), which gate-root's
+# probe verb sends after the probe line.
+#
+# A SEPARATE verb rather than fields on `status`, because that first status
+# line is read by devbox-verify, devbox-doctor, server/install.sh and
+# tests/test-devbox-pool.sh. Widening it would break four readers to save one
+# verb.
+cmd_queue_estimate() {
+  local want="${1-}" min="${2-}"
+  # The same rule cmd_acquire applies to the same two values, and for the same
+  # reason: `[ x -ge y ]` on a word prints an error and answers false, which
+  # here would simulate a queue nobody asked about.
+  if ! [[ "$want" =~ ^[0-9]+$ ]] || ! [[ "$min" =~ ^[0-9]+$ ]]; then
+    echo "devbox-pool: want ($want) and min ($min) must be non-negative integers" >&2
+    exit 2
+  fi
+  # Outside the lock, for the reason _cpu_idle_sample gives.
+  _cpu_idle_if_needed
+  (
+    flock 9
+    _reap
+    local now held0 jobs0 queued mine maxj
+    now="$(date +%s)"
+    maxj="$MAX_JOBS"
+    _simulate_queue "$now" "$want" "$min" || exit 2
+    # The reported numbers are the pool as it IS, taken by the simulation
+    # before it moved anything.
+    held0="$SIM_HELD0"; jobs0="$SIM_JOBS0"; queued="$SIM_QUEUED"
+
+    # Answered before any history is read, because it is a CERTAINTY and not an
+    # estimate. pool_may_grant refuses both the want and the min on every pass,
+    # so cmd_acquire spins to DEVBOX_POOL_DEADLINE and gives up an hour later.
+    # This says so in one round trip, and the client's message names both the
+    # project file and the host file that hold the two numbers.
+    #
+    # The simulation above has already run by now, and this line still answers
+    # first: it prints nothing of what the simulation found, so the verdict and
+    # every word of it are what they were when this check came before the read.
+    if [ "$min" -gt "$TOTAL" ]; then
+      printf 'never - 0 %s/%s %s/%s %s\n' "$held0" "$TOTAL" "$jobs0" "$maxj" "$queued"
+      _admission_record "$jobs0"
+      printf '       a min of %s can never be granted by a pool whose total is %s, from %s\n' \
+        "$min" "$TOTAL" "$TOTAL_FROM"
+      exit 0
+    fi
+
+    # A drained host grants nothing until the operator lifts the drain, and
+    # nothing here can project when that is. So the verdict is `unknown`, the
+    # one this pool gives when it will not put a number on a wait, with no
+    # change to the line's format. `wait` needs a number of seconds, and any
+    # number would be invented. `never` is the certainty that the min exceeds
+    # the total: a client turns it into exit 8 and names DEVBOX_MIN_TOKENS as
+    # the fix, which is the wrong fix for a state that ends at the undrain.
+    # Never `now`: a client that read `now` would stay on this host while
+    # another one grants. A client skips this host on its degraded health line
+    # first; this verdict is what a reader of the probe and doctor sees beside
+    # it. After `never`, which stays true through the drain and after it.
+    if _drained; then
+      printf 'unknown - 0 %s/%s %s/%s %s\n' "$held0" "$TOTAL" "$jobs0" "$maxj" "$queued"
+      _admission_record "$jobs0"
+      printf '       %s, so this pool grants nothing until devbox-runner drain off on this host; running grants go on\n' \
+        "$(devbox_drain_text "$DRAIN_FILE")"
+      exit 0
+    fi
+
+    # The caller's own ticket is the LAST index of the simulation.
+    mine="$SIM_QUEUED"
+    # Under pressure `now` is the real rule's answer, never the model's: an
+    # empty queue whose head _pressure_admits would grant this pass. It comes
+    # before `unknown`, because a host whose running jobs have no history yet
+    # can still admit, and a client that read `unknown` would wait elsewhere.
+    # The ask arrives now, so its busy wait must be 0: a `now` from a host
+    # that then holds the run for its busy wait is the bad first grant the
+    # wait exists to prevent, sent to the client as the best answer.
+    if [ "$ADMIT_MODE" = pressure ] && [ "$queued" -eq 0 ] && _pressure_admits "$jobs0" "$want" "$now"; then
+      printf 'now 0 %s %s/%s %s/%s %s\n' "${SIM_SAMPLES[mine]:-0}" "$held0" "$TOTAL" "$jobs0" "$maxj" "$queued"
+      _admission_record "$jobs0"
+      printf '       this host admits on pressure, and it would grant this ask at the next pass: %s\n' \
+        "$(_admission_reason "$jobs0" "$want")"
+      exit 0
+    fi
+    if [ "$SIM_KNOWN_UPTO" -lt "$mine" ]; then
+      printf 'unknown - 0 %s/%s %s/%s %s\n' "$held0" "$TOTAL" "$jobs0" "$maxj" "$queued"
+      _admission_record "$jobs0"
+      printf '       this pool has no recorded duration for at least one job it would have to wait behind, so it will not put a number on this\n'
+      exit 0
+    fi
+
+    local answer="${SIM_START[mine]:-}" samples="${SIM_SAMPLES[mine]:-}" verdict secs
+    # Under pressure a 0 here is an ask the model would grant now and the real
+    # rule refused above. The hold of _simulate_queue leaves no such 0 for a
+    # refusal on the job limit, the memory rule or a reading, so this is a
+    # last guard: the answer is one pass, and a wait of 0 would read as `now`.
+    if [ "$ADMIT_MODE" = pressure ] && [ "${answer:-x}" = 0 ]; then
+      answer="$POLL"
+    fi
+    if [ -z "$answer" ]; then
+      verdict="unknown"; secs="-"; samples=0
+    elif [ "$answer" -eq 0 ]; then
+      verdict="now"; secs=0
+    else
+      verdict="wait"; secs="$answer"
+    fi
+    [ -n "$samples" ] || samples=0
+    printf '%s %s %s %s/%s %s/%s %s\n' \
+      "$verdict" "$secs" "$samples" "$held0" "$TOTAL" "$jobs0" "$maxj" "$queued"
+    _admission_record "$jobs0"
+    # Seven spaces of indent, which is devbox-doctor's continuation column, for
+    # the reason _status_grants gives above.
+    case "$verdict" in
+      now)  printf '       %s tokens are free of %s and %s of %s job slots are taken, so this ask fits now\n' \
+              "$((TOTAL - held0))" "$TOTAL" "$jobs0" "$MAX_JOBS" ;;
+      wait) printf '       %ss is a projection from %s recorded run(s) of each job ahead, not a reservation: the queue moves while a caller syncs and sets up\n' \
+              "$secs" "$samples"
+            [ "$SIM_HOLD" = 0 ] || printf '       this host refuses the head now (%s), so nothing is granted before the first running job is projected to end\n' \
+              "$(_hold_text "$jobs0")" ;;
+      # Two ways to arrive here and one sentence for both, because a message
+      # that named only the iteration cap would be false for the other. The
+      # loop either ran out of passes, or ran out of running jobs to advance
+      # to while the head of the queue still could not be granted. The hold
+      # of _simulate_queue that no projected release lifted is the second,
+      # and its line names the refusal.
+      *)    if [ "$SIM_HOLD" = 2 ]; then
+              printf '       this host refuses the head now (%s), and every running job has outrun its recorded median, so no release can be projected and it will not put a number on this\n' \
+                "$(_hold_text "$jobs0")"
+            else
+              printf '       this pool simulated its own queue and never reached a turn for this ask, so it will not put a number on this\n'
+            fi ;;
+    esac
+    exit 0
+  ) 9>"$DIR/lock"
+}
+
+# The queue simulation, in ONE copy, which queue-estimate and snapshot both run.
+#
+# It was the body of cmd_queue_estimate, which simulated every ticket ahead and
+# then reported only the caller's. `devbox status` shows the start of EVERY
+# ticket, and a second copy of this loop would drift from the first. The library
+# records that failure for the version parse: gc kept its own copy one field
+# behind the other two clients and misread every server it reached.
+#
+# Called under the pool lock, after _reap. $1 is now. With $2 and $3, a
+# caller's own ask joins the TAIL, arriving now, as queue-estimate has always
+# asked it. It sets, for its callers:
+#
+#   SIM_HELD0, SIM_JOBS0  the pool as it IS, before the simulation moves anything
+#   SIM_NAMES             the ticket names in FIFO order, SIM_QUEUED of them
+#   SIM_Q_WANT, SIM_Q_MIN, SIM_Q_LABEL, SIM_Q_ARR, SIM_Q_RUN
+#                         each ticket's ask, arrival second and run id, empty
+#                         where the ticket file does not read
+#   SIM_KNOWN_UPTO        the last queue index the simulation may put a number
+#                         on, -1 for none, and -1 on a drained host
+#   SIM_START             per queue index, tickets first and the caller's ask
+#                         last: seconds from now to its grant, empty when the
+#                         simulation will not put a number on it
+#   SIM_SAMPLES           per queue index: the fewest samples behind any job
+#                         ahead of it, empty when none was read
+#   SIM_HOLD              under pressure, whether the real rule refuses the
+#                         head now on what only a release can change (the
+#                         job limit, the memory rule, the idle share or a
+#                         pressure limit): 0 it does not, 1 it does and a
+#                         projected release lifts that, 2 it does and no
+#                         projected release lifts it, so no position has a
+#                         start
+#
+# Returns 2, with SIM_HELD0 empty, when pool_held refuses the grants.
+SIM_HELD0=""; SIM_JOBS0=0; SIM_QUEUED=0; SIM_KNOWN_UPTO=-1; SIM_HOLD=0
+SIM_NAMES=(); SIM_Q_WANT=(); SIM_Q_MIN=(); SIM_Q_LABEL=(); SIM_Q_ARR=(); SIM_Q_RUN=(); SIM_START=(); SIM_SAMPLES=()
+_simulate_queue() {
+  local now="$1" ask_want="${2-}" ask_min="${3-}"
+  local held jobs
+  SIM_HELD0=""; SIM_KNOWN_UPTO=-1; SIM_HOLD=0
+  SIM_NAMES=(); SIM_Q_WANT=(); SIM_Q_MIN=(); SIM_Q_LABEL=(); SIM_Q_ARR=(); SIM_Q_RUN=(); SIM_START=(); SIM_SAMPLES=()
+  jobs="$(_jobs)"
+  SIM_JOBS0="$jobs"
+
+  # The queue in FIFO order. Sorted NUMERICALLY on seq, for the reason
+  # _head_ticket gives: a lexical sort reorders the whole queue the day that
+  # sequence gains a digit, which is the starvation the FIFO exists to stop.
+  local f base seq
+  for f in "$DIR"/queue/*; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"
+    seq="${base%.*}"
+    [[ "$seq" =~ ^[0-9]+$ ]] || continue
+    SIM_NAMES+=("$base")
+  done
+  SIM_QUEUED="${#SIM_NAMES[@]}"
+  if [ "$SIM_QUEUED" -gt 1 ]; then
+    mapfile -t SIM_NAMES < <(printf '%s\n' "${SIM_NAMES[@]}" | sort -t. -k1,1n)
+  fi
+
+  # The reported numbers are the pool as it IS. The simulation below mutates
+  # its own copies, so these two are taken before it starts: a report built
+  # from the simulated end state would describe a future nobody asked for.
+  held="$(pool_held "$DIR/grants")" || return 2
+  SIM_HELD0="$held"
+
+  local grants_known=1 samples="" n m
+  # Every running job, with the time it is projected to end. A job that has
+  # already outrun its own median ends NOW rather than in the past: the
+  # simulation may not move backwards, and a job running longer than every
+  # sample of it is one this pool cannot predict any closer than that.
+  #
+  # So a STUCK grant is modelled as ending now, and a pool whose tokens are
+  # all held by hung gates answers `now`. That is this file's own recorded
+  # incident, three times in one day: a leaked test transaction blocked a
+  # gate forever while `kill -0` kept answering alive. Nothing here can tell
+  # that from a gate about to finish, and the error lands in the SAFE
+  # direction, which is why it is left: `now` keeps the run remote, the
+  # acquire then waits on the real queue, and a client with a ceiling gives
+  # up on that wait rather than on this number. A model that guessed longer
+  # instead would send runs to a laptop over a grant that was about to be
+  # released. `devbox-runner reconcile` is what ends a stuck grant. Under
+  # pressure the hold below keeps a host whose readings refuse the head from
+  # that `now`: there the jobs past their median are the load that refuses,
+  # and a `now` holds a client on this host while another host grants.
+  local -a r_end=() r_tok=()
+  local pid tok st granted_at slug end last=0
+  for f in "$DIR"/grants/*; do
+    [ -e "$f" ] || continue
+    pid="${f##*/}"
+    tok=""; read -r tok <"$f" || true
+    [[ "$tok" =~ ^[0-9]+$ ]] || { grants_known=0; break; }
+    st=""; granted_at=""; slug=""
+    [ -r "$DIR/meta/$pid" ] && { read -r st granted_at slug <"$DIR/meta/$pid" || true; }
+    if [ -z "${slug:-}" ] || ! [[ "$granted_at" =~ ^[0-9]+$ ]]; then grants_known=0; break; fi
+    m="$(_median "$DIR/history/$slug")" || { grants_known=0; break; }
+    n="$(_history_count "$DIR/history/$slug")"
+    if [ -z "$samples" ] || [ "$n" -lt "$samples" ]; then samples="$n"; fi
+    end=$((granted_at + m))
+    [ "$end" -ge "$now" ] || end="$now"
+    r_end+=("$end"); r_tok+=("$tok")
+    [ "$granted_at" -le "$last" ] || last="$granted_at"
+  done
+
+  # Every ticket, with what it will take and how long it will hold it.
+  #
+  # The rule that makes a whole answer `unknown` is applied per position. A
+  # ticket's own grant time needs every job AHEAD of it and its own ask, never
+  # its own duration, so a ticket whose label has no history still gets a
+  # number, and every ticket BEHIND it does not. For the caller's ask at the
+  # tail that is exactly the old rule: any ticket ahead the pool cannot
+  # project makes the answer `unknown`.
+  local -a q_dur=()
+  local w mn lb rid k v arrived i known_upto=-1 stop=0
+  [ "$grants_known" -eq 1 ] || stop=1
+  for ((i = 0; i < SIM_QUEUED; i++)); do
+    base="${SIM_NAMES[i]}"
+    w=""; mn=""; lb=""; rid=""
+    # The first line by position, every later line by its first word, for the
+    # reason _write_meta gives: which lines a ticket holds depends on the run.
+    {
+      read -r w mn lb || true
+      while read -r k v _; do
+        if [ "$k" = run ]; then rid="$v"; fi
+      done
+    } 2>/dev/null <"$DIR/queue/$base"
+    SIM_Q_RUN+=("$rid")
+    # seq is `date +%s%N`, nanoseconds since the epoch, so this is the
+    # second the ticket was created. The DEVBOX_MIN_WAIT rule below is
+    # measured from it, and it needs no new state to know.
+    seq="${base%.*}"
+    arrived=$((seq / 1000000000))
+    SIM_Q_ARR+=("$arrived"); SIM_Q_LABEL+=("${lb:-}")
+    if ! [[ "$w" =~ ^[0-9]+$ ]] || ! [[ "$mn" =~ ^[0-9]+$ ]]; then
+      # An ask the pool cannot read cannot be simulated at all, so neither this
+      # ticket nor any behind it gets a number.
+      SIM_Q_WANT+=(""); SIM_Q_MIN+=(""); q_dur+=(0)
+      stop=1
+      SIM_SAMPLES+=("")
+      continue
+    fi
+    SIM_Q_WANT+=("$w"); SIM_Q_MIN+=("$mn")
+    SIM_SAMPLES+=("$samples")
+    [ "$stop" -eq 0 ] && known_upto="$i"
+    m=""
+    if [ -n "${lb:-}" ] && m="$(_median "$DIR/history/$lb")"; then
+      n="$(_history_count "$DIR/history/$lb")"
+      if [ -z "$samples" ] || [ "$n" -lt "$samples" ]; then samples="$n"; fi
+      q_dur+=("$m")
+    else
+      # Never read: the simulation stops once this ticket is granted, because
+      # nothing behind it can be projected.
+      q_dur+=(0)
+      stop=1
+    fi
+  done
+
+  # The caller's own ticket goes on the TAIL, arriving now. Its duration is
+  # never read: this answers when it would be GRANTED.
+  local -a q_want=() q_min=() q_arr=()
+  q_want=(${SIM_Q_WANT[@]+"${SIM_Q_WANT[@]}"}); q_min=(${SIM_Q_MIN[@]+"${SIM_Q_MIN[@]}"})
+  q_arr=(${SIM_Q_ARR[@]+"${SIM_Q_ARR[@]}"})
+  if [ -n "$ask_want" ]; then
+    q_want+=("$ask_want"); q_min+=("$ask_min"); q_arr+=("$now"); q_dur+=("0")
+    SIM_SAMPLES+=("$samples")
+    [ "$stop" -eq 0 ] && known_upto="${#SIM_Q_WANT[@]}"
+  fi
+  SIM_KNOWN_UPTO="$known_upto"
+  local nq="${#q_want[@]}"
+  for ((i = 0; i < nq; i++)); do SIM_START+=(""); done
+  [ "$known_upto" -ge 0 ] || return 0
+  # A drained host grants no ticket until the operator lifts the drain, which
+  # nothing here can project, so no position gets a start. Without this the
+  # status view would show "starts now" for a ticket the pool refuses on every
+  # pass.
+  if _drained; then
+    SIM_KNOWN_UPTO=-1
+    return 0
+  fi
+
+  local t="$now" iter=0 head_i=0 granted best bi settling ready free hold=0
+  # The free cores the busy wait counts in the model: the idle share this
+  # pass read, as the real rule counts them, so a `wait` is never shorter
+  # than the real wait left. With no reading the cores the model has not
+  # hinted out stand in for it.
+  _busy_free
+  # The hold: under pressure, with a job running, a host whose real rule
+  # refuses the head NOW on the job limit, the memory rule, the idle share or
+  # a pressure limit grants nothing until a running job ends. MEASURED: the
+  # status view showed "starts now" for a run that had already queued for over
+  # eight minutes, on a host with none of its cores free. The model knew the
+  # job limit and none of the readings, so it granted the head at once, and
+  # the probe's estimate of a few seconds kept a client inside the affinity
+  # grace of that host while another host stood idle. How long a reading stays
+  # over its limit nothing here can project, so the hold lifts at the first
+  # projected release, where the token model frees tokens: the number errs
+  # short, the direction docs/pool.md section 4.2 chooses. A job that has
+  # outrun its median ends at `now` in the model, and that end lifts nothing,
+  # because the load it makes is the load that refuses. A host whose every
+  # running job has outrun its median leaves the head with no number at all.
+  if [ "$ADMIT_MODE" = pressure ] && [ "$jobs" -gt 0 ]; then
+    if [ "$jobs" -ge "$MAX_JOBS" ] || ! _memory_admits "$jobs" || ! _pressure_healthy; then hold=1; fi
+  fi
+  SIM_HOLD="$hold"
+  # Capped, for the reason DEADLINE is capped: an error nobody foresaw must
+  # not spin. Every pass retires at least one running job or ends one settle
+  # time or busy wait, so a correct simulation over a three-job pool ends in
+  # single digits.
+  while [ "$iter" -lt 100 ]; do
+    iter=$((iter + 1))
+    # Only the HEAD may take tokens, which is what _head_ticket enforces in
+    # the real acquire and what stops a stream of small jobs starving a large
+    # one.
+    while [ "$head_i" -le "$known_upto" ]; do
+      granted=-1; settling=0
+      if [ "$ADMIT_MODE" = pressure ]; then
+        # The same model, with the core count as the total and each ticket at
+        # the hint it would get: rule 1 on an empty host, else cores for the
+        # hint, the settle time past the last grant and the ticket's busy wait
+        # past its arrival. Pressure cannot be projected, so past the hold
+        # above it is not here, and the free cores stand in for the idle
+        # share. The job limit applies, as it does in _pressure_admits.
+        _worker_hint "$jobs" "${q_want[head_i]}"
+        if [ "$hold" = 1 ]; then
+          :
+        elif [ "$jobs" -eq 0 ]; then
+          granted="$WORKER_HINT"
+        elif [ "$jobs" -lt "$MAX_JOBS" ] && [ $((TOTAL - held)) -ge "$WORKER_HINT" ]; then
+          free="$BUSY_FREE"
+          [ -n "$free" ] || free=$((TOTAL - held))
+          _busy_wait_for "${q_want[head_i]}" "$free"
+          ready=$((last + ADMIT_SETTLE))
+          [ $((q_arr[head_i] + BUSY_WAIT)) -le "$ready" ] || ready=$((q_arr[head_i] + BUSY_WAIT))
+          if [ "$t" -ge "$ready" ]; then granted="$WORKER_HINT"; else settling=1; fi
+        fi
+      elif [ "$jobs" -lt "$MAX_JOBS" ] && [ $((TOTAL - held)) -ge "${q_want[head_i]}" ]; then
+        granted="${q_want[head_i]}"
+      elif [ "$jobs" -lt "$MAX_JOBS" ] && [ $((t - q_arr[head_i])) -ge "$MIN_WAIT" ] \
+           && [ $((TOTAL - held)) -ge "${q_min[head_i]}" ]; then
+        # The same fallback cmd_acquire applies: after MIN_WAIT the head
+        # takes what is free rather than hold the line.
+        granted=$((TOTAL - held))
+      fi
+      [ "$granted" -ge 0 ] || break
+      SIM_START[head_i]=$((t - now))
+      held=$((held + granted)); jobs=$((jobs + 1))
+      r_end+=("$((t + q_dur[head_i]))"); r_tok+=("$granted")
+      head_i=$((head_i + 1))
+      last="$t"
+    done
+    # Every position the simulation may number has its grant.
+    [ "$head_i" -le "$known_upto" ] || break
+    # Nothing more can start at this instant, so move to the next completion
+    # and give back what it held.
+    best=-1; bi=-1
+    for i in "${!r_end[@]}"; do
+      if [ "$best" -lt 0 ] || [ "${r_end[i]}" -lt "$best" ]; then best="${r_end[i]}"; bi="$i"; fi
+    done
+    # A head that waits only for the settle time and its busy wait is granted
+    # when both end, unless a job completes first. That moment frees nothing.
+    if [ "$settling" = 1 ] && { [ "$bi" -lt 0 ] || [ "$ready" -lt "$best" ]; }; then
+      t="$ready"
+      continue
+    fi
+    [ "$bi" -ge 0 ] || break
+    t="$best"
+    [ "$t" -le "$now" ] || hold=0
+    held=$((held - r_tok[bi])); jobs=$((jobs - 1))
+    unset 'r_end[bi]' 'r_tok[bi]'
+  done
+  [ "$hold" = 0 ] || SIM_HOLD=2
+  return 0
+}
+
+# devbox-pool snapshot: the whole pool, one record per line, for
+# `devbox-runner status` (status spec 5.1).
+#
+#   pool <held> <total> <jobs> <max-jobs> <queued> <min-wait>
+#   grant <pid> <starttime> <tokens> <granted-epoch> <slug> <max-seconds> <median> <samples> <run-id> <container>
+#   ticket <position> <pid> <queued-epoch> <want> <min> <slug> <start-seconds> <run-id>
+#
+# Every field the pool cannot read is `-`. A grant with no usable meta/<pid>
+# keeps its line with `-` in each meta field, for the reason _status_grants
+# gives: an unknown age is never shown as 0. <start-seconds> is the ticket's
+# grant time in the queue simulation, from now, or `-` when the simulation will
+# not put a number on it. <run-id> is the client's name for the run, which it
+# sends to every target it queues on, or `-` for a ticket or a grant that
+# carries none. A grant's <container> is the lane's workspace from its meta
+# file, or `-`. Both trail the grant record, so `devbox-runner status`, which
+# reads the first eight fields, reads it as before. gate-root's `cancel` reads
+# both: it stops the grant of one run id, and only when the owner label of that
+# container names the caller's machine.
+#
+# The lock is held for the file reads and the simulation and for nothing else.
+# Every acquire on this host polls this same lock, so a docker call or a sleep
+# under it would stall every waiting gate for as long as that call takes. The
+# runner adds its docker and cgroup reads after this verb has returned.
+cmd_snapshot() {
+  # The idle share the hold of _simulate_queue judges by, read outside the
+  # lock for the reason _cpu_idle_sample gives. Only while a ticket waits:
+  # with none there is no start to put a number on, and a first reading costs
+  # 1 s. Without it the snapshot showed "starts now" for a run that had
+  # queued for over eight minutes on a host with no core free.
+  local q
+  for q in "$DIR"/queue/*; do
+    [ -e "$q" ] || continue
+    _cpu_idle_if_needed
+    break
+  done
+  (
+    flock 9
+    _reap
+    local now
+    now="$(date +%s)"
+    # A grant count the pool cannot sum is a field it cannot read, not a
+    # reason to answer nothing: the rest of the snapshot still stands.
+    _simulate_queue "$now" || true
+    printf 'pool %s %s %s %s %s %s\n' "${SIM_HELD0:--}" "$TOTAL" "$SIM_JOBS0" "$MAX_JOBS" \
+      "$SIM_QUEUED" "$MIN_WAIT"
+
+    local f pid tok st granted_at slug max median samples k v grid ctr
+    for f in "$DIR"/grants/*; do
+      [ -e "$f" ] || continue
+      pid="${f##*/}"
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      tok=""; read -r tok <"$f" || true
+      [[ "$tok" =~ ^[0-9]+$ ]] || tok="-"
+      st=""; granted_at=""; slug=""; max=""; grid="-"; ctr="-"
+      if [ -r "$DIR/meta/$pid" ]; then
+        {
+          read -r st granted_at slug || true
+          while read -r k v _; do
+            if [ "$k" = max-seconds ] && [[ "$v" =~ ^[0-9]+$ ]]; then max="$v"; fi
+            # Held to their shapes before they leave, as a ticket's run id is
+            # below: the meta file is state on disk.
+            if [ "$k" = run ] && ( require_run_id "$v" "a grant" ) >/dev/null 2>&1; then grid="$v"; fi
+            if [ "$k" = container ] && [[ "$v" =~ ^ws-[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then ctr="$v"; fi
+          done
+        } <"$DIR/meta/$pid"
+      fi
+      [[ "$st" =~ ^[0-9]+$ ]] || st="-"
+      [[ "$granted_at" =~ ^[0-9]+$ ]] || granted_at="-"
+      [ -n "$max" ] || max="-"
+      median="-"; samples="-"
+      # The slug becomes a path under history/, so it is held to the label
+      # rule before it is used, as _record_duration holds a slug it reads back.
+      if [ -n "${slug:-}" ] && _label_is_safe "$slug"; then
+        median="$(_median "$DIR/history/$slug")" || median="-"
+        samples="$(_history_count "$DIR/history/$slug")"
+      else
+        slug="-"
+      fi
+      printf 'grant %s %s %s %s %s %s %s %s %s %s\n' "$pid" "$st" "$tok" "$granted_at" "$slug" \
+        "$max" "$median" "$samples" "$grid" "$ctr"
+    done
+
+    local i lb rid
+    for ((i = 0; i < SIM_QUEUED; i++)); do
+      lb="${SIM_Q_LABEL[i]}"
+      if [ -z "$lb" ] || ! _label_is_safe "$lb"; then lb="-"; fi
+      # Held to the run id's shape before it leaves, as the slug is held to the
+      # label rule: a ticket file is state on disk, and this line reaches a
+      # client's terminal. The library's guard is the one copy of the shape,
+      # and it exits, so it runs in a subshell whose refusal is the answer.
+      rid="${SIM_Q_RUN[i]:--}"
+      ( require_run_id "$rid" "a ticket" ) >/dev/null 2>&1 || rid="-"
+      printf 'ticket %s %s %s %s %s %s %s %s\n' "$((i + 1))" "${SIM_NAMES[i]##*.}" "${SIM_Q_ARR[i]}" \
+        "${SIM_Q_WANT[i]:--}" "${SIM_Q_MIN[i]:--}" "$lb" "${SIM_START[i]:--}" "$rid"
+    done
+    exit 0
+  ) 9>"$DIR/lock"
+}
+
+# A waiter whose ticket is gone and cannot be written again. 78 for the reason
+# 75 and 79 are what they are: `run` hands back the wrapped command's status,
+# so a small code collides with a gate's own. 78 is EX_CONFIG in sysexits.h,
+# the state this pool keeps is not in a usable shape, and no common test runner
+# returns it. The client maps it to its exit 11 only when the line below
+# reached it too, so a gate that exits 78 of its own keeps its status.
+TICKET_LOST_STATUS=78
+
+# A held run whose client left while it queued: cmd_acquire's status for
+# cmd_run alone, which exits 0 on it, the code of an abort. It never leaves
+# this program, so it needs no distance from a gate's own codes.
+QUEUE_CLIENT_GONE_STATUS=81
+
+# Writes ticket $1 with body $2 by rename, so no reader of queue/ sees it
+# half-written. Fails, and leaves no temp file, when either step fails.
+_write_ticket() {
+  if printf '%s\n' "$2" >"$1.tmp" && mv -f "$1.tmp" "$1"; then return 0; fi
+  rm -f "$1.tmp"
+  return 1
+}
+
+# Is $$ still the process that queued? $1 is its start time when the queue
+# recorded one, and with none `kill -0` answers, which a recycled pid fools.
+_waiter_alive() {
+  local cur
+  if [ -n "${1-}" ]; then
+    cur="$(_pid_starttime "$$")" || return 1
+    [ "$cur" = "$1" ]
+    return
+  fi
+  kill -0 "$$" 2>/dev/null
+}
+
+# cmd_acquire's end when its ticket is gone and cannot be put back. Called from
+# cmd_acquire alone, whose ticket, want, min and waited it reads.
+_ticket_lost() {
+  rm -f "$ticket" "$ticket.tmp"
+  echo "devbox-pool: lost its queue ticket ${ticket##*/} after ${waited}s of waiting for $want tokens (min $min) and cannot restore it in $DIR/queue, so it stops rather than wait for a turn that cannot come, and ran nothing" >&2
+  exit "$TICKET_LOST_STATUS"
+}
+
+# MEASURED: most tickets in one host's queue belonged to clients that
+# had exited tens of minutes earlier. The watch of the sshd session process
+# (cmd_run) ends a ticket only when gate-root named that process and it exits.
+# Each run has a connection of its own, and the path left is a join's ssh that
+# outlived a devbox verify that SIGKILL ended: it still answers keepalives, so
+# the session process lives, while the stdin it forwards has ended.
+# A held run's stdin is the client's own channel: it reaches its end when the
+# client exited, when the client dropped this join after another target
+# granted, or when sshd closed the connection, which it does within 60 s for a
+# client that stopped answering (ClientAliveInterval in server/install.sh).
+# The client writes no byte on it before the `held` line, except `abort`.
+#
+# So each pass of a held run's queue tests stdin here. `read -t 0` answers
+# "readable" both for a line and for the end, so a readable stdin is read, one
+# line at most, and the end with no whole line is the client gone, as in _hold.
+# A line is kept in QUEUE_LINE, whole once QUEUE_LINE_DONE is 1, and _hold
+# takes it after the grant as the line it waits for, so `go` and `abort` act
+# as they did. After a whole line nothing more is read: the env header and the
+# gate's own stdin follow `go`. After `abort` alone the test goes on, because
+# the run ends at its grant then, and the end of stdin that follows the abort
+# lets it leave the queue now. Returns 1 at the end of stdin, else 0.
+QUEUE_LINE=""
+QUEUE_LINE_DONE=0
+_queue_stdin_check() {
+  local part="" rc=0
+  [ "$QUEUE_LINE_DONE" = 0 ] || [ "$QUEUE_LINE" = abort ] || return 0
+  read -r -t 0 || return 0
+  IFS= read -r -t 1 part || rc=$?
+  # 1 is the end of stdin. Over 128 is the timeout, which keeps a part line.
+  [ "$rc" -eq 0 ] || [ "$rc" -gt 128 ] || return 1
+  # What follows an abort is read by no one.
+  [ "$QUEUE_LINE_DONE" = 0 ] || return 0
+  QUEUE_LINE+="$part"
+  [ "$rc" -ne 0 ] || QUEUE_LINE_DONE=1
+  return 0
+}
+
+# MEASURED on a live host: an operator raised DEVBOX_MAX_JOBS in the config
+# while runs were queued. New runs used the new limit at once, but the run at
+# the head of the queue kept the limit its own process had read at start. Only
+# the head may take tokens, so every run behind it waited as well, while the
+# host had free job slots, free tokens and idle CPU, until a running job ended.
+#
+# So cmd_acquire calls this on every pass of its wait, before the locked grant
+# decision. It reads the file only when the stamp moved, so an unchanged config
+# costs one stat per poll, not four sourcings of the file.
+#
+# The environment still wins over the file, as at start-up. A run started with
+# DEVBOX_MAX_JOBS in its environment keeps that value, and a re-read changes
+# nothing for it.
+#
+# A value that start-up refuses with exit 2 does NOT end a waiting run here. An
+# operator mid-edit, or one typo, would otherwise end every queued gate on the
+# host at once. The run keeps its last good value and says so once per refused
+# value. A file that does not parse is kept out the same way: bash stops at the
+# syntax error, so a read of it is half a capacity, and _config_key would hand
+# this run the defaults of nproc tokens and 3 jobs on a host that records others.
+_capacity_reread() {
+  local old="$CAP_STAMP" was_settled="$CAP_SETTLED"
+  _capacity_stamp
+  # An unsettled stamp was taken in the second its file last changed, so an
+  # equal stamp proves nothing about it. _capacity_stamp says why.
+  [ "$CAP_STAMP" != "$old" ] || [ "$was_settled" = 0 ] || return 0
+  # bash -n names the failing line on stderr. It is dropped here because the
+  # line below says what this run does about it, and says it once per stamp.
+  if [ -r "$CONFIG_FILE" ] && ! bash -n "$CONFIG_FILE" 2>/dev/null; then
+    [ "${CAP_REFUSED_PARSE-}" = "$CAP_STAMP" ] \
+      || echo "devbox-pool: $CONFIG_FILE does not parse now, so this run keeps its total of $TOTAL and its job limit of $MAX_JOBS and goes on queuing" >&2
+    CAP_REFUSED_PARSE="$CAP_STAMP"
+    return 0
+  fi
+  _capacity_read
+  # The admission keys first, because the rule they settle decides which total
+  # this pool reports: the core count under pressure, the tokens otherwise.
+  local row key var test rule example was_mode="$ADMIT_MODE"
+  for row in "${ADMISSION_KEYS[@]}"; do
+    IFS='|' read -r key var test rule example <<<"$row"
+    local cap="CAP_$var" from="CAP_${var}_FROM"
+    _capacity_take "$key" "$var" "${!cap}" "${!from}" "$example" "$test" "$rule"
+  done
+  _admission_apply
+  [ "$ADMIT_MODE" = "$was_mode" ] \
+    || echo "devbox-pool: this run now admits on $ADMIT_MODE, from $ADMISSION_FROM; the rule applies from this pass" >&2
+  _pressure_missing_say
+  _capacity_take total TOTAL "$CAP_TOTAL" "$CAP_TOTAL_FROM" 40
+  _capacity_take "job limit" MAX_JOBS "$CAP_MAX_JOBS" "$CAP_MAX_JOBS_FROM" 3
+  _capacity_take "memory reserve" MEMORY_RESERVE "$CAP_RESERVE" "$CAP_RESERVE_FROM" ""
+  _capacity_take "memory headroom" MEMORY_HEADROOM "$CAP_HEADROOM" "$CAP_HEADROOM_FROM" ""
+}
+
+# One value of a re-read. $1 names it, $2 is the variable that holds it, with
+# its origin in $2_FROM, $3 and $4 are the value and origin just read, and $5
+# is the example a refusal shows, or empty for a value start-up never checks.
+# The memory pair is such a value: _memory_admits reads one it cannot parse as
+# "cannot say" and admits, and status names it. $6 and $7 are the test and the
+# rule of a value that is not a positive integer: an admission key's, from
+# ADMISSION_KEYS, the table start-up refuses by.
+_capacity_take() {
+  local noun="$1" var="$2" new="$3" from="$4" example="$5"
+  local test="${6:-_is_positive_int}" rule="${7:-a positive integer with no leading zero}"
+  local from_var="${var}_FROM" refused="CAP_REFUSED_$2" old old_from
+  old="${!var}"
+  old_from="${!from_var}"
+  if [ -n "$example" ] && ! "$test" "$new"; then
+    # The "v:" prefix keeps an empty refused value apart from "nothing refused".
+    if [ "${!refused-}" != "v:$new" ]; then
+      echo "devbox-pool: refusing '$new' as this pool's $noun, from $from: write $rule, as in $example. This run keeps its $noun of $old and goes on queuing" >&2
+      printf -v "$refused" '%s' "v:$new"
+    fi
+    return 0
+  fi
+  printf -v "$refused" '%s' ""
+  if [ "$new" != "$old" ]; then
+    if [ "$from" = "$old_from" ]; then
+      echo "devbox-pool: $from changed from $old to $new while this run queued; the new $noun applies from this pass" >&2
+    else
+      echo "devbox-pool: the $noun changed from $old, from $old_from, to $new, from $from, while this run queued; the new $noun applies from this pass" >&2
+    fi
+  fi
+  printf -v "$var" '%s' "$new"
+  printf -v "$from_var" '%s' "$from"
+}
+
+cmd_acquire() {
+  local want="$1" min="${2:-1}" waited=0 seq ticket granted
+  # pool_may_grant does arithmetic comparisons on want/min. Bash's -ge throws
+  # on a non-integer and returns 1, the same as "does not fit yet", so a typo
+  # here (or in DEVBOX_WANT_TOKENS, hand-edited into .devbox/config.env and
+  # carried across the ssh that reaches this argument) would make the loop
+  # below spin until the deadline instead of failing on the spot. That file is
+  # committed, so any contributor's edit can carry the typo here, not only the
+  # one developer who tuned the value.
+  if ! [[ "$want" =~ ^[0-9]+$ ]] || ! [[ "$min" =~ ^[0-9]+$ ]]; then
+    echo "devbox-pool: want ($want) and min ($min) must be non-negative integers" >&2
+    exit 2
+  fi
+  seq="$(date +%s%N)"
+  ticket="$DIR/queue/$seq.$$"
+  # A ticket used to be an empty file whose NAME carried everything: the
+  # sequence and the pid. queue-estimate has to walk the jobs ahead of it and
+  # ask what each one will take and how long it will run, and a name cannot say
+  # that. The body can, and it costs one printf on a path that already writes
+  # the file.
+  #
+  # Written to a temp name and moved into place, rather than straight into
+  # $ticket. The old file was always empty, so no reader could ever see a
+  # half-written one; a reader that walks queue/ (this file's own
+  # _head_ticket below, queue-estimate's walk later) could otherwise see
+  # $ticket exist before printf has filled it, or forever empty if printf
+  # fails, and "<want> <min> <slug>" would stop being true of every file that
+  # exists there. The temp name's sequence field is not a plain number, which
+  # is exactly what _head_ticket already skips below, so a reader never mistakes
+  # it for a real ticket.
+  #
+  # A ticket that cannot be written is FATAL, and exit 2 rather than the 75
+  # below. This used to be swallowed: with queue/ unwritable the loop below ran
+  # with no ticket at all, _head_ticket never answered this pid, every pass read
+  # as "not yet", and the wait ran out. With a caller's --max-wait that is exit
+  # 75, and under DEVBOX_QUEUE_FULL_ACTION=local devbox-verify then reads a
+  # broken host as a busy queue and runs the gate on the developer's laptop. A
+  # host that cannot write its own state must not be able to move a gate. 2 is
+  # the code this file already uses for "the pool state is not usable", beside
+  # the corrupt grant file below, and it is never a code the fallback acts on.
+  #
+  # The waiter's start time goes on a SECOND line, for the reason _write_meta
+  # gives: the label may be empty, and every reader of a ticket reads its first
+  # line with one `read`. _reap judges the ticket by it, and this loop judges
+  # whether this waiter is still the process that queued.
+  #
+  # The client's run id goes on a line of its own after it, read by its first
+  # word like the start time, so a reader that reads only the first line works
+  # unchanged.
+  local st body
+  st="$(_pid_starttime "$$")" || st=""
+  body="$want $min $LABEL"
+  [ -z "$st" ] || body+=$'\n'"starttime $st"
+  [ -z "$CLIENT_RUN_ID" ] || body+=$'\n'"run $CLIENT_RUN_ID"
+  if ! _write_ticket "$ticket" "$body"; then
+    echo "devbox-pool: cannot write a queue ticket in $DIR/queue, refusing to wait for a place this pool cannot record" >&2
+    exit 2
+  fi
+  # The ticket outlives a Ctrl-C only until the reaper runs, and release()
+  # removes it on the normal path.
+  # Three exit codes, not two. 0 granted, 1 not yet, 2 the pool state is
+  # corrupt. Without the third, a bad grant file makes pool_held fail, the
+  # subshell returns non-zero, and this loop reads that as "no tokens free"
+  # and spins forever. A gate that hangs silently is worse than one that dies.
+  #
+  # And a fourth, TICKET_LOST_STATUS, for a ticket that is gone and cannot be
+  # written again. MEASURED on a live host: status showed a quarter of the
+  # tokens free, a job slot free and an empty queue, while laptop runs showed
+  # "queued" there for over an hour, and a gate whose min fit the free tokens
+  # waited 60 minutes and was never granted. Only the head ticket's holder may
+  # take tokens, so a waiter whose ticket is gone was never the head: every
+  # pass read "not yet" until DEVBOX_POOL_DEADLINE. Each pass now puts a
+  # missing ticket back under its original name, so its sequence, and with it
+  # its place in line, is the one it queued with, and says so on stderr.
+  local rc
+  _pressure_missing_say
+  while :; do
+    rc=0
+    # This process ($$) is the one that queued, and its pid names the ticket.
+    # This loop runs in the subshell `granted="$(cmd_acquire ...)"` creates,
+    # and a signal that ends $$ while it queues (no trap is set before the
+    # grant) does not end this subshell. MEASURED with a TERM: the orphan polled
+    # on, and the next reap removed the ticket of the dead $$. The orphan still
+    # holds the stdout and stderr of the ssh session that started $$, and sshd
+    # closes a session only when the last holder of its pipes exits, so the
+    # client's run reads "queued" until DEVBOX_POOL_DEADLINE ends the orphan. An
+    # orphan must stop at once, and must never restore a ticket for a dead pid.
+    if ! _waiter_alive "$st"; then
+      rm -f "$ticket"
+      echo "devbox-pool: pid $$, which queued for $want tokens, is gone, so its wait stops and its ticket goes with it" >&2
+      exit 2
+    fi
+    # A held run's client, by its stdin, whether or not its sshd session
+    # process is watched (_queue_stdin_check). No trap is set before the
+    # grant, and a line to a stderr nobody reads must not raise SIGPIPE and
+    # end this subshell before cmd_run reads its status.
+    if [ "$HOLD" = 1 ] && ! _queue_stdin_check; then
+      rm -f "$ticket"
+      trap '' PIPE
+      echo "devbox-pool: the client of this queued run is gone, so its ticket goes" >&2
+      exit "$QUEUE_CLIENT_GONE_STATUS"
+    fi
+    # A waiter cannot even take the lock when the state directory or the lock
+    # file went with its ticket, and a redirect that fails reads below as "not
+    # yet", the silent wait this loop exists to end.
+    if [ ! -d "$DIR/queue" ] || [ ! -e "$DIR/lock" ]; then
+      _make_state || _ticket_lost
+    fi
+    # Outside the lock, because it may source the config, and before the grant
+    # decision, so a capacity the operator changed decides this pass.
+    _capacity_reread
+    # Outside the lock too, for the reason _cpu_idle_sample gives.
+    _cpu_idle_if_needed
+    # Words only: the locked pass below is what refuses on a drain.
+    _drain_say
+    # The redirect binds to the whole ( ... ) group, so fd 9 is open before
+    # `flock 9` ever runs. Attaching it inside the command substitution
+    # instead (after the last `exit`) opens it too late: every path above
+    # exits before reaching it, flock fails on a bad fd, and -o pipefail
+    # without -e lets the script sail on unlocked.
+    granted="$(
+      (
+        flock 9
+        _reap
+        # Under the lock, so the ticket comes back between two reads of the
+        # queue and never in the middle of one.
+        if [ ! -e "$ticket" ]; then
+          { [ -d "$DIR/queue" ] || mkdir -p "$DIR/queue"; } && _write_ticket "$ticket" "$body" \
+            || exit "$TICKET_LOST_STATUS"
+          echo "devbox-pool: queue ticket ${ticket##*/} was gone from $DIR/queue after ${waited}s of waiting; restored under its original name, so this gate keeps its place in line" >&2
+        fi
+        [ "$(_head_ticket)" = "$$" ] || exit 1
+        # A drained host grants nothing, under either rule, and not even rule 1
+        # of _pressure_admits on an empty host: an operator who drains a host to
+        # restart it waits for it to go idle, and an empty host that granted
+        # would be the race the drain exists to end. Read under the lock on
+        # every pass, so a drain lands at the next pass and the ticket keeps
+        # its place in line for the undrain.
+        ! _drained || exit 1
+        held="$(pool_held "$DIR/grants")" || exit 2
+        jobs="$(_jobs)"
+        # Under pressure the rule is _pressure_admits, and want and min only cap
+        # and are checked: a run no longer waits for a count of free tokens.
+        if [ "$ADMIT_MODE" = pressure ]; then
+          # seq is `date +%s%N`, so this is the second the ticket arrived, and
+          # a ticket restored under its original name keeps it.
+          _pressure_admits "$jobs" "$want" "$((seq / 1000000000))" || exit 1
+          _worker_hint "$jobs" "$want"
+          printf '%s' "$WORKER_HINT"; exit 0
+        fi
+        # Both grants take a NEW job slot, so both ask the machine as well as the
+        # count. _memory_admits only ever narrows what pool_may_grant allows.
+        if pool_may_grant "$TOTAL" "$held" "$jobs" "$MAX_JOBS" "$want" \
+           && _memory_admits "$jobs"; then
+          printf '%s' "$want"; exit 0
+        fi
+        # After MIN_WAIT the head of the queue takes what is free rather than
+        # hold the line. A gate at 6 workers still finishes; a gate that never
+        # starts does not.
+        #
+        # The memory question is asked here too, and it is the same question: a
+        # partial grant is still a whole workspace, capped at the same size, so
+        # it costs the box exactly what a full one would.
+        if [ "$waited" -ge "$MIN_WAIT" ] \
+           && pool_may_grant "$TOTAL" "$held" "$jobs" "$MAX_JOBS" "$min" \
+           && _memory_admits "$jobs"; then
+          printf '%s' "$((TOTAL - held))"; exit 0
+        fi
+        exit 1
+      ) 9>"$DIR/lock"
+    )" || rc=$?
+    [ "$rc" -eq 0 ] && break
+    [ "$rc" -ne "$TICKET_LOST_STATUS" ] || _ticket_lost
+    if [ "$rc" -eq 2 ]; then
+      rm -f "$ticket"
+      echo "devbox-pool: $DIR/grants holds a corrupt grant, refusing to allocate blind" >&2
+      exit 2
+    fi
+    # The caller's own ceiling, and it is not DEADLINE. DEADLINE is this pool's
+    # protection against a wait that never ends: hours, shared by every caller,
+    # and a failure. This is one developer saying how long their gate may queue
+    # before they would rather run it somewhere else, which is a preference and
+    # not a fault.
+    #
+    # 75 and not 2, and not 3. `run` hands back the WRAPPED command's exit
+    # status, so any small code collides with a gate: pytest alone uses 1
+    # through 5. A caller that read a gate's own 3 as "the queue gave up" would
+    # run that gate a second time on another machine and report the wrong
+    # answer. 75 is EX_TEMPFAIL from sysexits.h, it means what this case means,
+    # and no common test runner returns it.
+    #
+    # The ticket goes with it. A caller that left must not keep a place in a
+    # FIFO that others are waiting behind.
+    if [ -n "$MAX_WAIT" ] && [ "$waited" -ge "$MAX_WAIT" ]; then
+      rm -f "$ticket"
+      echo "devbox-pool: gave up queuing after ${MAX_WAIT}s for $want tokens (min $min), and ran nothing" >&2
+      exit 75
+    fi
+    # Every other failure (MAX_JOBS permanently full, a ticket that never
+    # reaches the head, anything unforeseen) falls through to here as rc=1,
+    # "not yet". Without this ceiling that reads as "keep polling" forever,
+    # which is the same silent hang the comment above warns about, just one
+    # cause wider than a corrupt grant file.
+    if [ "$waited" -ge "$DEADLINE" ]; then
+      rm -f "$ticket"
+      # Exit 75, not 2: an hour of queuing with no ceiling used to share exit
+      # 2 with a refused DEVBOX_PROJECT, so devbox-verify could not tell "the
+      # box is busy" from "the client refused a value before it ever asked".
+      # This is the same event as the caller's own --max-wait above, so it
+      # gets the same code; naming DEVBOX_POOL_DEADLINE rather than a ceiling
+      # is what keeps the two tellable apart in text while they agree in code.
+      echo "devbox-pool: DEVBOX_POOL_DEADLINE (${DEADLINE}s) expired waiting for $want tokens (min $min), and ran nothing" >&2
+      exit 75
+    fi
+    sleep "$POLL"
+    waited=$((waited + POLL))
+  done
+  # Every file under grants/ is summed by pool_held, so grants/ holds ONLY
+  # per-pid grant files. A bookkeeping file parked here would be counted as
+  # somebody's tokens and the pool would under-allocate for the rest of its life.
+  # That is why this grant's identity and age go to meta/<pid>, a SIBLING of
+  # grants/, and it is also why they need no protocol bump: the grant file still
+  # holds one integer and pool_held's contract is untouched.
+  #
+  # Both writes happen under the SAME flock. A reader that saw the grant without
+  # its meta file would report a healthy job's age as unknown, and an unknown
+  # age is the one thing reconcile may never reclaim on.
+  #
+  # Under pressure the weights are written again here, under that lock: a
+  # newer gate never moves an older one, so this keeps them as they were, and
+  # it puts back one that a failed write left behind.
+  ( flock 9; echo "$granted" >"$DIR/grants/$$"; _write_meta "$$" "$LABEL"; rm -f "$ticket"; _weigh_by_age ) 9>"$DIR/lock"
+  printf '%s\n' "$granted"
+  # This loop runs in a subshell, so a held run's line read while it queued
+  # reaches _hold as a second output line: QUEUE_LINE_DONE, then QUEUE_LINE.
+  [ "$HOLD" = 0 ] || printf '%s%s\n' "$QUEUE_LINE_DONE" "$QUEUE_LINE"
+}
+
+# The one place a duration is written, and the one path it may be written on.
+#
+# This runs when a grant's work FINISHED. _reap takes the other path, when a
+# grant's process is GONE, and it records nothing on purpose: a killed or
+# crashed gate's runtime is not a sample of how long a gate takes, and mixing
+# one in pulls every later estimate toward a number no gate ever ran to.
+# cmd_run's RECORD_DURATION flag is what keeps a signal-killed run, or a
+# wrapped command a signal killed, off this path too: see cmd_run.
+#
+# No label, no history. Every grant taken before --label existed reads that
+# way, and so does a caller that passed none, and both must record nothing
+# rather than land in a ring named for the empty string.
+#
+# The slug is checked AGAIN here: it came back out of a file on disk this
+# time, not from the caller _require_safe_label already checked, and this
+# file's own rule is that a value is checked against the characters it may
+# contain before it is used, never after. See the guard below for which
+# function does that checking and why.
+#
+# Nothing here is fatal. A ring that cannot be written costs an estimate its
+# confidence, and refusing to release a grant over a bookkeeping failure would
+# hold tokens the pool exists to hand back.
+_record_duration() {
+  local pid="$1" st granted_at slug now dur f tmp
+  [ -r "$DIR/meta/$pid" ] || return 0
+  read -r st granted_at slug <"$DIR/meta/$pid" || return 0
+  # No label, no history, and silently: every grant taken before --label
+  # existed reads this way, and so does a caller that passed none, on every
+  # single release. Printing anything here would be noise on the common case.
+  [ -n "${slug:-}" ] || return 0
+  # _label_is_safe, never _require_safe_label. That function's `exit 2` reads
+  # as a plain refusal from the dispatch, where it runs on its own, but
+  # cmd_release calls this function INSIDE one subshell:
+  #   ( flock 9; _record_duration "$$"; rm -f "$DIR/grants/$$" ... ) 9>"$DIR/lock"
+  # An exit in here ends that subshell, so the `rm -f` beside it never runs.
+  # set -uo pipefail has no -e, so nothing reports the skip. The grant, its
+  # meta file and its queue ticket all survive a release that looked like it
+  # succeeded, and RELEASE STOPS BEING SYNCHRONOUS: the tokens stay counted
+  # against the pool until some other caller's _reap touches them, which on
+  # an idle host means the next status or acquire, possibly the 15-minute
+  # timer, and a caller blocked on capacity waits that out. Nothing is
+  # stranded forever (_reap and `devbox-runner reconcile` both clear a dead
+  # pid's files on their own), but nothing here may ever exit the process
+  # this subshell belongs to. A slug this rare and this abnormal, unlike the
+  # empty case above, is worth a word on stderr.
+  if ! _label_is_safe "$slug"; then
+    echo "devbox-pool: meta/$pid names '$slug' as a label, which is not a safe filename: no duration is recorded for it" >&2
+    return 0
+  fi
+  [[ "$granted_at" =~ ^[0-9]+$ ]] || return 0
+  now="$(date +%s)" || return 0
+  dur=$((now - granted_at))
+  # A clock that moved backwards would otherwise write a negative sample, and
+  # every median built on it afterwards.
+  [ "$dur" -ge 0 ] || return 0
+  f="$DIR/history/$slug"
+  # A comma, which no label may contain, so this name can never equal or be
+  # mistaken for a real ring. Without it, a label of `victim.1234.tmp` is a
+  # valid slug on its own, and it is also the exact temp name pid 1234 builds
+  # while recording for label `victim`: the two would collide and one ring
+  # would destroy the other. _reap drops one of these left behind by a crash
+  # between the write below and the mv, the same way it drops an orphaned meta
+  # file; a RING itself is never pruned for a label that stops coming back,
+  # which this file accepts the way every tmpfs state here accepts a reboot.
+  tmp="$DIR/history/,$pid.$slug.tmp"
+  # Read the old ring, drop its head, add the new sample, and land the whole
+  # file with one mv. An append plus a truncate would let a reader under this
+  # same lock see a half-written ring, and a median over a truncated file is a
+  # wrong number rather than a missing one.
+  #
+  # tail's exit status is checked on its own, separately from printf's. `A &&
+  # B; C` runs C unconditionally, so a `tail` that failed against a readable
+  # file used to leave $tmp holding only the new sample: the `||` that used to
+  # sit after the whole group caught a failed printf, never a failed tail, and
+  # 2>/dev/null hid which one it was. The ring this function exists to keep
+  # would then have been silently thrown away rather than left alone.
+  if [ -r "$f" ]; then
+    tail -n "$((HISTORY_KEEP - 1))" "$f" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    printf '%s\n' "$dur" >>"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  else
+    printf '%s\n' "$dur" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  fi
+  mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
+  return 0
+}
+
+# The meta file goes wherever the grant goes. One left behind would describe a
+# PID that holds nothing, and reconcile would report a job that ended cleanly.
+#
+# RECORD_DURATION defaults to 1 (record) when unset, which is every path here
+# except cmd_run's traps: a standalone `acquire` plus `release`, or a release
+# reached through cmd_run's normal EXIT after the wrapped command actually
+# finished, both still record. Only cmd_run's signal handlers (INT and TERM,
+# plus HUP and PIPE for a docker exec) and its status-128 check turn it off,
+# and only for the run they interrupted.
+#
+# A watchdog reason this run never read goes too: it describes this run, and a
+# run that ended has nothing left to stop.
+#
+# The CPU limit goes back to idle BEFORE the grant goes, and outside the lock,
+# which it does not need. Every path that ends a run comes through here, so the
+# release, the abort, the prep limit and every signal restore it alike. So does
+# the env file a held run wrote, which holds a workspace Postgres password.
+#
+# Under pressure every newer gate moves up one place in the weight by age once
+# the grant is gone, under the same lock.
+cmd_release() {
+  _cpu_limit_idle
+  [ -z "$ENV_FILE" ] || rm -f "$ENV_FILE"
+  ( flock 9; [ "${RECORD_DURATION:-1}" = 1 ] && _record_duration "$$"; rm -f "$DIR/grants/$$" "$DIR/meta/$$" "$DIR"/queue/*."$$" ${RUN_ID:+"$DIR/stopped/$RUN_ID"}; _weigh_by_age ) 9>"$DIR/lock"
+}
+
+# ── stopping the work a cut-short run started inside a workspace ─────────────
+#
+# MEASURED: a client gave up on a gate (a caller's timeout), `devbox-pool run`
+# exited and released its grant, and the `docker exec` client died with it.
+# Docker does NOT stop what an exec started, so the gate's bash got
+# containerd-shim as its parent and kept running: a hung parallel pytest ran for
+# hours holding most of the free memory with no grant. _memory_admits reads the
+# real MemAvailable, so it admitted 0 jobs and agents queued for hours behind
+# work the pool no longer counted. `devbox-runner reconcile` records the same
+# docker behaviour for its orphans; this is the same work stopped at the moment
+# its run ends, instead of hours later.
+#
+# A `docker exec` cmd_run wraps gets one extra `-e DEVBOX_POOL_RUN_ID=<pid>.<start
+# time>` right after `exec`. Every process the exec starts inherits it, pytest's
+# xdist workers included, so the marker names this run's work and nothing else.
+# The start time is there for the reason _pid_starttime gives: a pid alone is
+# reused, and a reused pool pid must not name an older run's leftovers.
+#
+# MEASURED once: the marker was named DEVBOX_RUN_ID, and the client's hooks
+# script exports a DEVBOX_RUN_ID of its own, the client's run id, before it
+# starts the steps. Every step process then carried the client's value, a
+# cancelled gate's stop found no process, its grant was released, and the gate
+# ran on with no grant until reconcile's orphan rule stopped it half an hour
+# later. The marker's name is one no client sets.
+RUN_ID=""
+RUN_CONTAINER=""
+RUN_STOPPED=0
+# The env file a held run writes after `go`, removed by cmd_release.
+ENV_FILE=""
+# 1 from the moment the wrapped command starts.
+GATE_STARTED=0
+
+# The container a `docker exec` argv names, given the words after `exec`.
+# Prints nothing and fails for any shape it cannot read with certainty.
+#
+# The flag list is docker exec's whole set. A flag this does not know may take a
+# value, and guessing would name the value as the container. A wrong name can
+# only make the stop below find nothing, never stop a stranger, because every
+# pid is confirmed against the container's cgroup, but a run that cannot be
+# protected says so rather than pretending.
+_docker_exec_container() {
+  local a g
+  while [ "$#" -gt 0 ]; do
+    a="$1"; shift
+    case "$a" in
+      --) [ "$#" -gt 0 ] || return 1; a="$1"; break ;;
+      --env|--env-file|--user|--workdir|--detach-keys)
+        [ "$#" -gt 0 ] || return 1; shift ;;
+      --env=*|--env-file=*|--user=*|--workdir=*|--detach-keys=*) ;;
+      --detach|--interactive|--privileged|--tty) ;;
+      --detach=*|--interactive=*|--privileged=*|--tty=*) ;;
+      --*) return 1 ;;
+      -?*)
+        # A cluster of short flags, as pflag reads one: `-it`, `-iu dev`, and
+        # `-udev`, where a flag that takes a value takes the rest of the word,
+        # or the next word when the rest is empty.
+        g="${a#-}"
+        while [ -n "$g" ]; do
+          case "${g:0:1}" in
+            d|i|t) g="${g:1}" ;;
+            e|u|w)
+              if [ -z "${g:1}" ]; then [ "$#" -gt 0 ] || return 1; shift; fi
+              g="" ;;
+            *) return 1 ;;
+          esac
+        done ;;
+      *) break ;;
+    esac
+    a=""
+  done
+  # Docker's own rule for a container name. The value reaches `docker inspect`
+  # as one argv word and no shell, and it is checked all the same, on this
+  # file's rule that a value is checked before it is used.
+  [[ "$a" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || return 1
+  printf '%s' "$a"
+}
+
+# The host pids that carry this run's marker AND sit inside the container's
+# cgroup, one per line. Host root reads every /proc/<pid>/environ, and one grep
+# reads them all rather than one fork per process.
+#
+# The cgroup check is the one `devbox-runner reconcile` makes before it signals
+# anything, for the same reason: the marker is an environment variable, and any
+# process on this host could carry one. Only a pid inside the workspace is ever
+# signalled. tests/test-pool-run-stop.sh starts a marked decoy outside every
+# container and asserts it survives.
+_run_pids() {
+  local id="$1" f p
+  while IFS= read -r f; do
+    p="${f#/proc/}"; p="${p%/environ}"
+    [[ "$p" =~ ^[0-9]+$ ]] || continue
+    grep -qF "docker-$id.scope" "/proc/$p/cgroup" 2>/dev/null && printf '%s\n' "$p"
+  done < <(grep -lzxF -e "DEVBOX_POOL_RUN_ID=$RUN_ID" /proc/[0-9]*/environ 2>/dev/null)
+}
+
+# Stop what this run's `docker exec` started, then return so the caller releases
+# the grant. The grant stays held until the work is gone, because that work holds
+# the cores and the memory the grant counts.
+#
+# Every signal is ignored from here on: a second TERM, or a SIGPIPE from a
+# stderr whose reader has gone, must not end this function half way and leave
+# the work running with the tokens already handed back. The lines below write to
+# that stderr anyway, because a client that is still there wants to read them,
+# and an ignored SIGPIPE makes a write to a gone reader fail rather than kill.
+#
+# What is TERMed is re-read before the KILL rather than remembered, so a pid
+# that ended and was reused in the grace is never killed, and a process forked
+# during the grace is.
+_stop_run_work() {
+  local why="$1" id n
+  local -a live=() left=()
+  [ -n "$RUN_ID" ] || return 0
+  # A held run cut short before `go` started nothing in the workspace, and its
+  # container may not exist yet: asking docker would only print that the work
+  # is NOT stopped, about work that never ran.
+  [ "$GATE_STARTED" = 1 ] || return 0
+  [ "$RUN_STOPPED" = 0 ] || return 0
+  RUN_STOPPED=1
+  trap '' INT TERM HUP PIPE
+  id="$(docker inspect -f '{{.Id}}' "$RUN_CONTAINER" 2>/dev/null)" || id=""
+  if ! [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "devbox-pool: $why, and docker would not give $RUN_CONTAINER's id, so the work this run started there is NOT stopped" >&2
+    return 0
+  fi
+  mapfile -t live < <(_run_pids "$id")
+  # Said, never silent: a marker that no process carried once released the
+  # grant of a gate that ran on, and this function returned without a word.
+  if [ "${#live[@]}" -eq 0 ]; then
+    echo "devbox-pool: $why, and no process in $RUN_CONTAINER carries this run's marker, so nothing there was stopped" >&2
+    return 0
+  fi
+  kill -TERM "${live[@]}" 2>/dev/null
+  n=0
+  while :; do
+    mapfile -t left < <(_run_pids "$id")
+    [ "${#left[@]}" -gt 0 ] || break
+    [ "$n" -lt "$((KILL_GRACE * 5))" ] || break
+    sleep 0.2
+    n=$((n + 1))
+  done
+  [ "${#left[@]}" -eq 0 ] || kill -KILL "${left[@]}" 2>/dev/null
+  echo "devbox-pool: $why, so the ${#live[@]} process(es) this run started in $RUN_CONTAINER were stopped: TERM, then KILL to ${#left[@]} still running at the end of a ${KILL_GRACE}s grace" >&2
+}
+
+# The client side of a run going away while the gate prints nothing.
+#
+# There is no tty on the ssh session, so a client that dies sends this process
+# no signal. Its `docker exec` learns of it only on its next write, from a
+# SIGPIPE, and a hung gate writes nothing: the hung pytest above was silent for
+# hours. What does change at once is the parent. The ssh command is one simple
+# command, so the remote shell execs this program and its parent is sshd's
+# session process, which exits when the connection drops. A parent whose start
+# time no longer reads the same is gone, pid reuse included, and this run is
+# then cut short exactly as a SIGHUP would cut it.
+#
+# Runs as a background subshell with every stream on /dev/null. sshd closes the
+# session only when the last holder of its pipes exits, and a watcher holding
+# them would keep a finished run's ssh open for up to one more poll.
+_watch_parent() {
+  local pool="$1" parent="$2" parent_st="$3"
+  while sleep "$POLL"; do
+    kill -0 "$pool" 2>/dev/null || return 0
+    [ "$(_pid_starttime "$parent")" = "$parent_st" ] && continue
+    kill -HUP "$pool" 2>/dev/null
+    return 0
+  done
+}
+
+# ── the watchdog's stop ──────────────────────────────────────────────────────
+#
+# `devbox-runner watchdog` stops a gate that runs past its
+# DEVBOX_GATE_MAX_SECONDS, or whose workspace does no work for
+# DEVBOX_GATE_STALL_SECONDS. MEASURED: test processes spun for days at 100% of
+# one core, and no rule bounded a gate's wall clock. The watchdog does not signal the gate's processes itself. It calls
+# `stop`, which writes the reason to stopped/<pid>.<starttime>, this run's own
+# DEVBOX_POOL_RUN_ID, and sends TERM to this program. The stop is then the marker
+# kill above: the same cgroup check, the same grace, and the grant released only
+# once the work is gone.
+#
+# The status is 79, for the reason 75 is 75: `run` hands back the wrapped
+# command's status, so a small code collides with a gate's own. 79 is outside
+# sysexits.h and below 128, and no common test runner returns it.
+# The client maps it to its exit 10 only when the reason line below reached it
+# too, so a gate that exits 79 of its own stays a gate's status.
+WATCHDOG_STOPPED_STATUS=79
+WATCHDOG_REASON=""
+# `cancel` when the reason file's second line says the cancel verb stopped this
+# run, else empty.
+STOP_KIND=""
+
+# The cancel verb stops a run with `stop --cancel`, by the same path and with
+# the same 79. MEASURED: before the kind, a client that a SIGTERM stopped sent
+# the cancel verb for its own gate, and its terminal then read "the watchdog
+# stopped this gate: cancelled by a newer gate of this checkout". No watchdog
+# had acted, and no newer gate existed. The verb cannot know which client of
+# the checkout sent it. The client knows, and says which on its own terminal.
+CANCEL_STOP_LINE="devbox-pool: the cancel verb stopped this gate: "
+# Clients that predate CANCEL_STOP_LINE read a cancel from this exact line
+# alone, and map 79 with it to their exit 14. A newer gate whose cancel verb
+# reaches an older client that never got its TERM (a marker with no readable
+# pid identity) depends on it, so a cancel still prints it, after the line
+# above. A client that knows CANCEL_STOP_LINE keeps this one off its terminal.
+# Removing it changes an answer those clients read, so it goes with the next
+# DEVBOX_PROTOCOL_VERSION.
+CANCEL_STOP_LEGACY_LINE="devbox-pool: the watchdog stopped this gate: cancelled by a newer gate of this checkout"
+
+# Read this run's reason and STOP_KIND, or return 1 when no stop left a reason.
+#
+# The file stays until cmd_release removes it with the grant. The watchdog skips
+# a run whose reason file exists, and this used to remove it at the start of
+# the TERM handler, before the grace in _stop_run_work. A grace near the pass
+# interval then let the next pass stop the same run again: a second TERM, a
+# second journal line and a second alert for one stop.
+_take_watchdog_reason() {
+  local f
+  [ -n "$RUN_ID" ] || return 1
+  f="$DIR/stopped/$RUN_ID"
+  [ -e "$f" ] || return 1
+  WATCHDOG_REASON="" STOP_KIND=""
+  # The watchdog's stop writes no second line, and leaves the kind empty.
+  { IFS= read -r WATCHDOG_REASON; IFS= read -r STOP_KIND; } <"$f" || true
+  [ -n "$WATCHDOG_REASON" ] || WATCHDOG_REASON="the watchdog recorded no reason"
+  return 0
+}
+
+# TERM, from a person, from the watchdog or from the cancel verb. The reason
+# file is what tells a person's TERM apart, and only `stop` writes one. Its kind
+# tells the cancel verb from the watchdog.
+_on_term() {
+  RECORD_DURATION=0
+  if _take_watchdog_reason; then
+    if [ "$STOP_KIND" = cancel ]; then
+      _stop_run_work "the cancel verb stopped this run: $WATCHDOG_REASON"
+      cmd_release
+      printf '%s\n' "$CANCEL_STOP_LINE$WATCHDOG_REASON" "$CANCEL_STOP_LEGACY_LINE" >&2
+      exit "$WATCHDOG_STOPPED_STATUS"
+    fi
+    _stop_run_work "the watchdog stopped this run: $WATCHDOG_REASON"
+    cmd_release
+    echo "devbox-pool: the watchdog stopped this gate: $WATCHDOG_REASON" >&2
+    exit "$WATCHDOG_STOPPED_STATUS"
+  fi
+  _stop_run_work "this run got SIGTERM"
+  cmd_release
+  exit 143
+}
+
+# devbox-pool stop [--cancel] <pid> <starttime> <reason>...
+#
+# The watchdog's call, and with --cancel the cancel verb's. The pid and its
+# start time are the run's identity, read from meta/<pid>, and both are checked
+# again under the pool lock: the run may have ended, and its pid been reused,
+# since the watchdog read them. A TERM sent to a reused pid stops a stranger,
+# so a mismatch stops nothing and exits 1.
+#
+# The reason is one line of printable text. The run prints it on the client's
+# terminal, and a control character in it would reach that terminal as one.
+cmd_stop() {
+  local kind=""
+  if [ "${1-}" = --cancel ]; then kind=cancel; shift; fi
+  local pid="${1-}" st="${2-}" reason
+  if ! [[ "$pid" =~ ^[0-9]+$ ]] || ! [[ "$st" =~ ^[0-9]+$ ]] || [ "$#" -lt 3 ]; then
+    echo "usage: devbox-pool stop [--cancel] <pid> <starttime> <reason>..." >&2
+    exit 2
+  fi
+  shift 2
+  reason="$*"
+  reason="${reason//[![:print:]]/ }"
+  reason="${reason:0:300}"
+  (
+    flock 9
+    local st_now tmp
+    if [ ! -e "$DIR/grants/$pid" ]; then
+      echo "devbox-pool: pid $pid holds no grant, so there is no run to stop" >&2
+      exit 1
+    fi
+    if ! st_now="$(_pid_starttime "$pid")" || [ "$st_now" != "$st" ]; then
+      echo "devbox-pool: pid $pid no longer carries start time $st, so it is not the run the watchdog read, and nothing is stopped" >&2
+      exit 1
+    fi
+    # A comma, which no pid holds, so _reap's walk over stopped/ never reads a
+    # half-written reason as a run's.
+    tmp="$DIR/stopped/,$pid.$st.tmp"
+    # The reason stays the first line, which the watchdog and `devbox-runner
+    # status` read.
+    if ! { printf '%s\n' "$reason" ${kind:+"$kind"} >"$tmp" && mv -f "$tmp" "$DIR/stopped/$pid.$st"; }; then
+      rm -f "$tmp"
+      echo "devbox-pool: cannot write $DIR/stopped/$pid.$st, so the run would not know why it was stopped, and nothing is stopped" >&2
+      exit 2
+    fi
+    kill -TERM "$pid" 2>/dev/null || {
+      rm -f "$DIR/stopped/$pid.$st"
+      echo "devbox-pool: TERM to pid $pid failed" >&2
+      exit 1
+    }
+    echo "devbox-pool: TERM sent to pid $pid: $reason"
+  ) 9>"$DIR/lock"
+}
+
+# ── a held grant ─────────────────────────────────────────────────────────────
+#
+# MEASURED: tickets waited up to tens of minutes in the queue of a full target
+# while a second target ran at about a third of its CPU and a third was nearly
+# empty. The client had chosen the target before it queued, and paid for the
+# workspace, the sync and the setup there first, so nothing could move the run.
+# A client now queues on every eligible target at once and takes the first
+# grant. So the grant comes first: `run --hold` stops after the grant, prints
+# `devbox-pool: held <granted> <want>` on stderr, and waits for one line on
+# stdin while the client prepares the workspace on this target under the grant.
+#
+#   go      the gate starts in this process, which holds the grant
+#   abort   another target granted first: release at once, exit 0
+#   end of stdin, the same: a client that is gone sends no `go`
+#   no line within DEVBOX_HOLD_PREP_SECONDS, besides the span of a seed of
+#           this workspace (_seed_seconds): release and exit 80, so a stuck
+#           client cannot keep tokens that other runs wait for
+#
+# 80 is a code of the pool's own beside 75, 78 and 79, for the reason 75 gives:
+# `run` hands back the wrapped command's status, and no common test runner
+# returns 80. The client maps it to its exit 12 only beside the line below, so
+# a gate's own 80 keeps its code.
+HOLD_PREP_STATUS=80
+HOLD_PREP=""
+
+# DEVBOX_HOLD_PREP_SECONDS from the environment, then the host's config, then
+# 900. Read only for a held run, so a typo in it never stops a status, and
+# checked before the ticket, so it never turns a grant into a refusal.
+_hold_prep_seconds() {
+  local v="${DEVBOX_HOLD_PREP_SECONDS:-$(_config_key DEVBOX_HOLD_PREP_SECONDS || printf 900)}"
+  if ! [[ "$v" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "devbox-pool: DEVBOX_HOLD_PREP_SECONDS must be a positive whole number of seconds, as in 900, got '$v'" >&2
+    return 1
+  fi
+  printf '%s' "$v"
+}
+
+# The seconds a seed of this run's workspace has taken since the hold began
+# ($1, an epoch), or $2, the last value this run read, when the mark says
+# nothing newer. D5 of docs/specs/2026-11-15-gate-fixes-4-0-1-design.md.
+# MEASURED: a seed of a few GiB took most of the window on a busy disk. The
+# sync and the setup then passed the 900 s window, this pool released the
+# grant, and the run queued again and prepared from the start on another host.
+# The seed is bounded on its own, by DEVBOX_SEED_MAX_SECONDS in devbox-runner,
+# so the window counts the sync and the setup alone.
+#
+# A mark older than the hold is an earlier run's, and counts for nothing. A
+# mark with no end whose pid no longer carries its start time is a runner that
+# died without its end, and its span stops where this run last read it, so a
+# dead seed never holds a grant past the window.
+_seed_seconds() {
+  local since="$1" last="$2" pid st t0 t1 now
+  [ -n "$RUN_CONTAINER" ] || { printf '%s' "$last"; return 0; }
+  # stderr before the open, for the reason _pid_starttime gives: no mark is
+  # the common answer, a run on a workspace that was not seeded.
+  read -r pid st t0 t1 _ 2>/dev/null <"$DIR/seeds/${RUN_CONTAINER#ws-}" || { printf '%s' "$last"; return 0; }
+  # Each field is checked on its own: each one reaches /proc or the arithmetic
+  # below, and a field of more digits than an epoch has would overflow it.
+  if ! [[ "$pid" =~ ^[0-9]+$ ]] || ! [[ "$st" =~ ^[0-9]+$ ]] || ! [[ "$t0" =~ ^[0-9]{1,12}$ ]] \
+     || ! [[ "$t1" =~ ^([0-9]{1,12}|-)$ ]] || [ "$t0" -lt "$since" ]; then
+    printf '%s' "$last"
+    return 0
+  fi
+  if [ "$t1" != - ]; then
+    if [ "$t1" -lt "$t0" ]; then
+      printf '%s' "$last"
+    else
+      printf '%s' "$((t1 - t0))"
+    fi
+  elif [ "$(_pid_starttime "$pid")" = "$st" ]; then
+    now="$(date +%s)"
+    printf '%s' "$((now > t0 ? now - t0 : 0))"
+  else
+    printf '%s' "$last"
+  fi
+}
+
+# A held run that cannot start its gate: release, restore, say why, exit 2. The
+# gate never ran, so no duration is recorded.
+_hold_refuse() {
+  RECORD_DURATION=0
+  cmd_release
+  echo "devbox-pool: $1, so the grant is released and nothing ran" >&2
+  exit 2
+}
+
+# Wait for `go`. Returns on `go`; every other answer ends the process.
+#
+# The read polls every DEVBOX_POOL_POLL seconds rather than once for the whole
+# limit, because a lane with no workspace gets its container from
+# ensure-workspace after this grant, and each poll gives that container the
+# grant's CPU limit as soon as it exists. A read that times out keeps what it
+# read of a line so far, so the next read appends to it.
+#
+# The line starts as what the queue read (_queue_stdin_check), and a whole line
+# read there is the answer at once: an `abort` written while the run queued
+# releases this grant the moment it is taken.
+_hold() {
+  local granted="$1" want="$2" line="$QUEUE_LINE" part rc start="$SECONDS" left t eof=0 since seed=0
+  since="$(date +%s)"
+  echo "devbox-pool: held $granted $want" >&2
+  while [ "$QUEUE_LINE_DONE" = 0 ]; do
+    # The window does not count a seed of this workspace (_seed_seconds).
+    seed="$(_seed_seconds "$since" "$seed")"
+    left=$((HOLD_PREP + seed - (SECONDS - start)))
+    if [ "$left" -le 0 ]; then
+      RECORD_DURATION=0
+      # The client may be gone, and a line to a stderr nobody reads must not
+      # raise SIGPIPE and turn this exit into a 141.
+      trap '' PIPE
+      cmd_release
+      if [ "$seed" -gt 0 ]; then
+        echo "devbox-pool: released the grant: no go within ${HOLD_PREP}s, besides the ${seed}s seed" >&2
+      else
+        echo "devbox-pool: released the grant: no go within ${HOLD_PREP}s" >&2
+      fi
+      exit "$HOLD_PREP_STATUS"
+    fi
+    t="$POLL"
+    [ "$t" -le "$left" ] || t="$left"
+    part=""; rc=0
+    IFS= read -r -t "$t" part || rc=$?
+    line+="$part"
+    [ "$rc" -eq 0 ] && break
+    if [ "$rc" -gt 128 ]; then
+      _cpu_limit_grant "$granted" 1
+      continue
+    fi
+    eof=1
+    break
+  done
+  if [ "$eof" = 1 ]; then
+    # No line: the client closed the session. Nothing is printed, because no
+    # one is left to read it.
+    RECORD_DURATION=0
+    cmd_release
+    exit 0
+  fi
+  case "$line" in
+    go) _meta_append "go $(date +%s)" ;;
+    abort) RECORD_DURATION=0; cmd_release; exit 0 ;;
+    *)
+      # Printable and short before it is echoed, for the reason cmd_stop gives
+      # its reason: this line reaches the client's terminal.
+      line="${line//[![:print:]]/ }"
+      _hold_refuse "refusing '${line:0:40}' on a held run: the client sends go or abort" ;;
+  esac
+}
+
+# The env header that follows `go`: a count, then that many NAME=value lines.
+# It was gate-root's to read before the hold mode existed, and it moved here
+# because it now follows `go` on the same stdin, after the grant. The rest of
+# stdin is the gate's own and passes to the workspace bash untouched, because
+# `read` takes one byte at a time from a pipe and leaves the rest where it was.
+#
+# The file is named like the files the client used to leave in /run, so
+# reconcile's check 4 still finds one a killed run could not remove: it holds a
+# workspace Postgres password. Its path is an argument of the docker client for
+# the whole gate, which is how that check tells a live file from a stale one.
+#
+# mktemp makes the name unique per RUN, not only per worktree. Two overlapping
+# runs against the same checkout (two terminals, a re-triggered job) must not
+# share one file, or whichever finishes first removes it out from under the
+# other while it is still running.
+_read_env_header() {
+  local n i line
+  local -a lines=()
+  IFS= read -r n || _hold_refuse "the env header after go is missing: stdin ended"
+  DEVBOX_GUARD_WHO=devbox-pool require_uint "env line count" "$n" "stdin"
+  # Bounded in digits before the arithmetic, where a count past int64 wraps
+  # negative and reads as zero lines. Base 10, so 010 is ten and never octal 8.
+  [ "${#n}" -le 4 ] || _hold_refuse "a held run takes at most 256 env lines, and the header says $n"
+  n=$((10#$n))
+  [ "$n" -le 256 ] || _hold_refuse "a held run takes at most 256 env lines, and the header says $n"
+  for ((i = 0; i < n; i++)); do
+    IFS= read -r line || _hold_refuse "the env header promised $n lines and stdin ended after $i"
+    DEVBOX_GUARD_WHO=devbox-pool require_env_name "${line%%=*}" "stdin" "the run env header"
+    [ "${line#*=}" != "$line" ] || _hold_refuse "env line $((i + 1)) holds no '='"
+    lines+=("$line")
+  done
+  [ "$n" -gt 0 ] || return 0
+  # Named after the lane's container, whose workspace the file is for. LABEL is
+  # lane 1's slug, and named lane 1 for a run on lane 2.
+  ENV_FILE="$(umask 077 && mktemp "$ENV_HEADER_DIR/devbox-env-${RUN_CONTAINER#ws-}-XXXXXXXX.env")" \
+    || { ENV_FILE=""; _hold_refuse "cannot create an env file in $ENV_HEADER_DIR"; }
+  printf '%s\n' "${lines[@]}" >"$ENV_FILE" || _hold_refuse "cannot write $ENV_FILE"
+}
+
+# Acquire, run, release, in ONE process, so the grant's PID is alive for exactly
+# as long as the work is.
+#
+# This is the entry point callers use. `acquire` on its own is only safe when
+# the acquiring process is also the one doing the work, which is never true over
+# SSH: `ssh devbox devbox-pool acquire 10 3` keys the grant to a shell that dies
+# immediately, the reaper collects it, and the tokens are handed to a second job
+# while the first is still running.
+cmd_run() {
+  local want="$1" min="$2"; shift 2
+  [ "${1:-}" = "--" ] && shift
+  local granted rc queued_from parent_st="" parent="$PPID"
+  # SECONDS is bash's own counter, and nothing else in this file reads or sets
+  # it, so the delta below is this acquire's wait and nothing else.
+  queued_from=$SECONDS
+  # The parent's identity is read BEFORE the acquire, which can wait for an
+  # hour. Read after it, a session that dropped while this run queued would have
+  # no start time to read, the watcher below would never start, and that is the
+  # one case it exists for. PID 1 is no session: a pool already reparented, or
+  # started by init, has no parent to lose.
+  #
+  # Over the gate account the parent is gate-root, run by sudo, and neither one
+  # exits when the ssh session that started them is gone, so watching the
+  # parent would never fire. gate-root names the sshd session process in
+  # DEVBOX_POOL_WATCH_PID instead. sudo resets the environment, so a client
+  # cannot set it; only gate-root, as root, does.
+  if [[ "${DEVBOX_POOL_WATCH_PID:-}" =~ ^[0-9]+$ ]]; then parent="$DEVBOX_POOL_WATCH_PID"; fi
+  if [ "$parent" -gt 1 ]; then parent_st="$(_pid_starttime "$parent")" || parent_st=""; fi
+  # The marker goes in only for `docker exec`, the one wrapped command whose
+  # work outlives its client. Any other command keeps the exact argv and the
+  # exact foreground run it always had.
+  #
+  # Read BEFORE the acquire, because the grant's meta file names the container
+  # under the same lock that writes the grant: reconcile tells a raised CPU
+  # limit with a grant from one a dead run left behind by that name.
+  local -a argv=("$@")
+  local st watch=""
+  if { [ "${1:-}" = docker ] || [[ "${1:-}" == */docker ]]; } && [ "${2:-}" = exec ]; then
+    if RUN_CONTAINER="$(_docker_exec_container "${@:3}")"; then
+      st="$(_pid_starttime "$$")" || st="t$(date +%s%N)"
+      RUN_ID="$$.$st"
+      argv=("$1" exec -e "DEVBOX_POOL_RUN_ID=$RUN_ID" "${@:3}")
+    else
+      RUN_CONTAINER=""
+      echo "devbox-pool: cannot tell which container this docker exec runs in, so its work is NOT stopped if this run is cut short" >&2
+    fi
+  fi
+  # The env file goes into a docker exec argv, and nowhere else can carry it.
+  # Refused before the ticket, so a caller that cannot run is never queued.
+  if [ -n "$ENV_HEADER_DIR" ] && { [ "$HOLD" = 0 ] || [ -z "$RUN_ID" ]; }; then
+    echo "devbox-pool: --env-header-dir needs --hold and a docker exec this file can read" >&2
+    exit 2
+  fi
+  if [ "$HOLD" = 1 ]; then HOLD_PREP="$(_hold_prep_seconds)" || exit 2; fi
+  # cmd_acquire runs in the subshell $(...) creates, so its exit 2 for a
+  # corrupt pool lands in $? here, not in `set -e`. Without checking it we
+  # would run the command anyway with an empty DEVBOX_TOKENS and hand back
+  # the command's own exit status, silently losing the corrupt-state signal.
+  #
+  # The session is watched while this run queues, too. A client that waits in
+  # several queues leaves the ones that lost by killing that join's ssh, and a
+  # queued pool read no stdin then, so nothing told it: the ticket stayed until its
+  # own grant, up to DEVBOX_POOL_DEADLINE, and a phantom at the head blocked
+  # every run behind it. The watcher's HUP ends $$, which has no HUP trap before
+  # the grant, and the acquire loop's _waiter_alive then removes the ticket
+  # within one poll. It stops at the grant: a held grant reads stdin, whose
+  # end is the abort, and the gate below starts its own watcher.
+  #
+  # A held run also leaves the queue when its stdin ends (_queue_stdin_check),
+  # which needs no session process: gate-root may find none to name. The
+  # watcher stays for a run without --hold, whose stdin is its command's.
+  local qwatch="" acquired
+  if [ -n "$parent_st" ]; then
+    _watch_parent "$$" "$parent" "$parent_st" </dev/null >/dev/null 2>&1 &
+    qwatch=$!
+  fi
+  acquired="$(cmd_acquire "$want" "$min")" || {
+    rc=$?
+    # A watcher already gone has nothing to kill, which is no failure.
+    [ -z "$qwatch" ] || kill "$qwatch" 2>/dev/null || :
+    # The client of a held run left while it queued: no grant, as an abort.
+    [ "$rc" -ne "$QUEUE_CLIENT_GONE_STATUS" ] || rc=0
+    exit "$rc"
+  }
+  [ -z "$qwatch" ] || kill "$qwatch" 2>/dev/null || :
+  granted="${acquired%%$'\n'*}"
+  if [ "$HOLD" = 1 ]; then
+    acquired="${acquired#*$'\n'}"
+    QUEUE_LINE_DONE="${acquired:0:1}"
+    QUEUE_LINE="${acquired:1}"
+  fi
+  # The grant is announced HERE, because this is the only side that knows when
+  # it happened. devbox-verify prints "==> waiting for N tokens (min M)" on the
+  # laptop, then blocks in ONE ssh call that both acquires and runs the gate, so
+  # nothing reaches the developer between that line and the gate's own first
+  # output. A gate granted instantly and a gate still queued therefore printed
+  # the SAME last line for their whole run, and nobody could tell them apart.
+  #
+  # MEASURED: a session read a running gate as a blocked queue. It
+  # reported the pool as the thing holding it up while `status` showed a third
+  # of the tokens held and two job slots free, and moved the work to a laptop
+  # already loaded at twice its core count. That is the fallback this pool exists
+  # to make unnecessary, and it was reached through a line that never came.
+  #
+  # A duration is recorded ONLY when the wrapped command below ran to a normal
+  # finish. RECORD_DURATION starts true, cmd_release reads it (through
+  # _record_duration) under the same flock that writes the sample, and both
+  # places below that turn it off do so BEFORE cmd_release ever runs.
+  #
+  # Measured: INT and TERM used to share EXIT's trap, unconditionally, so
+  # SIGTERM sent to this process 3s into a labelled run still wrote a 3s
+  # sample. That is the failure _record_duration's own comment already named:
+  # a killed gate's runtime polluting the ring. The traps below clear the flag
+  # first, so a Ctrl-C'd or given-up-on run still releases its tokens
+  # immediately but leaves no sample behind.
+  #
+  # A held run starts false and turns true only once its gate starts. A grant
+  # that ended in an abort or the prep limit never ran a gate, so it is not a
+  # sample of how long a gate takes.
+  RECORD_DURATION=1
+  [ "$HOLD" = 0 ] || RECORD_DURATION=0
+  trap 'RECORD_DURATION=0; _stop_run_work "this run got SIGINT"; cmd_release; exit 130' INT
+  # TERM is also how the watchdog stops a run, and _on_term tells the two apart.
+  trap _on_term TERM
+  # HUP and PIPE only where there is work to stop, so a wrapped command that is
+  # not a docker exec ends on them exactly as it always did.
+  if [ -n "$RUN_ID" ]; then
+    trap 'RECORD_DURATION=0; _stop_run_work "this run got SIGHUP, or its ssh session is gone"; cmd_release; exit 129' HUP
+    trap 'RECORD_DURATION=0; _stop_run_work "this run got SIGPIPE"; cmd_release; exit 141' PIPE
+  fi
+  trap cmd_release EXIT
+  # The grant's CPU limit, before the gate or the preparation uses a core of it.
+  _cpu_limit_grant "$granted" "$HOLD"
+  if [ "$HOLD" = 1 ]; then
+    # Returns only on `go`. An abort, the end of stdin and the prep limit each
+    # release and exit inside it.
+    _hold "$granted" "$want"
+    if [ -n "$ENV_HEADER_DIR" ]; then
+      _read_env_header
+      [ -z "$ENV_FILE" ] || argv=("${argv[0]}" exec --env-file "$ENV_FILE" "${argv[@]:2}")
+    fi
+    # The last chance for a container the preparation was to create. A run
+    # whose container still does not exist says so here, once.
+    _cpu_limit_grant "$granted" 0
+    RECORD_DURATION=1
+  else
+    # The grant is announced HERE, because this is the only side that knows
+    # when it happened. devbox-verify prints "==> waiting for N tokens (min M)"
+    # on the laptop, then blocks in ONE ssh call that both acquires and runs the
+    # gate, so nothing reaches the developer between that line and the gate's
+    # own first output. A gate granted instantly and a gate still queued
+    # therefore printed the SAME last line for their whole run, and nobody could
+    # tell them apart.
+    #
+    # MEASURED: a session read a running gate as a blocked queue. It
+    # reported the pool as the thing holding it up while `status` showed a
+    # third of the tokens held and two job slots free, and moved the work to a
+    # laptop already loaded at twice its core count. That is the fallback this
+    # pool exists to make unnecessary, and it was reached through a line that
+    # never came.
+    #
+    # stderr and NEVER stdout: cmd_run gives its stdout to the wrapped command,
+    # so a progress line written there lands inside the gate's own output, where
+    # a project that parses its test output reads it as a result.
+    if [ "$granted" = "$want" ]; then
+      echo "==> granted $granted tokens after $((SECONDS - queued_from))s" >&2
+    else
+      # The partial grant cmd_acquire hands out after MIN_WAIT, and it is worth
+      # its own wording. A developer who asked for 10 and got 3 is running a
+      # slower gate than the one they asked for, which is the difference
+      # between a gate that is slow and a box that is busy.
+      echo "==> granted $granted of $want tokens after $((SECONDS - queued_from))s" >&2
+    fi
+  fi
+  GATE_STARTED=1
+  if [ -z "$RUN_ID" ]; then
+    DEVBOX_TOKENS="$granted" PYTEST_WORKERS="$granted" "$@"
+    rc=$?
+  else
+    # In the background, and waited for. Bash runs no trap while a FOREGROUND
+    # child runs, so a TERM to this process used to wait for the gate to end on
+    # its own, which a hung gate never does. `wait` returns at once on a
+    # trapped signal and the trap runs.
+    #
+    # `<&0` is what keeps stdin. Bash gives a background command /dev/null for
+    # stdin unless the command redirects it itself, and the client pipes the
+    # gate's script on stdin for `eval "$(cat)"`: without it, every gate would
+    # read an empty script and run nothing.
+    DEVBOX_TOKENS="$granted" PYTEST_WORKERS="$granted" "${argv[@]}" <&0 &
+    local child=$!
+    if [ -n "$parent_st" ]; then
+      _watch_parent "$$" "$parent" "$parent_st" </dev/null >/dev/null 2>&1 &
+      watch=$!
+    fi
+    wait "$child"
+    rc=$?
+    [ -z "$watch" ] || kill "$watch" 2>/dev/null
+  fi
+  # The other way a run never finishes: the WRAPPED command dies of a signal
+  # while this process catches nothing itself, which bash reports as a status
+  # of 128 or above (128 plus the signal number). The OOM killer ends a gate
+  # exactly this way, and this repository already has a recorded incident of
+  # an OOM-killed gate being misread elsewhere. Without this check the EXIT
+  # trap above would still record that cut-short runtime as a normal finish,
+  # because this process itself was never signalled.
+  #
+  # It is also how a dropped ssh session most often reaches this process: the
+  # `docker exec` client dies of SIGPIPE on its next write (141) while the gate
+  # it started runs on. So the work is stopped on this path too. A status under
+  # 128 is a finish, and nothing is stopped then, exactly as before.
+  if [ "$rc" -ge 128 ]; then
+    RECORD_DURATION=0
+    _stop_run_work "this run's command ended with status $rc"
+  fi
+  return "$rc"
+}
+
+# ${POOL_ARGS[@]+"${POOL_ARGS[@]}"} and not a bare "${POOL_ARGS[@]}": this file
+# runs under `set -u`, and an empty array expanded without that guard aborts on
+# bash 4.3 with "unbound variable" instead of reaching the usage message the
+# caller needs.
+#
+# One string, checked in four places, rather than four near-copies to drift.
+USAGE="usage: devbox-pool {status|admission|run [--label <slug>] [--max-wait <seconds>] [--max-seconds <seconds>] [--run-id <id>] [--hold [--env-header-dir <dir>]] <want> <min> -- <cmd>...|acquire [--label <slug>] [--max-wait <seconds>] [--max-seconds <seconds>] [--run-id <id>] <want> [min]|release|queue-estimate <want> <min>|snapshot|stop [--cancel] <pid> <starttime> <reason>...}"
+# cmd_acquire and cmd_run both read their positional arguments with bare `$1`
+# and `$2`, under `set -u`, and neither defaults `<want>` or `run`'s `<min>`.
+# Options used to be parsed inside those functions, so a caller short on
+# arguments always hit the "must be non-negative integers" message above and
+# exited 2. Now that _parse_pool_opts strips options in the dispatch first, an
+# invocation with an option and nothing else (`run --label demo`, no `--label`
+# at all yet no <want>) leaves POOL_ARGS empty, and `local want="$1"` in a
+# function called with zero arguments dies on "$1: unbound variable" and exits
+# 1. Exit 1 is this file's own "not yet", and `run` hands back the wrapped
+# command's exit status, so a typo like that used to read to a caller as a
+# gate that ran and failed. Checked here, before either function ever sees the
+# array, so the failure stays a usage error and exit 2.
+case "${1:-}" in
+  status)  cmd_status ;;
+  # No words, for the reason snapshot gives.
+  admission) shift; [ "$#" -eq 0 ] || { echo "$USAGE" >&2; exit 2; }
+             cmd_admission ;;
+  # --hold belongs to `run` alone: an acquire hands its tokens to whoever runs
+  # next, and there is no gate in this process to hold them for.
+  acquire) shift; _parse_pool_opts "$@"
+           [ -z "$LABEL" ] || _require_safe_label "$LABEL"
+           [ "$HOLD" = 0 ] || { echo "$USAGE" >&2; exit 2; }
+           [ -z "$ENV_HEADER_DIR" ] || { echo "$USAGE" >&2; exit 2; }
+           [ "${#POOL_ARGS[@]}" -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
+           cmd_acquire ${POOL_ARGS[@]+"${POOL_ARGS[@]}"} ;;
+  release) cmd_release ;;
+  # No arity check and no _require_safe_label beside it, unlike the two arms
+  # above. cmd_queue_estimate defaults both positionals with ${1-} and refuses
+  # what it gets by name, so a caller short on arguments is told which value
+  # was missing rather than shown the usage line, and it never builds a path
+  # out of a label: options are parsed only so that a caller passing --label
+  # alongside its want and min is not read as asking for tokens called
+  # "--label".
+  queue-estimate) shift; _parse_pool_opts "$@"
+                  cmd_queue_estimate ${POOL_ARGS[@]+"${POOL_ARGS[@]}"} ;;
+  # No words. A word sent to it is a caller this file does not know, and an
+  # ignored word would hide that.
+  snapshot) shift; [ "$#" -eq 0 ] || { echo "$USAGE" >&2; exit 2; }
+            cmd_snapshot ;;
+  stop)    shift; cmd_stop "$@" ;;
+  run)     shift; _parse_pool_opts "$@"
+           [ -z "$LABEL" ] || _require_safe_label "$LABEL"
+           [ "${#POOL_ARGS[@]}" -ge 2 ] || { echo "$USAGE" >&2; exit 2; }
+           cmd_run ${POOL_ARGS[@]+"${POOL_ARGS[@]}"} ;;
+  *) echo "$USAGE" >&2; exit 2 ;;
+esac

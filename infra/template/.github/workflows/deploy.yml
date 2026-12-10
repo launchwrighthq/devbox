@@ -1,0 +1,116 @@
+# Deploy this directory's targets with ./deploy, from a runner. Actions are pinned to a SHA.
+#
+# A dispatch is a dry run unless dry_run is false. A push to main that changes DEVBOX_VERSION
+# or targets/ deploys every target for real, so the deploy that follows a merge is the change
+# the merge reviewed. The secrets are secrets of the production environment, set by
+# ./deploy secrets. Each reaches a step as an environment variable, never in the text of a run
+# line, so no value is part of a command GitHub logs or a shell expands into an argv.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "all, or target names separated by commas, such as lan1"
+        type: string
+        default: all
+      dry_run:
+        description: "Pass --dry-run to ./deploy: change nothing on a host"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: ["DEVBOX_VERSION", "targets/**"]
+
+# One deploy at a time, and a running one is never cancelled: a deploy killed between
+# deploy.sh and the gate password step leaves a host whose new gate account has no password.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    # A dispatch may name any branch, and the job runs that ref's targets with the root deploy
+    # key and the gate password, so an unreviewed branch with dry_run false would change every
+    # host. This guard holds for a branch that keeps this file. A branch that edits it can drop
+    # the guard, and with repository secrets it then read every one.
+    if: github.ref == 'refs/heads/main'
+    # The secrets live on this environment alone (./deploy secrets), and the environment's
+    # deployment branch policy allows the branch main alone. That policy lives in the
+    # repository settings, so a branch that drops the guard above still gets no secret:
+    # GitHub refuses the job before its first step.
+    environment: production
+    # A named image, not ubuntu-latest: GitHub moved that label from 24.04 to 26.04 one
+    # repository at a time from 2026-10-19, so a real deploy could change runner OS on a day
+    # nobody chose. The image now moves only in a reviewed change.
+    runs-on: ubuntu-26.04
+    # An image build on a host takes most of this. The runner's own limit is 6 hours.
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # ./deploy clones devbox at the tag in DEVBOX_VERSION into .devbox/ before it runs
+      # anything, with no token, because devbox is public. --help then prints the usage, and
+      # leaves .devbox/infra/ci-ssh in place for the next step.
+      - name: Fetch devbox at DEVBOX_VERSION
+        run: ./deploy --help >/dev/null
+
+      # ci-ssh refuses a target whose targets/ file records no host key, by name, rather than
+      # skipping it: with no recorded key the runner could only trust whatever answered, and
+      # would send it the gate password.
+      - name: Choose the targets, and write the deploy key, ssh config and known_hosts
+        id: ssh
+        env:
+          DEVBOX_DEPLOY_SSH_KEY: ${{ secrets.DEVBOX_DEPLOY_SSH_KEY }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$DEVBOX_DEPLOY_SSH_KEY" | DEVBOX_DEPLOY_DIR="$PWD" bash .devbox/infra/ci-ssh "$HOME/.ssh" "${INPUT_TARGETS:-all}" >>"$GITHUB_OUTPUT"
+
+      # A GitHub runner reaches a target on a private network through a VPN alone.
+      - name: Refuse an empty Tailscale auth key
+        if: steps.ssh.outputs.vpn == 'true'
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          [ -n "$TAILSCALE_AUTHKEY" ] || { echo "deploy: the production environment secret TAILSCALE_AUTHKEY is empty, and a selected target is reached only through a VPN. Set it in .env.production and run ./deploy secrets." >&2; exit 2; }
+
+      - name: Join the VPN
+        if: steps.ssh.outputs.vpn == 'true'
+        uses: tailscale/github-action@780049a30b6ff5c378a9e7b389d15ece7a204888 # v4.1.3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+
+      # The env file ./deploy reads, in the blocks of .env.example, at mode 0600. printf is a
+      # builtin, so neither value reaches an argv, and nothing echoes either one. An empty gate
+      # password is refused by name. An empty alert URL makes ./deploy remove the URL on each
+      # host, as a laptop deploy from the same .env.production does, and the log says so. An
+      # absent secret reads as an empty one, so set -u never stops the step on the alert URL.
+      - name: Write .env.production
+        env:
+          DEVBOX_GATE_PASSWORD: ${{ secrets.DEVBOX_GATE_PASSWORD }}
+          DEVBOX_ALERT_URL: ${{ secrets.DEVBOX_ALERT_URL }}
+        run: |
+          set -euo pipefail
+          [ -n "${DEVBOX_GATE_PASSWORD-}" ] || { echo "deploy: the production environment secret DEVBOX_GATE_PASSWORD is empty. Run ./deploy secrets." >&2; exit 2; }
+          [ -n "${DEVBOX_ALERT_URL-}" ] || echo "deploy: no DEVBOX_ALERT_URL secret, so each host's alert URL is removed and its watchdog sends no alert"
+          umask 077
+          printf '# Gate\nDEVBOX_GATE_PASSWORD=%s\n\n# Alerts\nDEVBOX_ALERT_URL=%s\n' "$DEVBOX_GATE_PASSWORD" "${DEVBOX_ALERT_URL-}" >.env.production
+
+      - name: ./deploy
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          TARGETS: ${{ steps.ssh.outputs.targets }}
+        run: |
+          set -euo pipefail
+          args=(--yes)
+          if [ "$EVENT" = workflow_dispatch ] && [ "$DRY_RUN" != false ]; then
+            args+=(--dry-run)
+          fi
+          read -r -a names <<<"$TARGETS"
+          ./deploy "${args[@]}" "${names[@]}"

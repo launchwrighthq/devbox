@@ -1,0 +1,5 @@
+# A version token, not a bare name. corepack's pnpm shim answers `command -v pnpm`
+# whatever version it would run, so a bare name reports green on an image whose
+# pin silently drifted. The probe runs as root, and COREPACK_HOME is the shared
+# directory pnpm.Dockerfile sets, so root reads the same pnpm the dev user runs.
+pnpm=${DEVBOX_PNPM_VERSION}

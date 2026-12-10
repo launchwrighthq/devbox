@@ -1,0 +1,70 @@
+# The AGENTS.md definition of done, run for us instead of by hand. Actions are pinned to a SHA.
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # A named image, not ubuntu-latest: GitHub moved that label from 24.04 to 26.04 one
+    # repository at a time from 2026-10-19, so the gate could change OS on a day nobody chose.
+    runs-on: ubuntu-26.04
+    # The suite takes a few minutes. A hung file stops at its own 120 s budget in
+    # run-tests.sh, so 20 minutes is far past a green run.
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The suite needs no docker, ssh or host: every such call goes to a fake on PATH, and it
+      # passes under `env -i` with an empty HOME. It does need jq (test-runpod.sh
+      # exits 1 without it, and tools/export-client.sh refuses to start), and ssh-keygen and git,
+      # which the runner image carries. jq is installed here, so a runner image that drops it
+      # cannot turn the gate red.
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq
+
+      # A finding one shellcheck release reports and another does not is a version gap. The
+      # runner's apt shellcheck moves with the image, so this installs a pinned release, 0.9.0,
+      # from its release tarball, checked against its sha256, and every runner checks with the
+      # same version.
+      - name: Install shellcheck 0.9.0
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.9.0/shellcheck-v0.9.0.linux.x86_64.tar.xz
+          echo "700324c6dd0ebea0117591c6cc9d7350d9c7c5c287acbad7630fa17b1d4d9e2f  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/shellcheck-v0.9.0/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version | grep -qx 'version: 0.9.0'
+
+      # The version line is what tells a version gap from a real finding.
+      - name: Tool versions
+        run: |
+          shellcheck --version
+          jq --version
+          bash --version | head -1
+
+      - name: Tests
+        run: bash tests/run-tests.sh
+
+      # The command AGENTS.md names, word for word. tests/test-workflows.sh fails when the two
+      # differ: the documented list once kept checking an older file set while new executables
+      # went unchecked.
+      - name: shellcheck
+        run: shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .githooks/* .claude/hooks/*.sh
+
+      # The client distribution, written into a scratch directory, with its lib/devbox-lib.sh
+      # compared to this checkout's.
+      - name: Export check
+        run: bash tools/export-client.sh "$(mktemp -d)"

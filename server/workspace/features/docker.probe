@@ -1,0 +1,20 @@
+# The client and the daemon are two binaries in two packages (docker-cli and
+# docker.io), so each is read back against the pin on its own. `docker
+# --version` and `dockerd --version` both print "Docker version 26.1.5+dfsg1,
+# build ...", MEASURED, and the pin is a substring of that line.
+#
+# A probe runs under plain runc, so it proves the binaries and never a running
+# daemon. Whether dockerd starts is a property of the host's sysbox-runc, and
+# ensure-workspace proves it on every call (docs/workspace-image.md section
+# 9.4).
+docker=${DEVBOX_DOCKER_VERSION}
+dockerd=${DEVBOX_DOCKER_VERSION}
+# The compose plugin, by the version `docker-compose --version` prints ("Docker
+# Compose version 2.26.1-4"), and by the path the docker CLI loads it from: a
+# compose binary anywhere else answers `docker-compose` and leaves `docker
+# compose` an unknown command.
+docker-compose=${DEVBOX_DOCKER_COMPOSE_VERSION}
+/usr/libexec/docker/cli-plugins/docker-compose
+# The start script and the entry point the runner and the image rely on.
+/usr/local/sbin/devbox-dockerd
+/usr/local/sbin/devbox-entrypoint

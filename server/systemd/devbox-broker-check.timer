@@ -1,0 +1,19 @@
+# When devbox-broker-check.service runs: every two minutes. A dead
+# rabbit_fifo_dlx_sup is repaired on the first pass that sees it, so this period
+# is how long gates fail on it: before this check, that outage ran until a
+# person repaired it by hand. Five failed passes in a row, the container restart
+# threshold, are ten minutes. The cluster_not_formed failure ran for over an
+# hour before a person saw it.
+#
+# MONOTONIC, ten minutes after boot, so the broker has started before it is judged.
+#
+# No Unit= line: a timer activates the service of its own name.
+[Unit]
+Description=devbox: check the shared broker every two minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,53 @@
+# When devbox-volume-gc.service runs. A collector nobody runs is a leak.
+#
+# Twice a day, with the arithmetic rather than a number picked silently. On a
+# busy box, orphans build up faster than one daily pass clears them, and a day's
+# leak can be a large share of the disk.
+#
+# The FLOOR IS NOT THE RETENTION TIME, and a daily pass was what made the two
+# differ. An orphan lives the floor plus however long it waits for the next pass,
+# so a 48 hour floor collected once a day meant a volume survived 48 to 72 hours.
+# MEASURED: a day's orphans were younger than the floor at the morning pass,
+# every one was correctly kept, and the root filesystem reached 100% that
+# afternoon holding them. Postgres stopped answering and every
+# gate on the box died. The next pass that could have taken them was the
+# following morning.
+#
+# Twice a day halves that tail without shortening the window anyone has to notice
+# a volume is gone: the floor still decides what is ELIGIBLE, and this period
+# decides how long an eligible volume waits. An earlier revision of this comment
+# argued a shorter period would find nothing new to do. That held only while the
+# floor was fixed at 48 and the pass was the thing aligned to it; the floor is a
+# per-host key now, and a host that sets 24 gets 24 to 36 hours here rather than
+# 24 to 48.
+#
+# Longer is the incident. Three days between passes spends most of that disk on
+# workspaces nothing can reach, and the failure that arrives at 100% is a gate
+# dying on a cache write, which names neither the disk nor the cause.
+#
+# MONOTONIC, like devbox-reconcile.timer was before the watchdog replaced it,
+# though for a different reason than that unit gave. Its state lives in /run,
+# which a reboot empties, so a calendar
+# timer catching up after downtime would report an empty box. Volumes instead
+# survive a reboot, so a missed pass here has real work waiting. Monotonic is
+# still right: the work is idempotent and does not care what time of day it is,
+# and OnBootSec keeps a box that reboots often from ever going a full day
+# uncollected.
+#
+# The hour after boot, not the minute. A devbox that has just come up is
+# restoring containers, and the pass would rather see the settled picture than
+# race it. The lock and the under-lock re-check make that correctness rather than
+# politeness, but a pass that finds the answer first is cheaper than one that
+# skips half its work.
+#
+# No Unit= line: a timer activates the service of its own name, and naming it
+# here would be a second place for that pairing to be wrong.
+[Unit]
+Description=devbox: collect orphaned workspace volumes twice a day
+
+[Timer]
+OnBootSec=1h
+OnUnitActiveSec=12h
+
+[Install]
+WantedBy=timers.target

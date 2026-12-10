@@ -1,0 +1,61 @@
+# What runs all the time: `devbox-runner watchdog`.
+#
+# It replaces devbox-reconcile.timer and devbox-reconcile.service. That timer ran
+# `devbox-runner reconcile --reclaim-files --reclaim-idle --kill-orphans` every 15
+# minutes, and it left five gaps:
+#
+#   G1  a finding only turned the unit red. It went red on most passes, with
+#       many findings per pass, and the one real
+#       finding, a grant held for hours by a hung gate at almost no CPU, sat in
+#       that noise. Nobody was told.
+#   G2  it never ended a leaked transaction. MEASURED three times in one day: a backend idle in transaction held a lock, a gate waited on
+#       it forever, and Postgres broke nothing, because a holder that waits on
+#       nothing is in no cycle.
+#   G3  no gate had a wall-clock limit. MEASURED: test processes spun for days
+#       at 100% of one core in an endless loop.
+#   G4  a Docker, Postgres or disk fault failed every gate one at a time, and
+#       nothing marked the host unhealthy, so clients kept sending gates to it.
+#   G5  every rule acted up to 15 minutes after its limit.
+#
+# The watchdog loops every 30 seconds. Each pass writes /run/devbox/health,
+# which the probe reports and a client skips a host on, ends a transaction that
+# blocks a gate, stops a gate past DEVBOX_GATE_MAX_SECONDS or one that does no
+# work for DEVBOX_GATE_STALL_SECONDS, and POSTs an alert when
+# /etc/devbox/alert-url exists. Every second pass starts reconcile with the
+# timer's three flags, through the same function, so its rules and their
+# incident comments stay in one place. Reconcile runs as a background child,
+# at most one at a time, so its waits never delay a health line or a ping. One
+# reconcile past DEVBOX_WATCHDOG_RECONCILE_SECONDS (300) is stopped, so a hung
+# one cannot silence the reconciler, as the old unit's TimeoutStartSec=5min
+# made sure. `devbox-runner reconcile` with no flag still reports and changes
+# nothing, for an operator who runs it by hand.
+#
+# No Environment= line: devbox-runner sources /etc/devbox/config, and that file
+# is the one home of every limit the watchdog reads.
+[Unit]
+Description=devbox: watch the host, stop hung gates, and report health every 30 seconds
+After=docker.service
+
+[Service]
+# notify, so systemd counts the service started only once the first pass has
+# written a health line, and so WatchdogSec below applies.
+Type=notify
+ExecStart=/usr/local/bin/devbox-runner watchdog
+# The ping, WATCHDOG=1, comes from systemd-notify, a CHILD process of the
+# watchdog. Under the default NotifyAccess=main systemd drops every message
+# whose sender is not the main pid, so neither READY=1 nor a ping would ever
+# count, and systemd would kill a healthy watchdog every 180 seconds.
+NotifyAccess=all
+# A pass sends the ping after its checks. A pass that hangs (a docker CLI call
+# that never returns, for example) misses it, and systemd restarts the service
+# after 180 seconds. Every external call inside a
+# pass has a 20-second limit, so only a fault outside those calls reaches this.
+WatchdogSec=180
+# The first pass runs before READY=1. Its calls have the same limits, so it
+# gets the same 180 seconds.
+TimeoutStartSec=180
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

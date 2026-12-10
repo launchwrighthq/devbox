@@ -1,0 +1,12 @@
+.idea/
+.claude/logs/
+node_modules/
+.venv/
+dist/
+*.egg-info/
+.claude/worktrees/
+.env*
+!.env*.example
+!*.env.example
+.claude/state/
+__pycache__/

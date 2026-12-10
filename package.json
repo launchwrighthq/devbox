@@ -1,0 +1,53 @@
+{
+  "name": "@launchwrighthq/devbox-client",
+  "version": "4.10.2",
+  "description": "Run a project's verify gate in a workspace on a remote host.",
+  "//": [
+    "This manifest sits at the REPO ROOT, not in packaging/npm/, because npm resolves",
+    "`bin` and `files` from the package root. A manifest under packaging/npm/ would need",
+    "a build step that copies client/, server/ and lib/ beside it, and a second copy of",
+    "the shared library that can drift is the failure this project exists to stop",
+    "repeating. packaging/npm/README.md records that decision.",
+    "The package name is scoped because `devbox` on npm is Jetify's Nix tool. The name of",
+    "the INSTALLED COMMAND stays `devbox`, because that is what a project's gate guard",
+    "looks for in node_modules/.bin.",
+    "The real dependency is bash, not node. npm has no field for that, and an",
+    "`engines.node` floor would only reject runners that install this package perfectly",
+    "well, so none is declared. `devbox doctor` proves the real prerequisites.",
+    "No install hook of any kind. The package writes nothing outside its own directory.",
+    "The URLs name launchwrighthq/devbox-client, the client half that",
+    "tools/export-client.sh writes. `npm i -D github:...` and every bug report point",
+    "there. No release version appears in this comment: a second copy of it would",
+    "drift from the version field above."
+  ],
+  "keywords": [
+    "devbox",
+    "remote",
+    "verify",
+    "gate",
+    "ssh",
+    "rsync"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/launchwrighthq/devbox-client.git"
+  },
+  "homepage": "https://github.com/launchwrighthq/devbox-client#readme",
+  "bugs": {
+    "url": "https://github.com/launchwrighthq/devbox-client/issues"
+  },
+  "bin": {
+    "devbox": "client/bin/devbox"
+  },
+  "files": [
+    "client/",
+    "server/",
+    "lib/",
+    "VERSION",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "tests/run-tests.sh"
+  }
+}

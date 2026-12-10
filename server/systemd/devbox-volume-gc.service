@@ -1,0 +1,49 @@
+# What the schedule runs: `devbox-runner gc-volumes`, the ACTING form.
+#
+# The leak this closes. `devbox-runner gc` removes a workspace's volume beside
+# its container, walking the container list to decide. A container that goes
+# away by any other path therefore leaves its volume behind with nothing left
+# that will ever look at it. MEASURED: such volumes held most of the disk, the
+# root filesystem hit 100%, and the gate failed on a cache
+# write with an error that named neither the disk nor the cause.
+#
+# This unit ACTS, and the scheduled reconcile deliberately does not: it ran from
+# devbox-reconcile.service, and runs inside devbox-watchdog.service now. The two are
+# not in tension, because they are asked different questions. reconcile judges
+# whether a RUNNING thing is stuck, and reclaiming a grant from a gate that is
+# merely slow causes the over-subscription the pool exists to prevent, so it
+# reports and leaves the decision to an operator. gc-volumes only ever touches a
+# volume with no container: nothing can reach it, no gate can be inside it, and
+# what it cost to make is one rsync. There is no judgement to hand to anybody.
+#
+# The floor that makes that true is an AGE, and it is 48 hours by default. A
+# volume is briefly orphaned while its container is being created, and a floor
+# of zero would race that. Two nights also leaves somebody who wanted an orphan
+# back a chance to say so. DEVBOX_VOLUME_GC_MIN_AGE_HOURS in /etc/devbox/config
+# changes it per host, and server/install.sh writes that key from the deployment's
+# own --volume-gc-min-age-hours, so a host that needs a tighter floor keeps it
+# across a re-provision rather than losing it to the next one.
+#
+# There is no Environment= line here, on devbox-watchdog.service's rule:
+# devbox-runner sources /etc/devbox/config before it reads its own default, and
+# server/install.sh writes that file, so the floor has exactly one home. A copy
+# here would be a second value to keep true.
+[Unit]
+Description=devbox: remove workspace volumes whose container is long gone
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/devbox-runner gc-volumes
+# `gc-volumes` exits non-zero ONLY when a removal actually failed, which is not
+# what the reconcile unit does. reconcile reports by failing, because naming a
+# leak is its whole output. This verb acts on what it finds, so a pass that
+# removed thirty volumes is a success: if it went red on every productive pass,
+# `systemctl --failed` would carry a permanent entry and an operator would learn
+# to read past it, including on the day it means something.
+#
+# Half an hour, because the work is disk I/O and not arithmetic. Removing a
+# backlog of dozens of volumes took several minutes on the box this was measured
+# on, and Type=oneshot would otherwise inherit the default start timeout and kill
+# a pass part way through. systemd never runs a second copy of a service still
+# running, so the ceiling also has to be well under the 24 hour period below.
+TimeoutStartSec=30min

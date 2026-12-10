@@ -1,0 +1,4 @@
+# javac, not java: a JVM project is COMPILED in the gate, and a JRE-only image would answer
+# `java --version` and still fail the first javac. PINNED to the major with a trailing dot,
+# so 21.0.5 and any later 21.x pass and a drifted 17 or 22 fails.
+javac=21.

@@ -1,0 +1,94 @@
+# What the schedule runs: `devbox-runner gc-rescue`, the LAST RESORT form.
+#
+# The incident this closes, and the reason no existing collector could.
+# MEASURED: the devbox root filesystem reached 100% with 0 bytes free.
+# Postgres entered a restart loop and every gate on the box died. Nothing was
+# left to reclaim by safe means. `docker builder prune -af` freed 0B, `docker
+# image prune -f` freed 0B, `journalctl --vacuum` freed 0B because the journal
+# is on tmpfs and not on the root disk, and there were 0 dangling workspace
+# volumes. devbox-volume-gc.timer had run that morning and had correctly removed the
+# one volume it was allowed to remove. The mass was LIVE workspaces.
+# devbox-volume-gc.service says in its own comment why it may not touch those: a
+# slug is a one-way hash of a laptop path, so this host cannot tell whose
+# checkout a volume holds, nor whether anybody still wants it.
+#
+# Why evicting a live workspace is legal at all. A workspace volume is a CACHE
+# and not data. devbox-runner's comment above ensure_workspace_under_lock already
+# says re-creating one costs one sync. So nothing is lost when this verb removes
+# one: the next `devbox verify` in that checkout syncs it back. That is what
+# makes least-recently-used eviction defensible here, and it is exactly what is
+# NOT true of devbox-pgdata, which is a database that no laptop can rebuild.
+#
+# The cost, stated honestly, because eviction is not free. MEASURED: workspaces
+# that had to re-sync after a collection took about twice as long for their next
+# gate as for an ordinary one. Every eviction
+# buys disk by spending one developer's next gate. That is why this verb stops
+# the instant usage reaches DEVBOX_RESCUE_TARGET_PCT and is not a routine
+# cleaner. A pass that freed one gigabyte more than it needed spent somebody's
+# afternoon buying it.
+#
+# What a pass does, in order, stopping as soon as the target is reached:
+#
+#   T0  docker builder cache, dangling images, anonymous volumes with no
+#       container. Nothing here belongs to anybody.
+#   T1  orphaned ws-*-home and ws-*-docker volumes, IGNORING the normal age
+#       floor. ws-*-docker holds the inner images of the docker feature.
+#       DEVBOX_VOLUME_GC_MIN_AGE_HOURS is a courtesy to a developer who might
+#       want an orphan back, and a dead box outranks that courtesy.
+#   T2  least-recently-used eviction of LIVE ws-*-home volumes whose lock is
+#       free, with the ws-*-docker volume beside each. This is the tier that
+#       costs a gate, and it is last for that reason.
+#
+# The rails that make T2 safe are in devbox-runner, and they are the reason this
+# unit may act unattended. It matches ws-<slug>-home and ws-<slug>-docker
+# ANCHORED in bash and acts on nothing else, so devbox-pgdata, which holds the
+# live Postgres data in this same namespace, and any volume a project created
+# itself are out of reach BY CONSTRUCTION. An
+# exclusion list would be reachable, because an exclusion list is a thing a later
+# edit forgets to extend. It takes `flock -w 0` on /run/devbox-locks/<slug>.lock
+# exactly as cmd_gc does, so a workspace with a gate inside it is skipped and
+# named. It never evicts the DEVBOX_RESCUE_KEEP_RECENT most recently used
+# workspaces, whatever the pressure. And it FAILS CLOSED: a df or a docker that
+# will not answer, or answers something unparseable, ends the pass with nothing
+# removed and a message on stderr, because a collector that guesses under disk
+# pressure is worse than one that stops.
+#
+# There is no Environment= line here, on devbox-watchdog.service's rule.
+# devbox-runner sources /etc/devbox/config before it reads its own defaults, and
+# server/install.sh writes that file from --rescue-trigger-pct,
+# --rescue-target-pct and --rescue-keep-recent, so each of
+# DEVBOX_RESCUE_TRIGGER_PCT, DEVBOX_RESCUE_TARGET_PCT and
+# DEVBOX_RESCUE_KEEP_RECENT has exactly one home. A copy here would be a second
+# value to keep true, and a setting that looks effective and is not is a defect
+# this repository has already had once.
+[Unit]
+Description=devbox: free disk by evicting workspace caches when the root filesystem is nearly full
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/devbox-runner gc-rescue
+# Below the trigger this exits 0 having done nothing, which is what almost every
+# pass does. It exits non-zero when it could not read the disk or could not talk
+# to docker, and that is the state an operator wants to see: `systemctl --failed`
+# names the unit and `journalctl -u devbox-rescue-gc` holds what the pass said.
+# It does NOT go red for doing its job, on devbox-volume-gc.service's rule. If a
+# productive pass failed the unit, the box would carry a permanent failed entry
+# during exactly the incident this exists for, and an operator would learn to
+# read past the one line that matters.
+#
+# Fifteen minutes, with the arithmetic rather than a number picked silently.
+# It was ten, on the estimate that a full pass from 92% to 80% needs several
+# minutes. MEASURED, that was wrong: one eviction took from seconds to minutes
+# on a loaded disk, and passes were killed by this timeout part way through,
+# with no summary line. devbox-runner now stops a pass itself once
+# DEVBOX_RESCUE_BUDGET_SECONDS (600) is spent, and never in the middle of a
+# removal, so the worst pass is 600 plus one slow eviction. Fifteen minutes is
+# 900, which leaves five minutes for that eviction. The timeout is now the backstop for a
+# pass that is wedged, and the budget is what ends a pass that is working.
+#
+# The ceiling matters more here than in the other two units, because systemd
+# never runs a second copy of a service that is still running. One pass wedged
+# on a `docker volume rm` against a sick daemon would silence this valve for the
+# life of the box: the disk fills, and the thing that watches the disk is the
+# thing that is stuck. Fifteen minutes costs three ticks and then the valve is back.
+TimeoutStartSec=15min

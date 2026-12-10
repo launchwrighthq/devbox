@@ -1,0 +1,227 @@
+#!/bin/bash
+# Write or update a consumer checkout's .devbox.env. Run it as
+# `./deploy client-env`.
+#
+# usage: ./deploy client-env <consumer checkout> [--targets a,b] [--rent runpod,hetzner]
+#
+#   --targets  the deployed targets, in the order the client tries them. Without
+#              it: the DEVBOX_TARGETS the file already names, or else every
+#              target in the deployment directory's targets/.
+#   --rent     DEVBOX_RENT. Without it, the file keeps the value it has.
+#
+# Each target's address is DEVBOX_GATE_ADDRESS and its pin DEVBOX_HOST_KEY_PIN,
+# from targets/<name>.env, and DEVBOX_GATE_PASSWORD comes from
+# .env.production through infra_env_read, the reader infra/deploy uses. A target
+# with no pin is refused: the client would refuse the file, because with no pin
+# its first contact sends the gate password to whatever answers.
+#
+# Every other key the file holds and the client reads is kept. DEVBOX_HOST,
+# DEVBOX_ENABLED, DEVBOX_BACKEND and DEVBOX_GC_HOST, the keys of an older
+# client, are dropped, each by name: the client refuses the first three, and
+# nothing reads the fourth. Any other key is refused by name, because the
+# client would refuse the file.
+#
+# The existing file is read as DATA with the client's parser, never sourced. A
+# line it cannot parse is refused by its line number, and its text is never
+# printed: it may hold the gate password or a rental key. The new file is
+# written beside the old one at mode 0600, loaded with the client's own loader,
+# and moved into place by rename, so a failed run leaves the old file whole.
+# Nothing printed here is a value.
+#
+# Exit: 0 written, 2 a refusal, and the file is unchanged.
+set -euo pipefail
+
+ROOT="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+die() { local rc="$1"; shift; echo "infra/devbox-env: $*" >&2; exit "$rc"; }
+
+checkout=""
+targets_arg=""
+rent_arg=""
+rent_given=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --targets) [ $# -ge 2 ] || die 2 "--targets needs a list"; targets_arg="$2"; shift 2 ;;
+    --targets=*) targets_arg="${1#*=}"; shift ;;
+    --rent) [ $# -ge 2 ] || die 2 "--rent needs a list"; rent_arg="$2"; rent_given=1; shift 2 ;;
+    --rent=*) rent_arg="${1#*=}"; rent_given=1; shift ;;
+    -h|--help) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die 2 "unknown option $1" ;;
+    *) [ -z "$checkout" ] || die 2 "name one checkout"; checkout="$1"; shift ;;
+  esac
+done
+[ -n "$checkout" ] || die 2 "usage: ./deploy client-env <consumer checkout> [--targets a,b] [--rent runpod,hetzner]"
+[ -d "$checkout" ] || die 2 "$checkout is not a directory"
+checkout="$(cd "$checkout" && pwd -P)"
+file="$checkout/.devbox.env"
+[ ! -L "$file" ] || die 2 "$file is a symlink. Name the checkout that holds the real file."
+if [ "$rent_given" = 1 ] && [[ ! "$rent_arg" =~ ^(runpod|hetzner)(,(runpod|hetzner))?$ ]]; then
+  die 2 "--rent is runpod, hetzner, or both separated by a comma"
+fi
+
+# The file carries the gate password. A checkout whose git does not ignore it
+# would commit that password with its next `git add .`.
+if git -C "$checkout" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$checkout" check-ignore -q .devbox.env \
+    || die 2 "git in $checkout does not ignore .devbox.env, so the gate password would be committed. Add .devbox.env to its .gitignore first."
+else
+  echo "infra/devbox-env: $checkout is not a git checkout, so the ignore check was skipped"
+fi
+
+# shellcheck source=client/libexec/devbox-config
+source "$ROOT/client/libexec/devbox-config"
+# shellcheck source=infra/read.sh
+source "$ROOT/infra/read.sh"
+infra_deploy_dir
+infra_env_read
+infra_env_require_gate_password
+
+STATE="$(mktemp -d)"
+trap 'rm -rf "$STATE"' EXIT
+chmod 0700 "$STATE"
+
+# ── the existing file ────────────────────────────────────────────────────────
+#
+# Parsed in a subshell, which takes any KEY name, so a key such as PATH in the
+# file sets nothing in this shell. The pairs come back NUL separated in a file
+# of the private directory, never in an argument.
+declare -A OLD=()
+OLD_ORDER=()
+if [ -f "$file" ]; then
+  (
+    devbox_kv_parse "$file" " " '^[A-Z_][A-Z0-9_]*$' || exit 2
+    # IFS is named for this read, because the file may have set IFS itself.
+    IFS=' ' read -r -a _keys <<<"$DEVBOX_KV_SEEN"
+    for _k in "${_keys[@]}"; do printf '%s\0%s\0' "$_k" "${!_k}"; done
+  ) >"$STATE/old" || die 2 "$file was refused (the line number is named above). Fix that line, or move the file away and run this again."
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    OLD["$key"]="$value"
+    OLD_ORDER+=("$key")
+  done <"$STATE/old"
+fi
+
+# ── the targets ──────────────────────────────────────────────────────────────
+if [ -n "$targets_arg" ]; then
+  list="$targets_arg"
+elif [ -n "${OLD[DEVBOX_TARGETS]-}" ]; then
+  list="${OLD[DEVBOX_TARGETS]}"
+else
+  list=all
+fi
+infra_targets_select "$list"
+declare -A ADDR=() PIN=()
+for name in "${INFRA_SELECTED[@]}"; do
+  infra_target_read "$name"
+  [ -n "$TARGET_HOST_KEY_PIN" ] \
+    || die 2 "refusing the target $name: $TARGET_FILE records no DEVBOX_HOST_KEY_PIN, and a client refuses a target with no pin. Record the two lines ./deploy $name prints, or name the other targets with --targets."
+  [ -n "$TARGET_GATE_ADDRESS" ] \
+    || die 2 "refusing the target $name: $TARGET_FILE sets no DEVBOX_GATE_ADDRESS, the address a client dials"
+  ADDR["$name"]="$TARGET_GATE_ADDRESS"
+  PIN["$name"]="$TARGET_HOST_KEY_PIN"
+done
+
+# ── what is kept, what is dropped ────────────────────────────────────────────
+declare -A NEW=()
+dropped=()
+kept=()
+for key in ${OLD_ORDER[@]+"${OLD_ORDER[@]}"}; do
+  case "$key" in
+    DEVBOX_HOST|DEVBOX_ENABLED|DEVBOX_BACKEND|DEVBOX_GC_HOST)
+      dropped+=("$key (a key of an older client)") ;;
+    DEVBOX_TARGETS|DEVBOX_GATE_PASSWORD) ;;
+    DEVBOX_RENT)
+      [ "$rent_given" = 1 ] || { NEW[$key]="${OLD[$key]}"; kept+=("$key"); } ;;
+    *)
+      if [[ "$key" =~ $DEVBOX_ENV_TARGET_RE ]]; then
+        name="${key#DEVBOX_TARGET_}"
+        name="${name%_HOSTKEY}"
+        name="${name,,}"
+        [ -n "${ADDR[$name]-}" ] || dropped+=("$key (the target $name is not selected)")
+      elif [[ "$DEVBOX_ENV_KEYS" == *" $key "* ]]; then
+        NEW["$key"]="${OLD[$key]}"
+        kept+=("$key")
+      elif repl="$(devbox_env_removed_key "$key")"; then
+        die 2 "$file sets $key, which devbox removed. $repl Then run this again."
+      else
+        die 2 "$file sets $key, which devbox does not read, and the client would refuse the file. Remove that line, then run this again."
+      fi ;;
+  esac
+done
+[ "$rent_given" = 0 ] || NEW[DEVBOX_RENT]="$rent_arg"
+NEW[DEVBOX_TARGETS]="$(IFS=,; printf '%s' "${INFRA_SELECTED[*]}")"
+for name in "${INFRA_SELECTED[@]}"; do
+  NEW["DEVBOX_TARGET_${name^^}"]="${ADDR[$name]}"
+  NEW["DEVBOX_TARGET_${name^^}_HOSTKEY"]="${PIN[$name]}"
+done
+NEW[DEVBOX_GATE_PASSWORD]="$GATE_PASSWORD"
+
+# A rental the file names needs its key, which only the developer has.
+rents=()
+[ -z "${NEW[DEVBOX_RENT]-}" ] || IFS=, read -r -a rents <<<"${NEW[DEVBOX_RENT]}"
+for r in ${rents[@]+"${rents[@]}"}; do
+  case "$r" in
+    runpod) [ -n "${NEW[RUNPOD_KEY]-}" ] || die 2 "DEVBOX_RENT names runpod, and $file sets no RUNPOD_KEY. Add it, then run this again." ;;
+    hetzner) [ -n "${NEW[HCLOUD_TOKEN]-}" ] || die 2 "DEVBOX_RENT names hetzner, and $file sets no HCLOUD_TOKEN. Add it, then run this again." ;;
+  esac
+done
+
+# ── the new file ─────────────────────────────────────────────────────────────
+#
+# The blocks of a .devbox.env: Targets, Rented and Queue. The parser strips one
+# pair of matching outer quotes and trims the line, so a value that starts with a
+# quote or carries an outer space is written inside single quotes, which the
+# parser strips back off.
+line() {
+  local key="$1" value="$2"
+  case "$value" in
+    \"*|\'*|[[:space:]]*|*[[:space:]]) printf "%s='%s'\n" "$key" "$value" ;;
+    *) printf '%s=%s\n' "$key" "$value" ;;
+  esac
+}
+block() {
+  local title="$1" key out=""
+  shift
+  for key in "$@"; do
+    [ -n "${NEW[$key]+x}" ] || continue
+    out+="$(line "$key" "${NEW[$key]}")"$'\n'
+  done
+  [ -n "$out" ] || return 0
+  [ "$first_block" = 1 ] || printf '\n'
+  first_block=0
+  printf '# %s\n%s' "$title" "$out"
+}
+target_keys=(DEVBOX_TARGETS)
+for name in "${INFRA_SELECTED[@]}"; do
+  target_keys+=("DEVBOX_TARGET_${name^^}" "DEVBOX_TARGET_${name^^}_HOSTKEY")
+done
+target_keys+=(DEVBOX_GATE_PASSWORD)
+
+umask 077
+tmp="$(mktemp "$checkout/.devbox.env.XXXXXX")" || die 2 "cannot create a file in $checkout"
+trap 'rm -rf "$STATE"; rm -f "$tmp"' EXIT
+first_block=1
+{
+  block Targets "${target_keys[@]}"
+  block Rented DEVBOX_RENT RUNPOD_KEY HCLOUD_TOKEN DEVBOX_RUNPOD_IMAGE DEVBOX_RUNPOD_CPUS \
+    DEVBOX_RUNPOD_IDLE_SECONDS DEVBOX_RUNPOD_MAX_HOURLY DEVBOX_RUNPOD_REGIONS \
+    DEVBOX_HETZNER_SERVER_TYPE DEVBOX_HETZNER_LOCATION DEVBOX_HETZNER_IDLE_SECONDS
+  block Queue DEVBOX_MAX_QUEUE_WAIT DEVBOX_QUEUE_FULL_ACTION
+} >"$tmp"
+chmod 0600 "$tmp"
+
+# The client's own loader reads the new file, and every value must come back
+# as written. The expected pairs cross on a NUL file, never an argument.
+for key in "${!NEW[@]}"; do printf '%s\0%s\0' "$key" "${NEW[$key]}"; done >"$STATE/new"
+(
+  devbox_env_load "$tmp" || exit 2
+  while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
+    [ "${!_k-}" = "$_v" ] || { echo "infra/devbox-env: $_k does not read back as written" >&2; exit 2; }
+  done <"$STATE/new"
+) || die 2 "the client's loader refused the new file (the reason is above), so $file is unchanged"
+
+mv -f "$tmp" "$file"
+echo "wrote $file, mode 0600"
+echo "set: DEVBOX_TARGETS$(for name in "${INFRA_SELECTED[@]}"; do printf ' DEVBOX_TARGET_%s DEVBOX_TARGET_%s_HOSTKEY' "${name^^}" "${name^^}"; done) DEVBOX_GATE_PASSWORD${rent_arg:+ DEVBOX_RENT}"
+[ "${#kept[@]}" -eq 0 ] || echo "kept: ${kept[*]}"
+for d in ${dropped[@]+"${dropped[@]}"}; do
+  echo "dropped: $d"
+done

@@ -1,0 +1,127 @@
+#!/bin/bash
+# Prepare a deploy workflow run: choose the targets, and write the deploy key, an
+# ssh config and a known_hosts that let infra/deploy reach each one as root.
+#
+# usage: infra/ci-ssh <ssh dir> <all | target,target...>  <base64 deploy key on stdin>
+#
+# Run by the deploy workflow of a deployment directory
+# (infra/template/.github/workflows/deploy.yml), with $HOME/.ssh as the
+# directory and DEVBOX_DEPLOY_DIR set, on a runner that holds no ssh state. It
+# writes, at mode 0600:
+#
+#   <dir>/devbox_deploy_key  the deploy private key, decoded from stdin
+#   <dir>/known_hosts        `devbox-<name> ssh-ed25519 <key>` per target, from
+#                            DEVBOX_HOST_KEY in targets/<name>.env
+#   <dir>/config             a Host block per target: the host part of
+#                            DEVBOX_DEPLOY_HOST, at DEVBOX_CI_ADDRESS, as root,
+#                            with that key and StrictHostKeyChecking yes
+#
+# and prints two lines for $GITHUB_OUTPUT: `targets=<names>` and
+# `vpn=true|false`. The workflow joins a VPN only for a target whose
+# CI address is in a private or a CGNAT range, which a GitHub runner reaches
+# only through a VPN.
+#
+# A target whose DEVBOX_HOST_KEY is empty is refused by name, never skipped. With
+# no recorded key, the runner would have to trust whatever answered the address
+# on first use, and send it the gate password: the man in the middle the pin
+# exists to stop.
+#
+# The key comes on stdin, never as an argument (AGENTS.md, "Secrets never travel
+# in an argv"). This program refuses a directory that already holds a config or
+# a known_hosts, so it never overwrites an operator's own ssh files.
+#
+# Exit: 0 written, 2 a refusal before anything was written.
+set -euo pipefail
+
+ROOT="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+die() { local rc="$1"; shift; echo "infra/ci-ssh: $*" >&2; exit "$rc"; }
+
+[ "$#" -eq 2 ] || die 2 "usage: infra/ci-ssh <ssh dir> <all | target,target...>, with the base64 deploy key on stdin"
+dir="$1"
+list="$2"
+
+# shellcheck source=client/libexec/devbox-config
+source "$ROOT/client/libexec/devbox-config"
+# shellcheck source=infra/read.sh
+source "$ROOT/infra/read.sh"
+infra_deploy_dir
+
+# A CGNAT address (100.64.0.0/10) or a
+# private LAN one (RFC 1918) is reached from a GitHub runner only through a
+# VPN.
+needs_vpn() {
+  local a b
+  IFS=. read -r a b _ <<<"$1"
+  [ "$a" = 10 ] && return 0
+  [ "$a" = 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 0
+  [ "$a" = 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 0
+  [ "$a" = 192 ] && [ "$b" = 168 ] && return 0
+  return 1
+}
+
+infra_targets_select "$list"
+config=""
+known=""
+vpn=false
+for name in "${INFRA_SELECTED[@]}"; do
+  infra_target_read "$name"
+  [ -n "$TARGET_HOST_KEY" ] \
+    || die 2 "refusing the target $name: $TARGET_FILE records no DEVBOX_HOST_KEY, so this runner could only trust whatever answers its address. Record the two lines ./deploy $name prints, or deploy the other targets by name."
+  [ -n "$TARGET_CI_ADDRESS" ] \
+    || die 2 "refusing the target $name: $TARGET_FILE sets no DEVBOX_CI_ADDRESS, the address this runner reaches it at"
+  infra_deploy_host_check
+  ! needs_vpn "$TARGET_CI_ADDRESS" || vpn=true
+  # ssh matches a Host pattern against the name it was given, without the user.
+  # HostKeyAlias makes known_hosts name the target, so the entry holds whatever
+  # address and port the runner dials, and HostKeyAlgorithms keeps ssh to the
+  # one key type the entry records.
+  config+="Host ${TARGET_DEPLOY_HOST#*@}
+  HostName $TARGET_CI_ADDRESS
+  User root
+  IdentityFile $dir/devbox_deploy_key
+  IdentitiesOnly yes
+  HostKeyAlias devbox-$name
+  HostKeyAlgorithms ssh-ed25519
+  UserKnownHostsFile $dir/known_hosts
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+"
+  known+="devbox-$name $TARGET_HOST_KEY
+"
+done
+
+case "$dir" in
+  /*) ;;
+  *) die 2 "the ssh directory is an absolute path, because the config names files in it" ;;
+esac
+case "$dir" in
+  *[!A-Za-z0-9._/-]*) die 2 "the ssh directory '$dir' holds a character an ssh config line cannot carry unquoted" ;;
+esac
+for f in config known_hosts devbox_deploy_key; do
+  [ ! -e "$dir/$f" ] || die 2 "$dir/$f exists, and this program never overwrites an ssh file"
+done
+
+# The value is read into a variable by a builtin and decoded through a pipe,
+# never an argument. A missing secret reaches the runner as an empty string, and
+# ssh would only say "Permission denied (publickey)" about it.
+# read returns 1 at the end of input, which is how a key with no NUL ends.
+IFS= read -r -d '' key_b64 || true
+key_b64="${key_b64//[[:space:]]/}"
+[ -n "$key_b64" ] || die 2 "the repository secret DEVBOX_DEPLOY_SSH_KEY reached this step empty. Run ./deploy secrets."
+umask 077
+mkdir -p "$dir"
+# base64's own error is dropped: the refusal names the cause.
+printf '%s' "$key_b64" | base64 -d >"$dir/devbox_deploy_key" 2>/dev/null \
+  || { rm -f "$dir/devbox_deploy_key"; die 2 "DEVBOX_DEPLOY_SSH_KEY is not base64. It is the deploy private key, as base64 -w0 prints it."; }
+first=""
+# An empty file makes read return 1, and the check below refuses it.
+IFS= read -r first <"$dir/devbox_deploy_key" || true
+if [ "$first" != "-----BEGIN OPENSSH PRIVATE KEY-----" ]; then # publish-audit: allow (the header the check compares, not a key)
+  rm -f "$dir/devbox_deploy_key"
+  die 2 "DEVBOX_DEPLOY_SSH_KEY does not decode to an OpenSSH private key"
+fi
+printf '%s' "$config" >"$dir/config"
+printf '%s' "$known" >"$dir/known_hosts"
+
+echo "targets=${INFRA_SELECTED[*]}"
+echo "vpn=$vpn"

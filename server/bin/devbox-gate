@@ -1,0 +1,217 @@
+#!/bin/bash
+# The gate account's dispatcher: the sshd ForceCommand of devbox-gate, and its
+# login shell. Runs on the devbox host as the unprivileged user devbox-gate.
+#
+# A client used to log in as root with its own key and send a command STRING,
+# which the host's root shell parsed. server/install.sh records what that cost:
+# a `$(cat ...)` that the REMOTE shell expanded put a password into a
+# `docker exec` argv. The gate password replaces that key, and it can do one
+# thing: send a devbox gate verb.
+#
+# So this program reads $SSH_ORIGINAL_COMMAND, splits it into words with
+# `read -ra`, and never with eval or `bash -c`. It accepts one verb from a fixed
+# list, checks every word against the guards in lib/devbox-lib.sh, and then runs
+#
+#   sudo -n /usr/local/libexec/devbox/gate-root <verb> <words>
+#
+# with exec, so stdin, stdout, stderr and the exit code pass through. gate-root
+# runs as root and checks every word again, because it must not trust its
+# caller. /etc/sudoers.d/devbox-gate allows that one program and nothing else.
+#
+# It is also the account's LOGIN SHELL, and the order matters. sshd runs a
+# ForceCommand through the user's shell as `<shell> -c <command>`, so a shell of
+# /usr/sbin/nologin refuses every forced command before it starts. A shell of
+# /bin/bash would give the gate password an interactive shell on any console
+# login. This program as the shell does neither: from sshd it reads
+# $SSH_ORIGINAL_COMMAND whatever its own arguments say, and from a console there
+# is no such variable, so it refuses.
+set -euo pipefail
+
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DEVBOX_LIB=""
+for _c in "$_here/../../lib/devbox-lib.sh" /usr/local/lib/devbox/devbox-lib.sh; do
+  [ -r "$_c" ] && { DEVBOX_LIB="$_c"; break; }
+done
+[ -n "$DEVBOX_LIB" ] || { echo "devbox-gate: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$DEVBOX_LIB"
+# shellcheck disable=SC2034  # read by the guards in the sourced library, never here
+DEVBOX_GUARD_WHO="devbox-gate"
+
+GATE_ROOT=/usr/local/libexec/devbox/gate-root
+ORIGIN="the ssh command"
+
+refuse() { echo "devbox-gate: $*" >&2; exit 2; }
+
+cmd="${SSH_ORIGINAL_COMMAND-}"
+[ -n "$cmd" ] || refuse "this account runs devbox gate verbs only, and no command was sent"
+# `read` reads ONE line. A command with a newline in it would be cut at that
+# line and the rest dropped in silence, so it is refused whole. A tab or a
+# carriage return is refused for the same reason: no word a client sends holds
+# one, and a word split on a character the client did not mean is a shifted
+# argument.
+case "$cmd" in
+  *$'\n'*|*$'\r'*|*$'\t'*) refuse "refusing a command that holds a newline, a carriage return or a tab" ;;
+esac
+words=()
+read -r -a words <<<"$cmd"
+[ "${#words[@]}" -gt 0 ] || refuse "this account runs devbox gate verbs only, and the command was empty"
+verb="${words[0]}"
+args=("${words[@]:1}")
+
+# The number of words a verb takes, exactly. A word too many is refused rather
+# than ignored: a client that sends one is not the client this host speaks to.
+nargs() {
+  [ "${#args[@]}" -eq "$1" ] || refuse "$verb takes $1 word(s), and ${#args[@]} were sent"
+}
+slug()    { require_safe_name "slug" "$1" "$ORIGIN"; }
+project() { require_safe_name "project" "$1" "$ORIGIN"; }
+
+# The rsync server side. A client runs
+#   rsync ... devbox-gate@<host>:sync/<slug>/<project>/
+# and sshd hands this program `rsync --server <options> . sync/<slug>/<project>/`.
+# Accepted only for that destination, or for the git common dir beside it, and
+# only for a push: `--sender` would make this a read, and the gate reads no file.
+# Each option is one rsync word made of the characters rsync's own option
+# syntax uses, and gate-root checks them again before the receiver starts in
+# the workspace container.
+rsync_server() {
+  local i=1 w dest rest
+  local -a opts=()
+  [ "${words[1]:-}" = "--server" ] || refuse "rsync is accepted only as 'rsync --server', the shape an rsync client sends"
+  for ((i = 2; i < ${#words[@]}; i++)); do
+    w="${words[$i]}"
+    [ "$w" = "." ] && break
+    case "$w" in
+      --sender) refuse "rsync may only write to a workspace, never read from this host" ;;
+      -[A-Za-z0-9.]*|--[a-z]*) ;;
+      *) refuse "refusing the rsync option '$w'" ;;
+    esac
+    case "$w" in
+      *[!A-Za-z0-9.=,_-]*) refuse "refusing the rsync option '$w'" ;;
+    esac
+    opts+=("$w")
+  done
+  [ "${words[$i]:-}" = "." ] || refuse "rsync sent no '.' before its destination"
+  [ "$((i + 2))" -eq "${#words[@]}" ] || refuse "rsync must name exactly one destination"
+  dest="${words[$((i + 1))]}"
+  case "$dest" in
+    sync/*/*/) ;;
+    *) refuse "refusing the rsync destination '$dest': write sync/<slug>/<project>/" ;;
+  esac
+  rest="${dest#sync/}"
+  local s="${rest%%/*}"
+  rest="${rest#*/}"
+  local p="${rest%%/*}"
+  rest="${rest#*/}"
+  case "$rest" in
+    "") sub=root ;;
+    .git-common/) sub=git-common ;;
+    *) refuse "refusing the rsync destination '$dest': write sync/<slug>/<project>/ or sync/<slug>/<project>/.git-common/" ;;
+  esac
+  slug "$s"
+  project "$p"
+  exec sudo -n "$GATE_ROOT" sync "$s" "$p" "$sub" "${opts[@]}"
+}
+
+case "$verb" in
+  rsync)
+    rsync_server ;;
+  version|memory-cap|doctor|pool-status)
+    nargs 0 ;;
+  check-requires)
+    [ "${#args[@]}" -gt 0 ] || refuse "check-requires takes one token or more"
+    for a in "${args[@]}"; do require_safe_token "a DEVBOX_REQUIRES token" "$a" "$ORIGIN"; done ;;
+  queue-estimate|probe)
+    nargs 2
+    require_uint "want" "${args[0]}" "$ORIGIN"
+    require_uint "min" "${args[1]}" "$ORIGIN" ;;
+  ensure-workspace)
+    nargs 2
+    slug "${args[0]}"
+    require_safe_name "machine id" "${args[1]}" "$ORIGIN" ;;
+  # seed <slug> <machine-id> <project>: copy a warm idle workspace of the same
+  # owner and project into a new one before its first sync (prep-throughput
+  # spec, section 3). The machine id gets the hex guard, as status and cancel
+  # give it, so a word that is not hex starts nothing as root.
+  seed)
+    nargs 3
+    slug "${args[0]}"
+    require_machine_id "${args[1]}" "$ORIGIN"
+    project "${args[2]}" ;;
+  # lock <wait> <lane-1 slug> [<lane-2 slug> ...]. The wait comes first, because
+  # the slugs are a list of one to four, one per lane of the worktree
+  # (DEVBOX_LANES), and gate-root tries them in that order.
+  lock)
+    case "${#args[@]}" in
+      2|3|4|5) ;;
+      *) refuse "lock takes a wait and 1 to 4 lane slugs, and ${#args[@]} words were sent" ;;
+    esac
+    require_uint "wait" "${args[0]}" "$ORIGIN"
+    for w in "${args[@]:1}"; do slug "$w"; done ;;
+  sync-finish)
+    [ "${#args[@]}" -eq 2 ] || [ "${#args[@]}" -eq 3 ] \
+      || refuse "sync-finish takes a slug, a project and an optional worktree, and ${#args[@]} words were sent"
+    slug "${args[0]}"
+    project "${args[1]}"
+    [ "${#args[@]}" -eq 2 ] || require_safe_name "worktree" "${args[2]}" "$ORIGIN" ;;
+  setup)
+    nargs 2
+    slug "${args[0]}"
+    project "${args[1]}" ;;
+  # ledger <slug> <project>: the one read the gate account offers, of the
+  # workspace's ledger of finished steps and test files (resumable gates spec,
+  # section 6). The project word becomes part of a path in the workspace, so it
+  # gets the guard that refuses `..` and a leading dash, as setup's does.
+  ledger)
+    nargs 2
+    slug "${args[0]}"
+    project "${args[1]}" ;;
+  # run <slug> <project> <want> <min> <max-wait> <gate-max-seconds> <mode>
+  #     <history-slug> <run-id>. The lane's slug names the container. The
+  # history slug, lane 1's, names the durations the pool records, so every lane
+  # of a worktree feeds one queue estimate. The run id goes into the ticket, and
+  # `devbox status` joins one run's tickets on several targets by it.
+  run)
+    nargs 9
+    slug "${args[0]}"
+    project "${args[1]}"
+    require_uint "want" "${args[2]}" "$ORIGIN"
+    require_uint "min" "${args[3]}" "$ORIGIN"
+    require_uint "max wait" "${args[4]}" "$ORIGIN"
+    require_gate_max_seconds "${args[5]}" "$ORIGIN"
+    case "${args[6]}" in
+      verify|command) ;;
+      *) refuse "refusing the run mode '${args[6]}': write verify or command" ;;
+    esac
+    require_safe_name "history slug" "${args[7]}" "$ORIGIN"
+    require_run_id "${args[8]}" "$ORIGIN" ;;
+  oom-count)
+    nargs 1
+    slug "${args[0]}" ;;
+  # cancel <lane-1 slug> <machine-id> <run-id>: a newer `devbox verify` of one
+  # checkout stops the older one's gate here, even when the older client is
+  # gone and only its gate still runs. gate-root stops the grant only when all
+  # three words match it.
+  cancel)
+    nargs 3
+    slug "${args[0]}"
+    require_machine_id "${args[1]}" "$ORIGIN"
+    require_run_id "${args[2]}" "$ORIGIN" ;;
+  # The status view (status spec 5.3). Its one word is the caller's machine id,
+  # which the runner compares with each workspace's devbox.machine label.
+  status)
+    nargs 1
+    require_machine_id "${args[0]}" "$ORIGIN" ;;
+  gc)
+    # gc [--dry-run] <machine-id> <slug>...
+    a=("${args[@]}")
+    if [ "${a[0]:-}" = "--dry-run" ]; then a=("${a[@]:1}"); fi
+    [ "${#a[@]}" -ge 2 ] || refuse "gc takes a machine id and one slug or more: an empty keep-list would delete every workspace"
+    require_safe_name "machine id" "${a[0]}" "$ORIGIN"
+    for w in "${a[@]:1}"; do slug "$w"; done ;;
+  *)
+    refuse "unknown verb '$verb'. This account runs devbox gate verbs only: a client older than protocol $DEVBOX_PROTOCOL_VERSION sends raw commands, so update the devbox client" ;;
+esac
+
+exec sudo -n "$GATE_ROOT" "$verb" "${args[@]}"

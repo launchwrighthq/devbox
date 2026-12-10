@@ -1,0 +1,4 @@
+# The pin, read back. `promtool --version` prints "promtool, version <release>
+# (branch: HEAD, ...)", MEASURED from a release tarball, so the
+# pin is a substring of the banner. A bare `promtool` would pass on any release.
+promtool=${DEVBOX_PROMTOOL_VERSION}

@@ -1,0 +1,657 @@
+#!/bin/bash
+# The root half of the gate account. Installed to
+# /usr/local/libexec/devbox/gate-root, and run ONLY through
+#
+#   sudo -n /usr/local/libexec/devbox/gate-root <verb> <words>
+#
+# from server/bin/devbox-gate, the sshd ForceCommand of the devbox-gate user.
+# /etc/sudoers.d/devbox-gate allows that user this one program and nothing else.
+#
+# Each verb is exactly what a client used to send as a raw command string to a
+# root shell over ssh, one verb per remote action in devbox-verify, devbox-sync,
+# devbox-gc and devbox-doctor. Each one now runs here from fixed text, with the
+# client's words as arguments and never as code. server/install.sh records what
+# the string form cost: a `$(cat ...)` that the REMOTE shell expanded put a
+# password into a `docker exec` argv.
+#
+# Every word is checked AGAIN here, with the same guards devbox-gate applied,
+# from the same lib/devbox-lib.sh. This program runs as root and must not trust
+# its caller: a dispatcher that drifted, or a sudoers line edited by hand to
+# allow another caller, must not turn a bad word into a root action.
+#
+# Secrets cross on stdin only: the DSN and the forwarded env values arrive as a
+# header on the `run` verb's stdin, after its `go` line, and devbox-pool reads
+# them there. Nothing secret is ever an argument here.
+set -euo pipefail
+
+# Depth 2 from the repository root, like every other executable, so it resolves
+# the library with the same snippet. Installed, it sits at depth 3 under
+# /usr/local, and the second candidate is the one that answers.
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DEVBOX_LIB=""
+for _c in "$_here/../../lib/devbox-lib.sh" /usr/local/lib/devbox/devbox-lib.sh; do
+  [ -r "$_c" ] && { DEVBOX_LIB="$_c"; break; }
+done
+[ -n "$DEVBOX_LIB" ] || { echo "gate-root: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$DEVBOX_LIB"
+# shellcheck disable=SC2034  # read by the guards in the sourced library, never here
+DEVBOX_GUARD_WHO="gate-root"
+
+ORIGIN="devbox-gate"
+# Where the lock files and the env file live. tests/test-gate-dispatch.sh points
+# it at a temporary directory, because a test runs as a user who cannot write
+# /run. The gate account cannot set it: sudo resets the environment, and
+# /etc/sudoers.d/devbox-gate keeps no variable.
+RUN_DIR="${DEVBOX_GATE_RUN_DIR:-/run}"
+# The files the doctor verb reads, settable for the same reason: the test points
+# them at fixtures. devbox-pool keeps its config path a literal, because a
+# settable path to a file that is sourced is a way to run code. Here only a
+# caller who is root already can set it: sudo resets the environment, and
+# /etc/sudoers.d/devbox-gate keeps no variable. The config is sourced only in a
+# subshell that prints one key back, so nothing else it assigns reaches this
+# program.
+CONFIG="${DEVBOX_GATE_CONFIG:-/etc/devbox/config}"
+PROC_SWAPS="${DEVBOX_GATE_PROC_SWAPS:-/proc/swaps}"
+refuse() { echo "gate-root: $*" >&2; exit 2; }
+
+# A rented Hetzner server deletes itself when no gate has used it for its idle
+# time. Its runtime decides "no gate" by taking activity.lock
+# exclusively, so every verb holds a shared lock on it, and every process the verb
+# execs keeps that lock open. The `lock` verb, which a run holds from its start to
+# its end, therefore keeps the server alive for the whole run, and each verb also
+# starts the idle clock again, so the gap between two verbs is never read as idle.
+# A deployed host carries neither file, and nothing changes there. Exit 75 means
+# the server is being deleted: the client then creates another.
+# tests/test-gate-dispatch.sh points both paths at a temporary directory; the gate
+# account cannot set them, for the reason RUN_DIR gives.
+RENTED_IDLE="${DEVBOX_GATE_RENTED_IDLE:-/usr/local/libexec/devbox/devbox-rented-idle}"
+RENTED_DIR="${DEVBOX_GATE_RENTED_DIR:-/var/lib/devbox-rented}"
+# The status verb skips all of it (status spec 3: status changes nothing on a
+# target). rented_enter rewrites idle-since, so a `devbox status --watch` left
+# open sent a verb every 3 seconds, the clock never aged, and the server never
+# deleted itself and billed until the watch closed. The shared lock alone would
+# do the same: a watcher pass that finds the lock held touches the clock too.
+if [ "${1:-}" != "status" ] && [ -r "$RENTED_IDLE" ] && [ -d "$RENTED_DIR" ]; then
+  # shellcheck source=server/bin/devbox-rented-idle
+  source "$RENTED_IDLE"
+  # shellcheck disable=SC2034  # read by rented_enter in the sourced file
+  RENTED_STATE="$RENTED_DIR"
+  # shellcheck disable=SC2034  # read by rented_enter in the sourced file
+  RENTED_WHAT="rented Hetzner server"
+  exec 7>>"$RENTED_DIR/activity.lock"
+  rented_enter 7 || exit 75
+fi
+
+nargs() { [ "$1" -eq "$2" ] || refuse "$3 takes $2 word(s), and $1 were given"; }
+slug()    { require_safe_name "slug" "$1" "$ORIGIN"; }
+project() { require_safe_name "project" "$1" "$ORIGIN"; }
+
+# The pid of the sshd session process that started this verb, or nothing.
+#
+# devbox-pool run stops its gate when the ssh session that started it is gone,
+# and it learns that from its own PARENT: a parent whose start time changed has
+# exited (a pytest run once stayed silent for hours after its client was gone).
+# Over the gate account the parent of devbox-pool is this program, and above it
+# is sudo. Neither one exits when the client disconnects, so that test would
+# never fire. devbox-pool watches the sshd session process instead when
+# DEVBOX_POOL_WATCH_PID names it.
+#
+# The walk goes up past every sudo, because sudo forks on one host and execs on
+# another, depending on its PAM session and logging settings. A fixed "parent
+# of the parent" named the sshd listener when sudo exec'ed, and the listener
+# never exits. A pid is accepted only when its command is sshd (OpenSSH before
+# 9.8) or sshd-session (9.8 and later). Anything else answers nothing, and the
+# caller says so on stderr rather than watch the wrong process.
+session_pid() {
+  local p="$PPID" comm i
+  for ((i = 0; i < 8; i++)); do
+    is_uint "$p" || return 1
+    [ "$p" -gt 1 ] || return 1
+    comm="$(ps -o comm= -p "$p" 2>/dev/null)" || return 1
+    comm="${comm//[[:space:]]/}"
+    case "$comm" in
+      sudo) p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" || return 1 ;;
+      sshd|sshd-session) printf '%s' "$p"; return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+# A rsync option word from devbox-gate, checked on the same rule.
+rsync_opt() {
+  case "$1" in
+    --sender) refuse "rsync may only write to a workspace" ;;
+    -[A-Za-z0-9.]*|--[a-z]*) ;;
+    *) refuse "refusing the rsync option '$1'" ;;
+  esac
+  case "$1" in
+    *[!A-Za-z0-9.=,_-]*) refuse "refusing the rsync option '$1'" ;;
+  esac
+}
+
+# One key of the host's config, or nothing when the file does not set it. The
+# key is unset first, so the answer describes the file and never this
+# program's environment.
+config_key() {
+  (
+    unset "$1"
+    if [ -r "$CONFIG" ]; then
+      # `.` answers with the status of the file's LAST line, and a false last
+      # line still leaves every key above it set. devbox-pool reports a file
+      # that does not source; the doctor verb prints its own lines only, so the
+      # file's output and its error go nowhere.
+      # shellcheck source=/dev/null
+      . "$CONFIG" >/dev/null 2>&1 || true
+    fi
+    printf '%s' "${!1-}"
+  )
+}
+
+# `<name> ok`, or `<name> skipped <reason>`, for a limit the pool or the runner
+# writes into a workspace's cgroup v2 files (late-binding queue spec, sections
+# 6.3 and 7.3). The controller must be enabled for child cgroups at the root,
+# or a container's cgroup has no such file to write. $3 names the config key
+# that turns the limit off with 0, or is empty when no key does.
+doctor_cgroup() {
+  local name="$1" ctl="$2" key="$3" root="${DEVBOX_CGROUP_ROOT:-/sys/fs/cgroup}" ctls=""
+  if [ -n "$key" ] && [ "$(config_key "$key")" = 0 ]; then
+    echo "$name skipped $key=0 in $CONFIG"
+    return 0
+  fi
+  if [ ! -r "$root/cgroup.controllers" ]; then
+    echo "$name skipped no cgroup v2 at $root"
+    return 0
+  fi
+  [ ! -r "$root/cgroup.subtree_control" ] || ctls="$(cat "$root/cgroup.subtree_control")"
+  case " $ctls " in
+    *" $ctl "*) ;;
+    *) echo "$name skipped the $ctl controller is not enabled for child cgroups in $root/cgroup.subtree_control"
+       return 0 ;;
+  esac
+  if [ ! -w "$root" ]; then
+    echo "$name skipped $root is not writable"
+    return 0
+  fi
+  echo "$name ok"
+}
+
+# `swap ok <total bytes>`, or `swap skipped <reason>` (spec section 7.2).
+# DEVBOX_SWAP_SIZE=0 is the operator's choice to add none, and it reads as
+# skipped even on a host with swap of its own, so the row says what was chosen.
+# The sizes in /proc/swaps are KiB. printf "%.0f" prints the sum in bytes as
+# one whole number, whatever width the host's awk gives %d.
+# server/install.sh reads a size made only of zeros and a unit letter, such as
+# 0g, as "no swap", the same as 0. Compared with `= 0` alone, such a host was
+# reported as having no active swap, which names a fault where the operator
+# made a choice.
+doctor_swap() {
+  local total size
+  size="$(config_key DEVBOX_SWAP_SIZE)"
+  if [[ "$size" =~ ^0+[kKmMgG]?$ ]]; then
+    echo "swap skipped DEVBOX_SWAP_SIZE=$size in $CONFIG"
+    return 0
+  fi
+  if [ ! -r "$PROC_SWAPS" ]; then
+    echo "swap skipped $PROC_SWAPS is not readable"
+    return 0
+  fi
+  total="$(awk 'NR > 1 && $3 ~ /^[0-9]+$/ { s += $3 } END { printf "%.0f", s * 1024 }' "$PROC_SWAPS")"
+  if [ "$total" -gt 0 ]; then
+    echo "swap ok $total"
+  else
+    echo "swap skipped no active swap in $PROC_SWAPS"
+  fi
+}
+
+# `admission ok pressure: <readings>`, or `admission skipped <reason>` when the
+# pool admits on tokens, or `admission failed <reason>` when the pool refuses its
+# own config (prep-throughput spec, section 4.1). The pool reads the rule, the
+# limits and the pressure files itself, so the line and the admission come from
+# one reader: a second copy of the defaults here is where the two would drift.
+# A host with no pressure readings admits on tokens, and the line says
+# skipped, never ok.
+doctor_admission() {
+  local out="" rc=0 line
+  if ! command -v devbox-pool >/dev/null 2>&1; then
+    echo "admission skipped devbox-pool is not on PATH"
+    return 0
+  fi
+  out="$(devbox-pool admission 2>&1 </dev/null)" || rc=$?
+  # One printable line, because the client prints it on a terminal.
+  if [ "$rc" -eq 0 ] && line="$(grep -m1 -E '^(ok|skipped) ' <<<"$out")"; then
+    echo "admission ${line//[^[:print:]]/}"
+  else
+    line="$(head -n1 <<<"$out")"
+    echo "admission failed devbox-pool admission exited $rc: ${line//[^[:print:]]/}"
+  fi
+}
+
+# The entry each workspace verb runs in the workspace's bash. Fixed strings: the
+# hooks and the command arrive on stdin, and only the workspace bash reads them.
+# shellcheck disable=SC2016  # expanded by the workspace bash, never here
+SETUP_ENTRY='eval "$(cat)" && devbox_environment && devbox_setup'
+# shellcheck disable=SC2016  # expanded by the workspace bash, never here
+VERIFY_ENTRY='eval "$(cat)" && devbox_environment && devbox_verify'
+# shellcheck disable=SC2016  # expanded by the workspace bash, never here
+COMMAND_ENTRY='eval "$(cat)"'
+
+# The ledger verb's reader, run by bash -c in the workspace as dev, with the
+# path, the slug and the project as $1 to $3. The words reach it as arguments
+# and never as text in the script, so a project name is never code.
+#
+# It opens the file ONCE, on fd 3, and measures and reads that one open file.
+# A check by path and then a read by path is a race: code in the workspace can
+# swap the ledger for a larger file, or for a link to one, between the two.
+# head -c then prints at most the size it measured, so a file that grows after
+# the check cannot push past the cap either.
+#
+# The cap is 4 MiB. The client keeps the fetched ledger in a file on the laptop
+# and parses it with awk, and an unbounded read would let a runaway writer in
+# the workspace fill the laptop's disk through one fetch.
+#
+# A FIFO or a device is never read. A read of /dev/zero, linked in by workspace
+# code, has no end, and stat calls its size 0. `-f` on the path answers such a
+# file as no ledger, exit 1, and `-f` on the open fd refuses one swapped in
+# after that test, exit 2. A FIFO swapped in between the two still holds the
+# open until a writer comes: that stalls one dev process in the workspace and
+# this verb, and reads nothing.
+#
+# The open's own bash error is sent to /dev/null because the line after it says
+# the same thing in the one-line form the client reads, and two lines for one
+# failure is not that form.
+# shellcheck disable=SC2016  # expanded by the workspace bash, never here
+LEDGER_READ='
+if [ ! -f "$1" ]; then
+  echo "gate-root: no ledger for project $3 in workspace ws-$2" >&2
+  exit 1
+fi
+{ exec 3<"$1"; } 2>/dev/null \
+  || { echo "gate-root: refusing the ledger of project $3 in workspace ws-$2: dev cannot read it" >&2; exit 2; }
+[ -f /proc/self/fd/3 ] \
+  || { echo "gate-root: refusing the ledger of project $3 in workspace ws-$2: it is not a regular file" >&2; exit 2; }
+size="$(stat -L -c %s /proc/self/fd/3)" \
+  || { echo "gate-root: refusing the ledger of project $3 in workspace ws-$2: its size cannot be read" >&2; exit 2; }
+if [ "$size" -gt 4194304 ]; then
+  echo "gate-root: refusing the ledger of project $3 in workspace ws-$2: $size bytes, over the 4194304-byte cap" >&2
+  exit 2
+fi
+exec head -c "$size" <&3
+'
+
+verb="${1:-}"
+[ "$#" -gt 0 ] && shift
+case "$verb" in
+  version)
+    nargs "$#" 0 "$verb"
+    exec devbox-runner version ;;
+
+  check-requires)
+    [ "$#" -gt 0 ] || refuse "check-requires takes one token or more"
+    for t in "$@"; do require_safe_token "a DEVBOX_REQUIRES token" "$t" "$ORIGIN"; done
+    exec devbox-runner check-requires "$@" ;;
+
+  queue-estimate)
+    nargs "$#" 2 "$verb"
+    require_uint "want" "$1" "$ORIGIN"
+    require_uint "min" "$2" "$ORIGIN"
+    exec devbox-pool queue-estimate "$1" "$2" ;;
+
+  # One line that answers what a client asked in three calls, the
+  # handshake, the queue estimate and the watchdog's health. A client sends this
+  # verb to every deployed target before it chooses one, so each answer costs a
+  # target one round trip. devbox_probe_line in the library owns the format.
+  #
+  # Each call has a 10-second limit. The pool's estimate takes the pool lock, and
+  # a client that waits on one hung target while it probes the others waits for
+  # all of them. A call that runs out answers nothing, which the line reports as
+  # a field the host could not read.
+  #
+  # The health file is the watchdog's. A host with no watchdog has no
+  # file, and the line says `missing`, which a client reads as not healthy.
+  probe)
+    nargs "$#" 2 "$verb"
+    require_uint "want" "$1" "$ORIGIN"
+    require_uint "min" "$2" "$ORIGIN"
+    p_version="$(timeout 10 devbox-runner version 2>/dev/null)" || p_version=""
+    p_estimate="$(timeout 10 devbox-pool queue-estimate "$1" "$2" 2>/dev/null)" || p_estimate=""
+    p_health=""
+    if [ -r "$RUN_DIR/devbox/health" ]; then
+      IFS= read -r p_health <"$RUN_DIR/devbox/health" || true
+    fi
+    devbox_probe_line "$p_version" "$p_estimate" "$p_health" "$(date +%s)"
+    # The admission record, the estimate's second line, follows the probe line
+    # only when it parses: every 3.x client reads the first line alone, and a
+    # client that reads the second takes what this host judged by.
+    p_admission="$(sed -n 2p <<<"$p_estimate")"
+    if devbox_admission_parse "$p_admission"; then printf '%s\n' "$p_admission"; fi ;;
+
+  ensure-workspace)
+    nargs "$#" 2 "$verb"
+    slug "$1"
+    require_safe_name "machine id" "$2" "$ORIGIN"
+    exec devbox-runner ensure-workspace "$1" "$2" ;;
+
+  # seed <slug> <machine-id> <project> (prep-throughput spec, section 3): the
+  # runner copies a warm idle workspace of the same owner and project into
+  # this one, and answers one line, `seed warm`, `seed copied ...` or `seed
+  # cold <reason>`. The client sends it after ensure-workspace and before the
+  # sync, and reads every outcome as "prepare as before".
+  seed)
+    nargs "$#" 3 "$verb"
+    slug "$1"
+    require_machine_id "$2" "$ORIGIN"
+    project "$3"
+    exec devbox-runner seed "$1" "$2" "$3" ;;
+
+  # The per-worktree lock. devbox-verify's comment above its own call records why
+  # it exists: two runs from one checkout mutated one tree, and `npm ci` in the
+  # second removed the first one's node_modules mid-gate. The client holds stdin
+  # open for as long as it wants the lock; EOF ends `cat`, this process exits,
+  # and the kernel drops the flock with it.
+  #
+  # One lock per LANE: `lock <wait> <slug1> [<slug2> ...]`, lane 1 first. One
+  # lock per worktree admitted one run: MEASURED, several runs of one worktree
+  # started at once, and all but one waited on this flock for tens of minutes
+  # while the host ran at about a third of its CPU. Each lane is its own
+  # workspace, so two lanes never share a tree. Every lane is tried with
+  # `flock -n` in order, so lane 1, the warm one, wins whenever it is free, and a
+  # busy round sleeps one second and tries again until the wait has passed. A
+  # wait of 0 is one round.
+  lock)
+    case "$#" in
+      2|3|4|5) ;;
+      *) refuse "lock takes a wait and 1 to 4 lane slugs, and $# were given" ;;
+    esac
+    require_uint "wait" "$1" "$ORIGIN"
+    lock_wait="$1"
+    shift
+    for s in "$@"; do slug "$s"; done
+    mkdir -p "$RUN_DIR/devbox-locks"
+    lock_start="$SECONDS"
+    # The wait reads no stdin, so a client that left this target's lane wait
+    # (another target granted first, and the client killed this join's ssh)
+    # told it nothing, and the loop polled on for up to DEVBOX_LOCK_WAIT. The
+    # sshd session process is gone at once, so each round asks whether it
+    # still runs with the start time it had. A verb started outside an sshd
+    # session, by an operator as root, has no session to watch.
+    lock_sess="" lock_sess_st=""
+    if lock_sess="$(session_pid)"; then
+      lock_sess_st="$(ps -o lstart= -p "$lock_sess" 2>/dev/null)" || lock_sess_st=""
+    fi
+    while :; do
+      for s in "$@"; do
+        exec {lock_fd}>"$RUN_DIR/devbox-locks/$s.lock"
+        if flock -n "$lock_fd"; then
+          echo "LOCKED $s"
+          cat >/dev/null
+          exit 0
+        fi
+        exec {lock_fd}>&-
+      done
+      [ "$((SECONDS - lock_start))" -lt "$lock_wait" ] \
+        || { echo "gate-root: no lane of $1 was free within ${lock_wait}s" >&2; exit 1; }
+      # A pid that is gone answers nothing, and ps then fails, which is the
+      # answer this test wants: the session is not the one that asked.
+      if [ -n "$lock_sess_st" ] \
+         && [ "$(ps -o lstart= -p "$lock_sess" 2>/dev/null || :)" != "$lock_sess_st" ]; then
+        echo "gate-root: the session that asked for a lane of $1 is gone, so its wait stops" >&2
+        exit 1
+      fi
+      sleep 1
+    done ;;
+
+  # The server side of `rsync ... devbox-gate@<host>:sync/<slug>/<project>/`.
+  # The receiver runs INSIDE the workspace container, through docker exec, and
+  # never as root on this host. Code in the workspace has container root
+  # (Dockerfile.base gives dev passwordless sudo), so it can plant any symlink
+  # in the volume. The first build ran rrsync here, as host root, locked to the
+  # volume's mount point. rrsync checks the destination's real path and only
+  # then starts rsync, and rsync follows a parent symlink when it writes
+  # its temp file and renames it. A loop that swapped <project> between a
+  # directory and a symlink to /root/.ssh would win that race, and the gate
+  # password would then write chosen files there with --delete, as host root.
+  # Inside the container a symlink resolves in the container's own mount
+  # namespace, so the worst it reaches is the container, which the gate design
+  # already names as the boundary. The image installs rsync for this reason.
+  #
+  # It runs as root in the container, as the host-side rsync did: a file that
+  # workspace code made as root must still be replaced or deleted. sync-finish
+  # then gives the tree to dev.
+  sync)
+    [ "$#" -ge 3 ] || refuse "sync takes a slug, a project, root or git-common, and the rsync options"
+    slug "$1"
+    project "$2"
+    case "$3" in
+      root) dest="/home/dev/$2/" ;;
+      git-common) dest="/home/dev/$2/.git-common/" ;;
+      *) refuse "refusing the sync target '$3': write root or git-common" ;;
+    esac
+    s="$1"
+    shift 3
+    for o in "$@"; do rsync_opt "$o"; done
+    exec docker exec -i -u root "ws-$s" rsync --server "$@" . "$dest" ;;
+
+  # chown first, as root in the workspace, because rsync ran as root and kept the
+  # laptop's uid on every file. Then the finish script runs as dev, inside the
+  # container, never as root on this host: it writes files in a directory that
+  # code in the workspace controls, and a root write on the host side of that
+  # volume follows any symlink that code planted.
+  sync-finish)
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || refuse "sync-finish takes a slug, a project and an optional worktree"
+    slug "$1"
+    project "$2"
+    [ "$#" -eq 2 ] || require_safe_name "worktree" "$3" "$ORIGIN"
+    docker exec "ws-$1" chown -R dev:dev "/home/dev/$2"
+    devbox_sync_finish_script | docker exec -i -u dev "ws-$1" bash -s -- "/home/dev/$2" "${3:-}" ;;
+
+  setup)
+    nargs "$#" 2 "$verb"
+    slug "$1"
+    project "$2"
+    exec docker exec -i -u dev -w "/home/dev/$2" "ws-$1" bash -lc "$SETUP_ENTRY" ;;
+
+  # The ledger of finished steps and test files, which the client fetches after
+  # a stop to resume the gate (resumable gates spec, section 6). Exit 0 with the
+  # file on stdout, 1 when there is none, 2 when it is refused.
+  #
+  # It is read INSIDE the container, as dev, for the reason sync-finish gives:
+  # code in the workspace has container root and can plant a symlink in the home
+  # volume, and a read as root on this host through the volume's mount point
+  # would follow a link to /etc/shadow and send that file to the client. In the
+  # container the link resolves in the container's own namespace, and dev reads
+  # only what dev may read there.
+  #
+  # bash -c and not bash -lc: a login shell runs the profile, and anything the
+  # profile prints would land on stdout in front of the ledger. No -i: the
+  # verb reads no stdin.
+  ledger)
+    nargs "$#" 2 "$verb"
+    slug "$1"
+    project "$2"
+    exec docker exec -u dev "ws-$1" bash -c "$LEDGER_READ" devbox-ledger \
+      "/home/dev/.devbox/ledger/$2.ledger" "$1" "$2" ;;
+
+  # ONE process holds the grant and runs the gate: devbox-pool run, which keys
+  # the grant to its own pid. It runs in hold mode (late-binding queue spec,
+  # section 4): the client joins the queue of every eligible target, and only
+  # one of them runs the gate. After the grant the pool prints `held` on stderr
+  # and waits for one line on stdin. `go` starts the gate, `abort` or the end
+  # of stdin releases the grant, and no line within DEVBOX_HOLD_PREP_SECONDS
+  # releases it with exit 80.
+  #
+  # The env header (a count, then that many NAME=value lines) follows `go` on
+  # stdin, so the pool reads it, and not this program: a run that is aborted
+  # never sends one, and a header read here would wait on a client that is
+  # still syncing. The pool writes it to a 0600 file in --env-header-dir, named
+  # devbox-env-<lane slug>-*.env so reconcile's check 4 finds one a killed
+  # run left, and names it with --env-file in the docker argv below. The rest
+  # of stdin is the gate's own and passes to the workspace bash untouched.
+  #
+  # Two slugs, because a lane is a workspace of its own: the container is the
+  # lane's, ws-<slug>, and the durations go to the history of lane 1, so the
+  # queue estimate of a worktree rests on every run of every lane.
+  run)
+    nargs "$#" 9 "$verb"
+    slug "$1"
+    project "$2"
+    require_uint "want" "$3" "$ORIGIN"
+    require_uint "min" "$4" "$ORIGIN"
+    require_uint "max wait" "$5" "$ORIGIN"
+    require_gate_max_seconds "$6" "$ORIGIN"
+    case "$7" in
+      verify) entry="$VERIFY_ENTRY" ;;
+      command) entry="$COMMAND_ENTRY" ;;
+      *) refuse "refusing the run mode '$7': write verify or command" ;;
+    esac
+    require_safe_name "history slug" "$8" "$ORIGIN"
+    require_run_id "$9" "$ORIGIN"
+    # The gate's wall-clock limit. The pool records it beside the grant, and the
+    # watchdog stops a gate that runs past it, counted from `go`.
+    pool_args=(--hold --env-header-dir "$RUN_DIR" --label "$8" --run-id "$9" --max-seconds "$6")
+    [ "$5" -eq 0 ] || pool_args+=(--max-wait "$5")
+    if sp="$(session_pid)"; then
+      export DEVBOX_POOL_WATCH_PID="$sp"
+    else
+      echo "gate-root: warning: no sshd session process above this run, so the gate is not stopped when the client disconnects. Reconcile's orphan rule still applies." >&2
+    fi
+    status=0
+    devbox-pool run "${pool_args[@]}" "$3" "$4" -- \
+      docker exec -i -u dev -w "/home/dev/$2" \
+        -e DEVBOX_TOKENS -e PYTEST_WORKERS "ws-$1" bash -lc "$entry" || status=$?
+    exit "$status" ;;
+
+  oom-count)
+    nargs "$#" 1 "$verb"
+    slug "$1"
+    exec devbox-runner oom-count "$1" ;;
+
+  # cancel <lane-1 slug> <machine-id> <run-id> (client-owns-the-gate spec,
+  # section 6.5). A consumer's wrapper cancelled an older gate with its own root
+  # ssh, and it printed that it could not name the checkout's workspace on
+  # every run and cancelled nothing, while both gates ran. This verb stops one
+  # grant through the watchdog's own path: `devbox-pool stop` checks the pid and
+  # its start time again under the pool lock, so a run that ended after the
+  # snapshot, or a reused pid, is never signalled.
+  #
+  # The grant must match all three words. The run id names one client run. The
+  # slug is the grant's label, lane 1's. The machine is the devbox.machine label
+  # of the lane's container, the owner that `status` and `gc` read. Whoever
+  # holds the gate password can send any words, so a gate of another laptop, or
+  # another run of this worktree, such as a `devbox run` in a second lane, is
+  # never stopped. Every mismatch answers the same line, so the answer tells a
+  # caller nothing about a gate it does not own.
+  #
+  # Exit 0 with one line when it stopped the run, 1 with one line when no such
+  # gate runs, 2 for a bad word, 3 when the pool could not answer.
+  #
+  # A queued ticket of that run id stays in the queue. Removing its file cancels
+  # nothing: the waiter writes a lost ticket again (devbox-pool's cmd_acquire),
+  # and `devbox-pool stop` signals a grant only. The waiter watches its sshd
+  # session while it queues, so the older client's end, by the newer gate's
+  # TERM or any other way, takes its tickets with its ssh sessions.
+  cancel)
+    nargs "$#" 3 "$verb"
+    slug "$1"
+    require_machine_id "$2" "$ORIGIN"
+    require_run_id "$3" "$ORIGIN"
+    c_none="gate-root: no running gate of run $3 and slug $1 belongs to this machine"
+    c_snap="$(timeout 10 devbox-pool snapshot)" \
+      || { echo "gate-root: the pool gave no snapshot, so run $3 was not cancelled" >&2; exit 3; }
+    c_pid="" c_st="" c_ctr="" c_queued=0
+    # grant <pid> <starttime> <tokens> <granted> <slug> <max> <median> <samples> <run-id> <container>
+    # ticket <position> <pid> <queued> <want> <min> <slug> <start> <run-id>
+    while read -r c_kind c1 c2 _ _ c5 c6 _ c8 c9 c10 _; do
+      if [ "$c_kind" = grant ] && [ "$c5" = "$1" ] && [ "$c9" = "$3" ]; then
+        c_pid="$c1" c_st="$c2" c_ctr="$c10"
+        break
+      fi
+      if [ "$c_kind" = ticket ] && [ "$c6" = "$1" ] && [ "$c8" = "$3" ]; then c_queued=1; fi
+    done <<<"$c_snap"
+    if [ -z "$c_pid" ]; then
+      if [ "$c_queued" = 1 ]; then
+        echo "gate-root: run $3 of slug $1 is queued and holds no grant; it leaves the queue when its client's ssh session ends"
+      else
+        echo "$c_none"
+      fi
+      exit 1
+    fi
+    # A grant whose meta file names no container runs in the workspace its
+    # label names, the rule devbox-runner status applies.
+    [ "$c_ctr" != - ] || c_ctr="ws-$1"
+    [[ "$c_ctr" =~ ^ws-[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || { echo "$c_none"; exit 1; }
+    # An owner docker cannot report is not the caller's: the gate is left
+    # running, the same answer a gate of another machine gets.
+    c_owner="$(timeout 10 docker inspect --format '{{index .Config.Labels "devbox.machine"}}' "$c_ctr" 2>/dev/null)" \
+      || c_owner=""
+    [ "$c_owner" = "$2" ] || { echo "$c_none"; exit 1; }
+    c_rc=0
+    # --cancel, so the run says a cancel stopped it, never the watchdog. The
+    # reason names no newer gate: a gate's own client sends this verb from its
+    # TERM trap too, and the words do not say which client sent them.
+    c_out="$(devbox-pool stop --cancel "$c_pid" "$c_st" "cancelled from this checkout" 2>&1)" || c_rc=$?
+    case "$c_rc" in
+      0) echo "gate-root: cancelled run $3 of slug $1: TERM sent to its pool process $c_pid" ;;
+      # The run ended, or its pid was reused, after the snapshot.
+      1) echo "$c_none"; exit 1 ;;
+      *) c_out="${c_out%%$'\n'*}"
+         echo "gate-root: run $3 was not cancelled: ${c_out:-devbox-pool stop exited $c_rc}" >&2; exit 3 ;;
+    esac ;;
+
+  # The status view (status spec 5.3): the pool's snapshot, the owner of each
+  # gate, its cgroup figures and the watchdog's stop reason, ending with `end`.
+  #
+  # Bounded at 20 seconds. The client gives the verb 25, and a runner that
+  # waits on the pool lock or on a docker CLI past its own limits must end on
+  # this host first, so the client reads a cut reply with no `end` and says
+  # "incomplete answer" rather than wait on a session that never closes.
+  status)
+    nargs "$#" 1 "$verb"
+    require_machine_id "$1" "$ORIGIN"
+    exec timeout 20 devbox-runner status "$1" ;;
+
+  # The value only, from the file install.sh writes. An empty answer means the
+  # host records none, and the client says so rather than invent a number.
+  memory-cap)
+    nargs "$#" 0 "$verb"
+    (
+      # shellcheck source=/dev/null
+      [ ! -r /etc/devbox/config ] || . /etc/devbox/config
+      printf '%s' "${DEVBOX_WORKSPACE_MEMORY:-}"
+    ) ;;
+
+  gc)
+    gc_args=()
+    if [ "${1:-}" = "--dry-run" ]; then gc_args+=(--dry-run); shift; fi
+    [ "$#" -ge 2 ] || refuse "gc takes a machine id and one slug or more: an empty keep-list would delete every workspace"
+    require_safe_name "machine id" "$1" "$ORIGIN"
+    for w in "${@:2}"; do slug "$w"; done
+    exec devbox-runner gc "${gc_args[@]}" "$@" ;;
+
+  # One line per component devbox doctor reports, so seven checks cost one
+  # round trip: `<name> ok` or `<name> missing` for the programs, and
+  # `<name> ok` or `<name> skipped <reason>` for the limits.
+  #
+  # The limits answer `skipped`, never `ok`, when they cannot hold. MEASURED:
+  # every workspace container on one host read `max` in cpu.max, and a gate used
+  # more cores than its granted tokens. A limit that silently does nothing is
+  # that failure with a green doctor, so each line names why it is skipped.
+  doctor)
+    nargs "$#" 0 "$verb"
+    if docker info >/dev/null 2>&1; then echo "docker ok"; else echo "docker missing"; fi
+    for t in devbox-runner devbox-pool; do
+      if command -v "$t" >/dev/null 2>&1; then echo "$t ok"; else echo "$t missing"; fi
+    done
+    doctor_cgroup cpu-limit cpu DEVBOX_CPU_LIMIT
+    doctor_cgroup memory-high memory ""
+    doctor_swap
+    doctor_admission ;;
+
+  pool-status)
+    nargs "$#" 0 "$verb"
+    exec devbox-pool status ;;
+
+  *)
+    refuse "unknown verb '$verb'" ;;
+esac

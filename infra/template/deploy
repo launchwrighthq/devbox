@@ -1,0 +1,44 @@
+#!/bin/bash
+# Run devbox's infra/deploy for this deployment directory, at the devbox commit
+# DEVBOX_VERSION pins. Its one line is `<tag> <40-hex sha>`. It clones that tag
+# into .devbox/, again whenever the file names another tag, from
+# https://github.com/launchwrighthq/devbox or from DEVBOX_SOURCE (a path or a
+# URL). An upgrade is a reviewed one-line change of DEVBOX_VERSION.
+# usage: ./deploy --help
+#
+# The fetched code runs as root on every host, with the deploy key and the gate
+# password in its environment, and a tag stays where it is only while a
+# repository ruleset holds. So the sha, not the tag, is the trust anchor: a
+# fresh clone and every run from the cached .devbox/ must sit at the pinned
+# commit. Under GITHUB_ACTIONS, DEVBOX_SOURCE is refused, so a CI run always
+# fetches the public repository and checks it against that sha.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+pin="$(cat "$here/DEVBOX_VERSION")" || { echo "deploy: cannot read $here/DEVBOX_VERSION" >&2; exit 2; }
+[[ "$pin" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+)\ ([0-9a-f]{40})$ ]] \
+  || { echo "deploy: DEVBOX_VERSION holds '$pin', not one line '<tag> <40-hex sha>', such as the one infra/deploy init writes" >&2; exit 2; }
+tag="${BASH_REMATCH[1]}" sha="${BASH_REMATCH[2]}"
+if [ -n "${GITHUB_ACTIONS+set}" ] && [ -n "${DEVBOX_SOURCE+set}" ]; then
+  echo "deploy: DEVBOX_SOURCE is set under GITHUB_ACTIONS. A CI run fetches devbox from its public repository only." >&2
+  exit 2
+fi
+# describe fails on a half-cloned .devbox/, which is a refetch too.
+have="" fresh=0
+[ ! -e "$here/.devbox/.git" ] || have="$(git -C "$here/.devbox" describe --tags --exact-match HEAD 2>/dev/null || true)"
+if [ "$have" != "$tag" ]; then
+  rm -rf "$here/.devbox"
+  git clone --quiet --depth 1 --branch "$tag" -c advice.detachedHead=false \
+    "${DEVBOX_SOURCE:-https://github.com/launchwrighthq/devbox}" "$here/.devbox" \
+    || { echo "deploy: could not fetch devbox $tag" >&2; exit 2; }
+  fresh=1
+fi
+# A HEAD that does not resolve leaves head empty, which no sha equals.
+head="$(git -C "$here/.devbox" rev-parse --verify --quiet HEAD || true)"
+if [ "$head" != "$sha" ]; then
+  echo "deploy: devbox $tag in .devbox/ is commit ${head:-unknown}, but DEVBOX_VERSION pins $sha. The tag moved, or the pin is wrong. Nothing ran." >&2
+  # A fresh clone at a commit nobody reviewed is not kept for a later run.
+  [ "$fresh" = 0 ] || rm -rf "$here/.devbox"
+  exit 2
+fi
+export DEVBOX_DEPLOY_DIR="$here"
+exec bash "$here/.devbox/infra/deploy" "$@"

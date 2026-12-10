@@ -1,0 +1,35 @@
+# What the schedule runs: `devbox-runner broker-check`.
+#
+# MEASURED: after the global OOM killed the broker, docker restarted it, and
+# every health command it has reported a running node. Its quorum-queue system
+# had not recovered, so every quorum queue.declare failed with
+# cluster_not_formed for over an hour. Gates failed on it before a person
+# noticed, and one restart fixed it.
+#
+# MEASURED: tests deleted dozens of vhosts in one minute, the dead-letter
+# workers of their queues crashed together, and their supervisor
+# rabbit_fifo_dlx_sup stayed down. Every declare of a quorum queue with a dead-letter strategy then
+# failed with cluster_not_formed, while a plain quorum queue still declared, so
+# the first form of this check passed through the whole outage.
+#
+# So the check asks for rabbit_fifo_dlx_sup by name, DECLARES a quorum queue in
+# "/" with the dead-letter arguments a gate's queue carries, reads it back as
+# running and deletes it. A failed pass turns this unit red. A dead
+# rabbit_fifo_dlx_sup is restarted on the first pass that sees it, alone, which
+# drops no connection. After DEVBOX_BROKER_CHECK_FAILURES (5) failed passes in a
+# row it restarts devbox-rabbitmq, and never twice within
+# DEVBOX_BROKER_RESTART_COOLDOWN_SECONDS (3600). A restart drops every open
+# connection, which is why install.sh never restarts the broker; a broker that has
+# failed for ten minutes is already failing every gate that needs it.
+#
+# No Environment= line: devbox-runner sources /etc/devbox/config.
+[Unit]
+Description=devbox: prove the shared broker can make a quorum queue, and restart it when it cannot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/devbox-runner broker-check
+# Four rabbitmqctl calls bounded at 60s each, twice when it repairs, and on the restart path a
+# 60-second stop, up to 120 seconds of start and the probe again: under seven
+# minutes in the worst case.
+TimeoutStartSec=10min

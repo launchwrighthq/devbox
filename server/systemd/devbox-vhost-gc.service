@@ -1,0 +1,21 @@
+# What the schedule runs: `devbox-runner gc-vhosts`.
+#
+# MEASURED: the shared broker held dozens of vhosts, named after test-run
+# prefixes plus a hex suffix, left behind by test runs. Nothing on either
+# machine removed one. They are made by a project's own tests, so a name maps to
+# no workspace: the verb judges only whether a vhost is in use, and removes one
+# after DEVBOX_VHOST_IDLE_HOURS (6) with no connection on any pass. "/" and the
+# names in DEVBOX_VHOST_GC_KEEP are never touched.
+#
+# No Environment= line, on devbox-watchdog.service's rule: devbox-runner
+# sources /etc/devbox/config, so each key has exactly one home.
+[Unit]
+Description=devbox: remove the broker vhosts test runs left behind
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/devbox-runner gc-vhosts
+# A pass makes two listings and one delete_vhost per removal, each bounded at
+# 60s inside devbox-runner. The first pass after a long gap may remove a hundred
+# vhosts, and ten minutes is several times what that needs.
+TimeoutStartSec=10min

@@ -1,0 +1,10 @@
+# A version token, because only that form RUNS the check: `command -v
+# playwright-deps` finds the script on an image whose libraries are gone. The
+# script prints the browser build only when every library the build-time ldd
+# recorded is in the linker cache, so this token fails on such an image. No
+# network is needed at probe time.
+#
+# The build is a literal and not a ${DEVBOX_...} name, because the fragment pins
+# it with ARG PLAYWRIGHT_SHELL_VERSION and no deployment key fills that.
+# tests/test-workspace-features.sh holds the two equal.
+playwright-deps=158.0.8127.18

@@ -1,0 +1,8 @@
+# The server the hooks script starts for a project that declares minio. Without
+# it the gate fails before its first step with `service minio` named, exit 3.
+# A version token, so the check reads the release back: `minio --version`
+# prints "minio version RELEASE.2026-08-04T00-00-00Z (commit-id=...)",
+# MEASURED from the release binary. The release is a literal, because the
+# fragment pins it with ARG MINIO_RELEASE and no deployment key fills that.
+# tests/test-services.sh holds the two equal.
+minio=RELEASE.2026-08-04T00-00-00Z

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Refuse a subject that is not a conventional commit: `type(scope): summary`, with the six
+# types this project uses. Git's own subjects (merge, revert, fixup!, squash!,
+# amend!) pass, because git writes them and an autosquash rebase needs them as written.
+set -euo pipefail
+
+msg_file="${1:-}"
+[ -n "$msg_file" ] && [ -f "$msg_file" ] || exit 0
+
+# The first line that is neither a comment nor blank. `git commit -v` appends the diff below a
+# scissors line, which is commented, and an editor session opens with comment lines first.
+subject=$(grep -v '^#' "$msg_file" | grep -m1 -v '^[[:space:]]*$' || true)
+
+case "$subject" in
+'Merge '* | 'Revert "'* | 'fixup! '* | 'squash! '* | 'amend! '*) exit 0 ;;
+esac
+
+pattern='^(feat|fix|refactor|chore|docs|test)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]].*$'
+if [[ ! $subject =~ $pattern ]]; then
+  {
+    echo "commit-msg: the subject is not a conventional commit:"
+    echo "  $subject"
+    echo "Write type(scope): summary, in the imperative mood. The types are"
+    echo "feat, fix, refactor, chore, docs and test. Example: fix(doctor): name the missing tool"
+  } >&2
+  exit 1
+fi

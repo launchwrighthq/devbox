@@ -1,0 +1,44 @@
+# What the schedule runs: `devbox-runner gc-databases`, the ACTING form.
+#
+# The leak this closes. ensure_workspace_under_lock creates ONE database per
+# workspace and grants it CREATEDB, because a project's suite makes more beneath
+# it, one per test worker. Nothing removed those. `gc` drops a workspace's own
+# database beside its container, and the per-run ones are neither that database
+# nor a docker object, so no pass on this host ever looked at them.
+#
+# MEASURED: thousands of per-run databases built up in the shared cluster, a
+# few more each minute while gates ran. The cost is not disk, it is the
+# catalog: a `pg_database_size` sum over them timed out at 180s, and every gate
+# pays that catalog on each of the databases it creates at startup. They came
+# back within hours of a hand sweep. That is why this is a schedule and not a
+# one-off.
+#
+# This unit ACTS, and the scheduled reconcile (devbox-reconcile.service until the
+# watchdog, inside devbox-watchdog.service now) deliberately does not, on
+# devbox-volume-gc.service's rule: reconcile judges whether a RUNNING thing is
+# stuck and hands the decision to an operator, while a collector that only ever
+# touches what nothing can reach has no judgement to hand anybody.
+#
+# What makes that true here is a live GRANT rather than a live container.
+# Workspaces run with --restart unless-stopped, so their containers are up
+# whether or not a gate is inside them, and a container test would have
+# protected everything and collected nothing. A gate is a pool grant, so the
+# verb reads the grant labels and skips those workspaces whole.
+#
+# There is no Environment= line, on devbox-watchdog.service's rule: this verb
+# reads nothing from /etc/devbox/config that a copy here could contradict.
+[Unit]
+Description=devbox: remove the per-run databases a project created beneath its workspace
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/devbox-runner gc-databases
+# Non-zero only when Postgres or docker would not answer, never for a productive
+# pass, on devbox-volume-gc.service's rule: a unit that goes red every time it
+# does its job leaves a permanent entry in `systemctl --failed` and teaches an
+# operator to read past it, including on the day it means something.
+#
+# Twenty minutes. A drop measured well under a second, on a loaded cluster and
+# on a collected one, so a backlog of thousands is well inside this, and systemd
+# never runs a second copy of a service still running.
+TimeoutStartSec=20min

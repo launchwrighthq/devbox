@@ -1,0 +1,3480 @@
+#!/bin/bash
+# Run this checkout's gate on a devbox and return its exit code.
+#
+# The agent-facing command does not change: `make verify` and `npm run verify`
+# reach this as `devbox verify`, through a guard that takes the vendored client
+# first (.venv/bin, node_modules/.bin, vendor/devbox/client/bin) and PATH second, and
+# read 0 or non-zero exactly as before. A machine that has neither, every CI
+# runner included, keeps running the gate locally.
+#
+# Output is streamed, never buffered. Both gates take minutes and print
+# progress, and an agent watching a silent terminal assumes a hang.
+set -euo pipefail
+
+# ── DEVBOX_STRICT=1: for a caller that trusts the exit code ─────────────────
+#
+# A caller that reads this code as "the remote gate ran" was misled in three
+# cases. A missing .devbox.env, DEVBOX_ENABLED=0 and a full
+# queue with DEVBOX_QUEUE_FULL_ACTION=local ran the gate on the LAPTOP and
+# returned its code. The file's DEVBOX_HOST replaced the host the caller named.
+# And devbox's own codes shared one space with the gate's, so a gate that exits
+# 7 read as an OOM kill. Strict mode refuses every local fallback with 64, lets
+# the environment win over .devbox.env, and moves devbox's own codes to 64 to 79.
+# Without it nothing changes, because other projects pin this client and read
+# the plain codes. The fallbacks are a missing .devbox.env, a file that
+# names no target, and rule 5 of the target choice (DEVBOX_QUEUE_FULL_ACTION=local).
+#
+# Read from the environment once, here, before anything can exit: .devbox.env
+# cannot switch it, because the caller that needs it is not the developer.
+STRICT=0
+[ "${DEVBOX_STRICT:-}" = 1 ] && STRICT=1
+# DEVBOX_STRICT_TREE=1: a gate whose every step passed, and whose synced files
+# changed while it ran, exits 13 (steps_record_finish). Without it that gate
+# exits 0, because the steps passed, and only its verdict line says that the
+# result does not describe the files on disk. From the environment alone, as
+# DEVBOX_STRICT is: the caller that reads the code sets it.
+STRICT_TREE=0
+[ "${DEVBOX_STRICT_TREE:-}" = 1 ] && STRICT_TREE=1
+# DEVBOX_RERUN as the environment holds it, read before any config load: the
+# config parser sets a key it reads as the shell variable of the same name, so
+# after it a developer's `DEVBOX_RERUN=full` could no longer be told from the
+# project's line, and D13 puts the environment above the file.
+DEVBOX_RERUN_ENV="${DEVBOX_RERUN-}"
+# 1 from the moment the gate's own process runs: from then on the exit status is
+# the gate's, and strict mode passes it through unmapped.
+GATE_OWNS_EXIT=0
+# 1 when devbox chose the exit code itself. Every deliberate `exit N` goes through
+# devbox_die, which sets it, and so does every argument guard in the library
+# (devbox_guard_exit). A step that dies under set -e leaves it 0, and that
+# is the only way the trap can tell the two apart: rsync exits 1 to 6 on its
+# own, and DEVBOX_SETUP exits with whatever the project's command returns. A
+# reviewer probe read rsync's 3 as 67 (unreachable), its 5 as 69
+# (handshake), and its 7 as 71 with a false ::devbox-infra::oom.
+OWN_EXIT=0
+# What kind of 3 or 8 this is, for the strict map alone. The plain codes keep
+# one number for several causes, and strict mode splits two of them: a refused
+# gate password or a changed host key (`auth`) is a repair for a person, while
+# an unreachable target is a wait; and an 8 caused by the queue (`queue`) is
+# named as that event.
+EXIT_KIND=""
+devbox_die() { OWN_EXIT=1; EXIT_KIND="${2:-}"; exit "$1"; }
+# The one map from a plain code to its strict code. It prints the code to exit
+# with, and names an oom, queue, watchdog, pool-ticket or pool-deadline event on stderr as
+# ::devbox-infra::<name>, which a driver reads beside the code. A non-zero code
+# that devbox did not choose is a step that died under set -e (a sync, the
+# project's setup, an ssh): that is not the gate's result, so it is 65 with no
+# infra line, whatever its number.
+# Called only from the EXIT traps here and in devbox-runpod, so the linter reads
+# its body as unreachable.
+# shellcheck disable=SC2317
+devbox_exit_code() {
+  local code="$1"
+  if [ "$STRICT" != 1 ] || [ "$GATE_OWNS_EXIT" = 1 ] || [ "$code" = 0 ]; then
+    printf '%s' "$code"; return 0
+  fi
+  if [ "$OWN_EXIT" != 1 ]; then
+    echo "devbox verify: a step before the gate stopped with status $code" >&2
+    printf 65; return 0
+  fi
+  case "$code" in
+    64) ;;
+    1) code=65 ;;
+    2) code=66 ;;
+    # 3 is every target unreachable, or the gate password refused (or a host
+    # key changed) on every target. A driver retries the first and must stop
+    # for a person on the second, so the second has its own code.
+    3) if [ "$EXIT_KIND" = auth ]; then code=75; else code=67; fi ;;
+    4) code=68 ;;
+    5) code=69 ;;
+    6) code=70 ;;
+    7) code=71; echo '::devbox-infra::oom' >&2 ;;
+    # 8 is "no target can take this gate". The queue line comes only when the
+    # queue is the cause: a ceiling that ran out, or a pool that can never
+    # grant. A target that is down or degraded is not a queue event.
+    8) code=72; [ "$EXIT_KIND" != queue ] || echo '::devbox-infra::queue' >&2 ;;
+    9) code=73 ;;
+    # The watchdog on the target stopped the gate. Like an OOM kill,
+    # the gate did not run to its end, so this is devbox's report, never the
+    # gate's result. 74 and 75 were taken, so it is 76.
+    10) code=76; echo '::devbox-infra::watchdog' >&2 ;;
+    # The pool lost this gate's queue ticket and could not put it back. The
+    # gate never ran, so this is devbox's report too.
+    11) code=77; echo '::devbox-infra::pool-ticket' >&2 ;;
+    # The pool released the grant because the gate did not start within
+    # DEVBOX_HOLD_PREP_SECONDS: the sync and the setup run under the grant, and
+    # a stuck client must not keep tokens that other runs wait for. The gate
+    # did not run, so the code must never read as a test result.
+    12) code=78; echo '::devbox-infra::prep-limit' >&2 ;;
+    # A newer `devbox verify` of this checkout, or `devbox cancel`, cancelled
+    # this gate (client-owns-the-gate spec, D7). A consumer's wrapper printed a
+    # cancel for every SIGTERM, and an agent reported a cancel by another
+    # session that never happened, so a cancel has a code of its own and is
+    # never a test result.
+    14) code=79; echo '::devbox-infra::cancelled' >&2 ;;
+    75) code=74; echo '::devbox-infra::pool-deadline' >&2 ;;
+    *) echo "devbox verify: a step before the gate stopped with status $code" >&2; code=65 ;;
+  esac
+  printf '%s' "$code"
+}
+# The map is applied in the EXIT trap, so it covers every devbox_die below and
+# every set -e death with one call site. Without strict it returns, and bash keeps the
+# original status. $1 is the cleanup armed further down, once there is one.
+# The map runs BEFORE that cleanup. The lock's release once ran `exec 8>&-
+# 2>/dev/null`, which sends this shell's stderr to /dev/null for good. MEASURED:
+# with the map after the cleanup, the ::devbox-infra:: line of every
+# run that reached the lock never reached the caller. No close below carries a
+# redirection for that reason.
+# shellcheck disable=SC2317
+devbox_on_exit() {
+  local rc=$? code
+  code="$(devbox_exit_code "$rc")"
+  # The run file of `devbox status` goes with the run. Guarded, because a run
+  # that ends before devbox-transport is sourced has no such function.
+  ! declare -F devbox_runfile_remove >/dev/null || devbox_runfile_remove
+  # The gate marker of this checkout and the plan's files go with the run too.
+  ! declare -F steps_exit >/dev/null || steps_exit
+  [ -z "${1:-}" ] || "$1"
+  [ "$STRICT" = 1 ] || return 0
+  exit "$code"
+}
+trap devbox_on_exit EXIT
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+# The shared library is the compatibility surface between the two halves, so it
+# is resolved rather than assumed: beside the checkout or package two levels up,
+# and /usr/local/lib/devbox on a provisioned server, where the server installer puts it.
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DEVBOX_LIB=""
+for _c in "$_here/../../lib/devbox-lib.sh" /usr/local/lib/devbox/devbox-lib.sh; do
+  [ -r "$_c" ] && { DEVBOX_LIB="$_c"; break; }
+done
+[ -n "$DEVBOX_LIB" ] || { echo "devbox verify: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; devbox_die 1; }
+# shellcheck source=/dev/null
+source "$DEVBOX_LIB"
+# shellcheck source=client/libexec/devbox-config
+source "$_here/devbox-config"
+# Sourced here, and not beside devbox-targets below, because the run file of
+# `devbox status` lives in its private dir, and a run forced to RunPod writes
+# its `rent` phase before this script reaches the targets.
+# shellcheck source=client/libexec/devbox-transport
+source "$_here/devbox-transport"
+# Here and not beside the sync below: the ledger key reads the sync's own file
+# list before any target is joined, and the local fallback reads it too.
+# shellcheck source=client/libexec/devbox-sync
+source "$_here/devbox-sync"
+# The steps of the gate, their plan and the record of each gate
+# (docs/specs/2026-11-14-client-owns-the-gate-design.md). Here, because the
+# plan is made before any target is asked, and a gate on this laptop needs it too.
+# shellcheck source=client/libexec/devbox-steps-file
+source "$_here/devbox-steps-file"
+# shellcheck source=client/libexec/devbox-plan
+source "$_here/devbox-plan"
+# devbox-targets defines functions only. It is sourced here, beside the cancel
+# that calls into it before the targets are checked, and a gate on this laptop
+# cancels an older gate of this checkout as well.
+# shellcheck source=client/libexec/devbox-targets
+source "$_here/devbox-targets"
+# shellcheck source=client/libexec/devbox-cancel
+source "$_here/devbox-cancel"
+
+# ── the arguments ────────────────────────────────────────────────────────────
+#
+# `devbox run -- <command>` arrives here as `--run <command>`. The command crosses
+# as one line on stdin, quoted with %q, so no word of it is parsed by the laptop
+# shell, the ssh login shell or devbox-pool before the workspace bash reads it.
+#
+# `--target <name>` forces one target: a deployed one from DEVBOX_TARGETS,
+# `runpod` or `hetzner`. `devbox runpod up|status|down` arrives as
+# `--runpod-action <action>`, which manages the rental and forces the runpod
+# target, and `devbox hetzner up|status|down` arrives as `--hetzner-action
+# <action>` in the same way. `--runpod` was an older
+# spelling of that target, and it is refused by name rather than read as an
+# unknown word, so a script that still passes it is told what replaced it.
+#
+# `--fresh` ignores and discards the ledger of an unfinished gate of this
+# worktree, and runs the gate in full (resumable gates spec, section 5).
+#
+# `--full` and `--changed` set DEVBOX_RERUN for this run alone, above the
+# environment and the config (client-owns-the-gate spec, D13); `--fresh` is
+# `--full` too. `--step <name>` runs only the named steps, as a CI shard does,
+# and its record is partial. `--shard <i>/<n>` with one `--step` of a runner
+# step runs shard <i> of <n> of its test files (learned-selection spec, D10).
+# `--plan` prints what each step would do and runs nothing. `devbox cancel`
+# arrives as `--cancel`. `--setup` with `--local` runs DEVBOX_SETUP before the
+# steps here, as `--local` does under CI, and `--no-setup` turns that off
+# (steps_setup_local).
+#
+# The arguments are kept whole, because a grant released before the gate
+# starts this script again with them (refuse_prep_limit).
+DEVBOX_VERIFY_ARGS=("$@")
+RUNPOD_ACTION=""
+HETZNER_ACTION=""
+RUN_MODE=0
+RUN_SCRIPT=""
+LOCAL_ONLY=0
+SETUP_FLAG=""
+FORCE_TARGET=""
+FRESH=0
+RERUN_FLAG=""
+STEPS_ASKED=()
+SHARD_ARG=""
+PLAN_ONLY=0
+CANCEL_MODE=0
+refuse_args() { echo "devbox verify: $*" >&2; devbox_die 2; }
+# One rerun word per run: two would leave the reader to guess which one won.
+rerun_flag() {
+  [ -z "$RERUN_FLAG" ] || [ "$RERUN_FLAG" = "$1" ] \
+    || refuse_args "--$RERUN_FLAG and $2 name two settings of DEVBOX_RERUN; pass one"
+  RERUN_FLAG="$1"
+}
+setup_flag() {
+  [ -z "$SETUP_FLAG" ] || [ "$SETUP_FLAG" = "$1" ] \
+    || refuse_args "--setup and --no-setup name two choices; pass one"
+  SETUP_FLAG="$1"
+}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --run) RUN_MODE=1; shift ;;
+    --cancel) CANCEL_MODE=1; shift ;;
+    --full) rerun_flag full --full; shift ;;
+    --changed) rerun_flag changed --changed; shift ;;
+    --plan) PLAN_ONLY=1; shift ;;
+    --step)
+      [ -n "${2:-}" ] || refuse_args "--step needs the name of a step of this gate"
+      STEPS_ASKED+=("$2"); shift 2 ;;
+    --step=*)
+      [ -n "${1#--step=}" ] || refuse_args "--step needs the name of a step of this gate"
+      STEPS_ASKED+=("${1#--step=}"); shift ;;
+    --shard)
+      [ -n "${2:-}" ] || refuse_args "--shard needs <i>/<n>, such as 1/4"
+      SHARD_ARG="$2"; shift 2 ;;
+    --shard=*)
+      SHARD_ARG="${1#--shard=}"; shift ;;
+    --runpod-action)
+      RUNPOD_ACTION="${2:-status}"
+      FORCE_TARGET=runpod
+      shift; [ "$#" -eq 0 ] || shift ;;
+    --hetzner-action)
+      HETZNER_ACTION="${2:-status}"
+      case "$HETZNER_ACTION" in up|status|down) ;; *) refuse_args "devbox hetzner: use up, status or down" ;; esac
+      FORCE_TARGET=hetzner
+      shift; [ "$#" -eq 0 ] || shift ;;
+    --runpod)
+      refuse_args "--runpod is no longer read. Run 'devbox verify --target runpod', or 'devbox runpod up|status|down' to manage the rental." ;;
+    --local) LOCAL_ONLY=1; shift ;;
+    --setup) setup_flag 1; shift ;;
+    --no-setup) setup_flag 0; shift ;;
+    --fresh) FRESH=1; rerun_flag full --fresh; shift ;;
+    --target)
+      [ -n "${2:-}" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod or hetzner"
+      FORCE_TARGET="$2"; shift 2 ;;
+    --target=*)
+      FORCE_TARGET="${1#--target=}"
+      [ -n "$FORCE_TARGET" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod or hetzner"
+      shift ;;
+    --) shift; break ;;
+    *)
+      [ "$RUN_MODE" = "1" ] && break
+      refuse_args "unknown argument '$1'. usage: devbox verify [--local [--setup | --no-setup] | --target <name>] [--full | --changed | --fresh] [--step <name>]... [--shard <i>/<n>] [--plan]" ;;
+  esac
+done
+if [ "$RUN_MODE" = "1" ]; then
+  [ "$#" -gt 0 ] || { echo "devbox run: name a command: devbox run [--target <name>] -- <command> [args]" >&2; devbox_die 2; }
+  [ "$LOCAL_ONLY" = "0" ] || { echo "devbox run: a run never runs on this machine, so it takes no --local" >&2; devbox_die 2; }
+  [ "$FRESH" = "0" ] || { echo "devbox run: a run keeps no ledger, so it takes no --fresh" >&2; devbox_die 2; }
+  # A run is one command, so it has no steps to plan, carry or name.
+  if [ -n "$RERUN_FLAG" ] || [ "${#STEPS_ASKED[@]}" -gt 0 ] || [ "$PLAN_ONLY" = 1 ] || [ -n "$SHARD_ARG" ]; then
+    echo "devbox run: a run is one command with no steps, so it takes no --full, --changed, --step, --shard or --plan" >&2
+    devbox_die 2
+  fi
+  RUN_SCRIPT="$(printf '%q ' "$@")"
+fi
+# A shard is one part of one runner step, so it names that step once. The
+# plan checks that the step has a runner, once the steps file is read.
+PLAN_SHARD=""
+if [ -n "$SHARD_ARG" ]; then
+  if [[ ! "$SHARD_ARG" =~ ^([1-9][0-9]{0,3})/([1-9][0-9]{0,3})$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+    refuse_args "--shard takes <i>/<n> with 1 <= i <= n, such as 1/4, not '$SHARD_ARG'"
+  fi
+  [ "${#STEPS_ASKED[@]}" -eq 1 ] || refuse_args "--shard splits one step: name it once with --step"
+  PLAN_SHARD="${STEPS_ASKED[0]} ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+fi
+if [ "$CANCEL_MODE" = 1 ] && [ "${#DEVBOX_VERIFY_ARGS[@]}" -ne 1 ]; then
+  refuse_args "devbox cancel takes no argument: it cancels this checkout's running gate"
+fi
+[ "$LOCAL_ONLY" = "0" ] || [ -z "$FORCE_TARGET" ] || refuse_args "--local and --target name two places; pass one"
+# A gate on a target runs DEVBOX_SETUP on every run, so --setup and
+# --no-setup ask for nothing there, and a flag that changes nothing reads as
+# one that worked. With --local and neither flag, CI decides (steps_setup_local).
+if [ "$LOCAL_ONLY" = 1 ]; then
+  [ -n "$SETUP_FLAG" ] || { if [ -n "${CI:-}" ]; then SETUP_FLAG=1; else SETUP_FLAG=0; fi; }
+else
+  [ -z "$SETUP_FLAG" ] \
+    || refuse_args "--setup and --no-setup choose the setup of a gate on this machine, so they need --local; a gate on a target runs the setup on every run"
+  SETUP_FLAG=0
+fi
+# `devbox runpod|hetzner up|status|down` manage a rental and run no gate, so
+# they keep no run file for devbox status, and neither does `devbox cancel`.
+[ -z "$RUNPOD_ACTION$HETZNER_ACTION" ] || DEVBOX_RUNFILE_OFF=1
+[ "$CANCEL_MODE" = 0 ] || DEVBOX_RUNFILE_OFF=1
+RUNFILE_MODE=verify
+[ "$RUN_MODE" = "0" ] || RUNFILE_MODE=run
+
+# ── this checkout's lanes and this run's id ─────────────────────────────────
+#
+# Set once, by the first path that needs them: a gate plans and cancels its
+# checkout's older gate before it chooses a target, and a gate on this laptop
+# names its marker by the lane-1 slug too.
+RUN_IDENTITY=0
+run_identity() {
+  [ "$RUN_IDENTITY" = 0 ] || return 0
+  MACHINE_ID="$(devbox_machine_id)"
+  MACHINE="$(devbox_machine_label)"
+  # Every lane of this worktree, lane 1 first (spec section 5). The `lock` verb
+  # takes them in this order on each target, so lane 2 is used only while lane 1
+  # is busy. Lane 1 keeps the slug of protocol 2, so every warm workspace stays
+  # warm, and it labels this worktree's history on every target: the pool records
+  # the duration of every lane under it.
+  LANE_TEXT="$(devbox_lane_slugs "$MACHINE" "$MACHINE_ID" "$DEVBOX_PROJECT" "$ROOT" "$DEVBOX_LANES")"
+  mapfile -t LANE_SLUGS <<<"$LANE_TEXT"
+  SLUG="${LANE_SLUGS[0]}"
+  HISTORY_SLUG="$SLUG"
+  # The run id, `<hash of the machine id>.<pid>`, in every ticket this run holds
+  # and in its run file, so `devbox status` shows one run that waits on three
+  # targets once. devbox_run_id_prefix says why it is a hash. require_run_id is
+  # the host's rule, applied before anything crosses.
+  RUN_ID="$(devbox_run_id_prefix "$MACHINE_ID")" || {
+    echo "devbox verify: cannot hash this machine's id into a run id: sha256sum failed" >&2
+    devbox_die 2
+  }
+  RUN_ID="$RUN_ID.$$"
+  require_run_id "$RUN_ID" "this machine's id"
+  RUN_IDENTITY=1
+}
+
+# ── the steps of the gate ────────────────────────────────────────────────────
+#
+# No consumer called `devbox verify` directly. Each put a wrapper of its own in
+# front of it, with its own plan, record, retry and cancel, and the copies of
+# one design disagreed. MEASURED: one wrapper cancelled nothing on every run,
+# because it read a key this client refuses, and another printed a cancel for
+# every SIGTERM, so a time limit read as another session's cancel
+# (docs/specs/2026-11-14-client-owns-the-gate-design.md, section 1). The client
+# owns all of it now. The steps are those of .devbox/steps. A step whose key
+# passed in a complete record carries, devbox-steps runs the rest in the
+# workspace or here, and every gate writes one record under the git common dir.
+# A `devbox run` is one command and plans nothing.
+STEPS_ACTIVE=0
+STEPS_DIR=""
+# The target the record names, the gate's stdout as it streamed, and the ledger
+# the record reads its file lines from.
+STEPS_TARGET="-"
+STEPS_RAW=""
+STEPS_LEDGER=""
+STEPS_GATE_CODE=0
+STEPS_MARKED=0
+STEPS_NO_MANIFEST=0
+STEPS_JOB_PID=""
+STEPS_SERVICES_UP=0
+declare -A STEPS_RESULT=()
+
+# Plan the gate, before any target is asked (spec section 6.1). --plan prints
+# the plan and exits 0, and a plan whose every step carries writes its record
+# and exits 0, both with no ssh at all.
+steps_prepare() {
+  local rerun rc=0 step all=1 tok
+  [ "$STEPS_ACTIVE" = 0 ] && [ "$RUN_MODE" = 0 ] || return 0
+  run_identity
+  devbox_steps_load "$ROOT/.devbox/steps" "$ROOT" || devbox_die 2
+  # A gate of no step would pass having run nothing, the silent green this
+  # repository keeps finding in its own history.
+  if [ "${#STEP_NAMES[@]}" -eq 0 ]; then
+    echo "devbox verify: $ROOT/.devbox/steps names no step, so there is no gate to run" >&2
+    devbox_die 2
+  fi
+  rerun="$(devbox_rerun_setting)" || devbox_die 2
+  STEPS_DIR="$(mktemp -d)" || { echo "devbox verify: mktemp -d failed, so the gate has no plan and did not run" >&2; devbox_die 1; }
+  if devbox_sync_manifest "$STEPS_DIR/none" >"$STEPS_DIR/manifest"; then
+    # The ledger key reads this listing instead of making a second one.
+    DEVBOX_MANIFEST_FILE="$STEPS_DIR/manifest"
+  else
+    # A key over a list that could not be read would match a pass of other
+    # files, so every step runs and the record never carries. The gate still
+    # runs, as it did when only the ledger key read this list: the sync names
+    # its own failure when it is the same one.
+    echo "devbox verify: could not list and hash the files the sync sends, so every step runs in full and this gate's record does not carry" >&2
+    : >"$STEPS_DIR/manifest"
+    STEPS_NO_MANIFEST=1
+    rerun=full
+  fi
+  devbox_plan_build "$rerun" "$STEPS_DIR/manifest" ${STEPS_ASKED[@]+"${STEPS_ASKED[@]}"} >"$STEPS_DIR/plan" || rc=$?
+  [ "$rc" = 0 ] || devbox_die "$rc"
+  STEPS_ACTIVE=1
+  # The requires= tokens of the steps that will run join DEVBOX_REQUIRES, so
+  # the targets are asked for what this gate needs: a carried step needs
+  # nothing of a host. The steps file checked each token by the rule of
+  # require_safe_token, before any target is asked.
+  for step in "${PLAN_STEPS[@]}"; do
+    [ "${PLAN_ACTION[$step]}" != carry ] || continue
+    for tok in ${STEP_REQUIRES[$step]-}; do
+      case " ${REQUIRES[*]-} " in *" $tok "*) ;; *) REQUIRES+=("$tok") ;; esac
+    done
+  done
+  if [ "$PLAN_ONLY" = 1 ]; then
+    devbox_plan_print
+    devbox_die 0
+  fi
+  for step in "${PLAN_STEPS[@]}"; do
+    [ "${PLAN_ACTION[$step]}" = carry ] || all=0
+  done
+  if [ "$all" = 1 ]; then
+    steps_record_finish "" 1 1
+    devbox_die 0
+  fi
+  DEVBOX_STEPS_HOOKS="$(devbox_steps_hooks remote /home/dev/.devbox "$STEPS_DIR/plan" "$RUN_ID")" || {
+    echo "devbox verify: could not encode the step runner or its plan for the workspace (base64 failed), so the gate did not run" >&2
+    devbox_die 1
+  }
+}
+
+# Cancel this checkout's older gate, here and on its target (D7, section 6.5),
+# and arm the TERM trap that tells a cancel from any other SIGTERM. The marker
+# is written first, inside devbox_cancel_older, so the older gate's trap reads
+# this newer pid. A marker that cannot be written leaves its own line, and the
+# gate runs: a gate that cannot be cancelled is still a gate.
+steps_cancel_older() {
+  [ "$STEPS_ACTIVE" = 1 ] && [ "$STEPS_MARKED" = 0 ] || return 0
+  if devbox_cancel_older "$HISTORY_SLUG" "$MACHINE_ID" "$RUN_ID"; then
+    STEPS_MARKED=1
+  fi
+  trap steps_on_term TERM
+}
+
+# The TERM trap of a gate (section 6.5). A gate job, on this laptop or a RunPod
+# pod, stops first, so its steps end with it. Then the cancel verb for this gate's own run goes to its target,
+# when a grant named one, and devbox_cancel_on_term decides: 14 when a newer
+# gate of this checkout wrote the marker, 143 and `stopped by SIGTERM`
+# otherwise. 143 is the gate's own end under strict mode as well: it is neither
+# a test result devbox chose nor one of its own codes, and a shell gives 143.
+# shellcheck disable=SC2317  # reached through the TERM trap, never by name
+steps_on_term() {
+  local rc=0 target="$STEPS_TARGET" stop
+  trap - TERM
+  # The join lines a TERM before any grant ends with, ahead of its own line.
+  # Guarded, because a TERM can come before join_show_held is defined.
+  ! declare -F join_show_held >/dev/null || join_show_held
+  steps_stop_job
+  # This laptop and a RunPod pod have no gate account, so no verb goes there.
+  case "$target" in local|runpod) target=- ;; esac
+  devbox_cancel_own_run "$target" "$HISTORY_SLUG" "$MACHINE_ID" "$RUN_ID"
+  devbox_cancel_on_term "$HISTORY_SLUG" || rc=$?
+  stop="stopped by SIGTERM"
+  [ "$rc" != 14 ] || stop="$DEVBOX_CANCEL_REASON"
+  [ -z "$STEPS_RAW" ] || steps_record_finish "$STEPS_RAW" 0 0 "$stop"
+  [ "$rc" != 14 ] || devbox_die 14
+  GATE_OWNS_EXIT=1
+  exit 143
+}
+
+# The INT trap of a gate on this laptop. The gate runs as a background job,
+# which a non-interactive bash starts with SIGINT ignored, so a Ctrl-C reaches
+# only this shell, and the gate is stopped from here.
+# shellcheck disable=SC2317  # reached through the INT trap, never by name
+steps_on_int() {
+  trap - INT
+  steps_stop_job
+  echo "devbox verify: stopped by SIGINT" >&2
+  [ -z "$STEPS_RAW" ] || steps_record_finish "$STEPS_RAW" 0 0 "stopped by SIGINT"
+  GATE_OWNS_EXIT=1
+  exit 130
+}
+
+# Stop the gate job and wait for it. On this laptop the job is devbox-steps,
+# which stops the process group of every step on its TERM. On a RunPod pod the
+# job is the ssh session, and its end stops the pod's gate. The job may have ended already, and that end
+# is the one asked for, so a kill or a wait that finds nothing is no failure.
+# shellcheck disable=SC2317  # reached through the traps above
+steps_stop_job() {
+  [ -n "$STEPS_JOB_PID" ] || return 0
+  kill -TERM "$STEPS_JOB_PID" 2>/dev/null || true
+  wait "$STEPS_JOB_PID" 2>/dev/null || true
+  STEPS_JOB_PID=""
+}
+
+# At every exit: the marker, when it still names this process, and the plan's
+# files. A marker that cannot be removed names a pid that is gone, which no
+# reader takes for a live gate.
+# shellcheck disable=SC2317  # reached through the EXIT traps here and in devbox-runpod
+steps_exit() {
+  [ "$STEPS_MARKED" = 0 ] || devbox_gate_marker_remove "$HISTORY_SLUG" || true
+  if [ "$STEPS_SERVICES_UP" = 1 ]; then
+    STEPS_SERVICES_UP=0
+    # It names each container it could not remove, one line each.
+    devbox_services_local_down "$RUN_ID" || true
+  fi
+  [ -z "$STEPS_DIR" ] || rm -rf "$STEPS_DIR"
+}
+
+# Before this script starts itself again by exec: the plan's files go, and the
+# marker stays, because exec keeps the pid and its identity, so the marker
+# still names the running gate.
+steps_before_exec() {
+  [ -z "$STEPS_DIR" ] || rm -rf "$STEPS_DIR"
+}
+
+# Copy the gate's stdout to the file $1 byte for byte, and pass it on without
+# the runner's `devbox-steps: result` and `devbox-steps: trace` lines, which
+# are for the record and the map, and not for the reader. A trace chunk is up
+# to 65536 characters of base64 (learned-selection spec, section 5.6).
+#
+# grep, never awk: Debian's awk is mawk, which fills a block of its input before
+# it handles a line. MEASURED on a real gate: every step line of a long
+# gate reached run.out, and the terminal showed none of them until it ended.
+# grep handles each line as it arrives. grep exits 1 when every line was a
+# result line, which is no failure of the display.
+# shellcheck disable=SC2317  # started in a process substitution
+steps_display() {
+  local rc=0
+  tee -- "$1" | grep --line-buffered -v -e '^devbox-steps: result ' -e '^devbox-steps: trace ' || rc=$?
+  [ "$rc" -le 1 ] || return "$rc"
+}
+
+# Copy a run's stderr to the file $1 byte for byte, and pass it on to stderr
+# without the pool's DEVBOX_CANCEL_POOL_LEGACY_LINE. MEASURED: a client that a
+# SIGTERM stopped cancelled its own gate, and after its own `stopped by
+# SIGTERM` its terminal read that the watchdog stopped the gate and that a
+# newer gate cancelled it. Neither had happened. The file keeps the line,
+# because devbox_cancel_reason_is_newer reads it from a host that prints no
+# other. -a, because grep stops printing input it takes for binary, and the
+# rest of a gate's stderr would be lost. A line reaches the terminal once it
+# ends, as on stdout, where steps_display filters in the same way.
+# shellcheck disable=SC2317  # started in a process substitution
+gate_err_display() {
+  local rc=0
+  tee -- "$1" | grep -a --line-buffered -vxF -e "$DEVBOX_CANCEL_POOL_LEGACY_LINE" >&2 || rc=$?
+  [ "$rc" -le 1 ] || return "$rc"
+}
+
+# Fill STEPS_RESULT[<step>] with `<outcome> <seconds> <code>` from the result
+# lines the runner printed last in the file $1. Only the trailing block counts:
+# a streamed step's own output may hold a line that looks like one. The trace
+# lines the runner prints after every step ended neither end nor break it.
+steps_results() {
+  local name outcome secs code
+  STEPS_RESULT=()
+  [ -r "$1" ] || return 0
+  while read -r _ _ name outcome secs code; do
+    [ -n "${PLAN_ACTION[$name]+x}" ] || continue
+    case "$outcome" in pass|fail|resumed|carried) ;; *) continue ;; esac
+    if ! is_uint "$secs" || ! is_uint "$code"; then continue; fi
+    STEPS_RESULT[$name]="$outcome $secs $code"
+  done < <(awk '/^devbox-steps: result / { block[++n] = $0; next } /^devbox-steps: trace / { next } /./ { n = 0 } END { for (i = 1; i <= n; i++) print block[i] }' "$1")
+}
+
+# Join the trace chunks in the gate output $1 into <dir>/<step>.trace for
+# each step, with <dir> $2: the lines `devbox-steps: trace <step> <seq>
+# <chunk>`, the base64 of the gzip of that step's trace lines (section 5.6).
+# A later line for one step and seq wins. The seqs must run on from 0 or 1
+# with no gap, and the gzip must end whole: a step whose chunks are
+# incomplete has no trace this run, and its map keeps the last one. A step the
+# runner named in `devbox-steps: untraced <step> <reason>`, because strace was
+# missing or could not attach, and that sent no trace, gets a trace of one
+# `partial` line with that reason, which its map keeps for `--plan`.
+steps_traces() {
+  local raw="$1" dir="$2" b64 step reason
+  mkdir -p -- "$dir" || return 1
+  [ -r "$raw" ] || return 0
+  awk -v dir="$dir" '
+    $1 == "devbox-steps:" && $2 == "trace" && NF == 5 && $3 ~ /^[a-z0-9][a-z0-9:_-]*$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[A-Za-z0-9+\/=]+$/ {
+      if (!($3 in seen)) { seen[$3] = 1; order[++n] = $3 }
+      chunk[$3, $4 + 0] = $5
+      if (!($3 in top) || $4 + 0 > top[$3]) top[$3] = $4 + 0
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        s = order[i]; f = dir "/" s ".b64"
+        first = ((s, 0) in chunk) ? 0 : 1
+        ok = 1
+        for (k = first; k <= top[s]; k++) if (!((s, k) in chunk)) ok = 0
+        if (!ok) { print s > (dir "/" s ".gap"); close(dir "/" s ".gap"); continue }
+        printf "" > f
+        for (k = first; k <= top[s]; k++) printf "%s", chunk[s, k] > f
+        close(f)
+      }
+    }' "$raw" || return 1
+  for b64 in "$dir"/*.gap "$dir"/*.b64; do
+    [ -e "$b64" ] || continue
+    step="${b64##*/}"; step="${step%.*}"
+    if [[ "$b64" == *.b64 ]] && base64 -d <"$b64" 2>/dev/null | gzip -dc >"$dir/$step.trace" 2>/dev/null; then
+      rm -f -- "$b64"
+      continue
+    fi
+    # The decode's own message names no step; this line does.
+    rm -f -- "$b64" "$dir/$step.trace"
+    printf 'partial\t-\tthe trace arrived incomplete\n' >"$dir/$step.trace"
+    echo "devbox verify: the trace of step $step arrived incomplete, so its map keeps its earlier reads" >&2
+  done
+  while IFS=$'\t' read -r step reason; do
+    if [ -z "$step" ] || [ -e "$dir/$step.trace" ]; then continue; fi
+    printf 'partial\t-\t%s\n' "${reason:-the runner could not trace it}" >"$dir/$step.trace"
+  done < <(awk '$1 == "devbox-steps:" && $2 == "untraced" && $3 ~ /^[a-z0-9][a-z0-9:_-]*$/ {
+      r = $0; sub(/^devbox-steps: untraced [^ ]+ ?/, "", r); gsub(/\t/, " ", r); print $3 "\t" r }' "$raw")
+}
+
+# Set STEPS_GATE_CODE: the code of the first failed step in plan order, 0 when
+# none failed. With one step, that is the code the step's command returned, as
+# the one command of a gate before .devbox/steps, so strict mode, the OOM
+# report and every caller that reads the code see what they saw.
+# A gate that printed no result keeps the status $2 it ended with.
+steps_gate_code() {
+  local step outcome code
+  steps_results "$1"
+  if [ "${#STEPS_RESULT[@]}" -eq 0 ]; then
+    echo "devbox verify: the gate printed no step result, so its record is incomplete and nothing carries from it" >&2
+    STEPS_GATE_CODE="$2"
+    return 0
+  fi
+  STEPS_GATE_CODE=0
+  for step in "${PLAN_STEPS[@]}"; do
+    read -r outcome _ code <<<"${STEPS_RESULT[$step]-}"
+    [ "$outcome" = fail ] || continue
+    STEPS_GATE_CODE="$code"
+    [ "$code" != 0 ] || STEPS_GATE_CODE=1
+    break
+  done
+  # A session cut while the runner printed its result block leaves some pass
+  # lines and no fail line, and the gate's own non-zero end is then the only
+  # sign that it did not finish. Green needs both.
+  if [ "$STEPS_GATE_CODE" = 0 ] && [ "$2" != 0 ]; then
+    echo "devbox verify: no step result is a fail, but the gate ended with $2, so the run keeps $2" >&2
+    STEPS_GATE_CODE="$2"
+  fi
+}
+
+# True when the files the sync sends are as the plan hashed them (section 7).
+# A failed listing is a change: a result that cannot prove its tree does not
+# carry.
+steps_tree_unchanged() {
+  if ! devbox_sync_manifest "$STEPS_DIR/none.after" >"$STEPS_DIR/manifest.after"; then
+    echo "devbox verify: could not hash the synced files again after the gate, so this result does not carry" >&2
+    return 1
+  fi
+  cmp -s "$STEPS_DIR/manifest" "$STEPS_DIR/manifest.after" && return 0
+  echo "devbox verify: files changed while the gate ran, so this result does not carry" >&2
+  return 1
+}
+
+# The `file` lines of the record from the ledger STEPS_LEDGER: each test file's
+# last state, `open` for a `start` with no end, and its seconds, `-` when open.
+# The ledger names a file's runner and not its step, so a file goes to the
+# steps of its runner that ran, and of several, to those whose `file` or
+# `test` lines in the plan name it, else to those whose dir= is the longest
+# prefix of its path, a step with no dir= being the shortest, and of those, to
+# the ones whose inputs= holds it when any does. A file under no candidate's
+# folder goes to none. A file of no running step's runner goes to the one step
+# that ran, a step with no runner= whose command writes its own ledger.
+#
+# The last fallback once gave a file to every candidate whose inputs= was
+# empty: in a monorepo of one vitest step per module, with dir= and no
+# inputs=, one test file was recorded under every step, and `devbox result
+# --failed-files <step>` listed the failed files of every module.
+steps_file_lines() {
+  local runner path state secs step d best
+  local -a ran=() cands=() matched=() narrowed=()
+  [ -n "$STEPS_LEDGER" ] && [ -r "$STEPS_LEDGER" ] || return 0
+  for step in "${PLAN_STEPS[@]}"; do
+    [ "${PLAN_ACTION[$step]}" = carry ] || ran+=("$step")
+  done
+  [ "${#ran[@]}" -gt 0 ] || return 0
+  while IFS=$'\t' read -r runner path state secs; do
+    cands=()
+    for step in "${ran[@]}"; do
+      [ "${STEP_RUNNER[$step]-}" != "$runner" ] || cands+=("$step")
+    done
+    if [ "${#cands[@]}" -eq 0 ]; then
+      [ "${#ran[@]}" -eq 1 ] || continue
+      cands=("${ran[0]}")
+    fi
+    if [ "${#cands[@]}" -gt 1 ]; then
+      matched=()
+      for step in "${cands[@]}"; do
+        if grep -Fxq -- "file"$'\t'"$step"$'\t'"$path" "$STEPS_DIR/plan" \
+          || grep -Fxq -- "test"$'\t'"$step"$'\t'"$path" "$STEPS_DIR/plan"; then
+          matched+=("$step")
+        fi
+      done
+      if [ "${#matched[@]}" -eq 0 ]; then
+        best=-1
+        for step in "${cands[@]}"; do
+          d="${STEP_DIR[$step]-}"
+          [ -z "$d" ] || [ "${path#"$d"}" != "$path" ] || continue
+          if [ "${#d}" -gt "$best" ]; then
+            best="${#d}" matched=("$step")
+          elif [ "${#d}" -eq "$best" ]; then
+            matched+=("$step")
+          fi
+        done
+        if [ "${#matched[@]}" -gt 1 ]; then
+          narrowed=()
+          for step in "${matched[@]}"; do
+            [ -n "${STEP_INPUTS[$step]-}" ] || continue
+            [ -n "$(printf '%064d  %s\n' 0 "$path" | _devbox_plan_match /dev/stdin "${STEP_INPUTS[$step]}")" ] || continue
+            narrowed+=("$step")
+          done
+          [ "${#narrowed[@]}" -eq 0 ] || matched=("${narrowed[@]}")
+        fi
+      fi
+      cands=(${matched[@]+"${matched[@]}"})
+    fi
+    for step in ${cands[@]+"${cands[@]}"}; do
+      printf 'file\t%s\t%s\t%s\t%s\t%s\n' "$step" "$runner" "$path" "$state" "$secs"
+    done
+  done < <(awk -F'\t' '
+    $1 == "file" && NF >= 4 {
+      id = $2 FS $3
+      if (!(id in st)) order[++n] = id
+      st[id] = ($4 == "start") ? "open" : $4
+      sec[id] = ($4 != "start" && $5 ~ /^[0-9]+$/) ? $5 : "-"
+    }
+    END { for (i = 1; i <= n; i++) if (st[order[i]] ~ /^(open|pass|fail)$/) print order[i] FS st[order[i]] FS sec[order[i]] }' "$STEPS_LEDGER")
+}
+
+# Write the record of section 7, and with $4 = 1 print its verdict last. $1 is
+# the gate's stdout file, saved beside the record as <run-id>.log, or empty for
+# a gate whose every step carried. $2 is 1 when the gate returned its own code
+# and 0 when it was cancelled, stopped or killed, and $4 then names that stop.
+# A complete record also needs a result for every planned step and the tree as
+# the plan hashed it (D10a). The record's `reason` line names the first cause
+# that made it incomplete, and the verdict prints it. A record that cannot be
+# written leaves its line and changes no exit code: the gate's result is the
+# gate's.
+steps_record_finish() {
+  local raw="$1" complete="$2" verdict="$3" rec="$STEPS_DIR/record" dir scope=full manifest="$STEPS_DIR/manifest"
+  local reason="" line kind step action key outcome secs code mode version branch commit
+  local -a learn=()
+  [ -z "$raw" ] || steps_results "$raw"
+  [ "$complete" = 1 ] || reason="${4:-the gate was stopped}"
+  if [ "$STEPS_NO_MANIFEST" = 1 ]; then
+    [ "$complete" = 0 ] || reason="the synced files could not be hashed"
+    complete=0 manifest=""
+  fi
+  if [ "$complete" = 1 ]; then
+    for step in "${PLAN_STEPS[@]}"; do
+      [ "${PLAN_ACTION[$step]}" = carry ] || [ -n "${STEPS_RESULT[$step]+x}" ] || complete=0 reason="a step did not end"
+    done
+  fi
+  if [ "$complete" = 1 ] && [ -n "$raw" ] && ! steps_tree_unchanged; then complete=0 reason="files changed while it ran"; fi
+  [ "${#STEPS_ASKED[@]}" -eq 0 ] || scope=partial
+  version="$(cat -- "$_here/../../VERSION")" || version=-
+  branch="$(devbox_record_branch)"
+  commit="$(git rev-parse -q --verify HEAD)" || commit=-
+  {
+    printf 'run\t%s\nat\t%s\nclient\t%s\nbranch\t%s\ncommit\t%s\ntarget\t%s\nscope\t%s\ncomplete\t%s\n' \
+      "$RUN_ID" "$(date +%s)" "${version:--}" "$branch" "$commit" "$STEPS_TARGET" "$scope" "$complete"
+    # The text of a stop may come from the host, and a record line is
+    # tab-separated fields on one line.
+    [ -z "$reason" ] || printf 'reason\t%s\n' "${reason//[$'\t\n']/ }"
+    while IFS=$'\t' read -r kind step action key _; do
+      [ "$kind" = step ] || continue
+      mode="${PLAN_MODE[$step]:-full}"
+      if [ "$action" = carry ]; then
+        printf 'step\t%s\t%s\tcarried\t0\t0\t%s\n' "$step" "$key" "$mode"
+        continue
+      fi
+      [ -n "${STEPS_RESULT[$step]+x}" ] || continue
+      read -r outcome secs code <<<"${STEPS_RESULT[$step]}"
+      # A step that ran in this attempt sent the trace its map learns from. A
+      # resumed one ran before the stop, and its trace went with that gate.
+      [ "$outcome" = resumed ] || learn+=("$step")
+      # A resumed step passed earlier in this same gate, on the tree the ledger
+      # key names, so its step key passed too.
+      [ "$outcome" != resumed ] || outcome=pass
+      printf 'step\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "$key" "$outcome" "$secs" "$code" "$mode"
+    done <"$STEPS_DIR/plan"
+    steps_file_lines
+  } >"$rec"
+  if dir="$(devbox_record_dir)" && mkdir -p -- "$dir"; then
+    if [ -n "$raw" ] && [ -r "$raw" ]; then
+      { cp -- "$raw" "$dir/.$RUN_ID.log.$$" && mv -f -- "$dir/.$RUN_ID.log.$$" "$dir/$RUN_ID.log"; } \
+        || echo "devbox verify: could not save the gate's output as $dir/$RUN_ID.log, so devbox result --log has nothing for this gate" >&2
+    fi
+    # The maps learn only from a complete gate: a stopped one's traces miss
+    # the files it never reached, and its tree may not be the one it hashed.
+    # Then each passed step's record line takes the key over the inputs it
+    # just learned, and the record is written again.
+    if devbox_record_write "$RUN_ID" "$rec" "$manifest" && [ "$complete" = 1 ] && [ -n "$raw" ] \
+      && [ "${#learn[@]}" -gt 0 ] && steps_traces "$raw" "$STEPS_DIR/trace"; then
+      DEVBOX_PLAN_RESUMED="${LEDGER_RESUME:-0}" devbox_plan_learn "$RUN_ID" "$manifest" "$STEPS_DIR/trace" "$rec" "${learn[@]}"
+      devbox_record_write "$RUN_ID" "$rec" "$manifest" || true  # it named what it could not write
+    fi
+  else
+    echo "devbox verify: could not create the record directory under the git common dir, so this gate left no record" >&2
+  fi
+  [ "$verdict" = 0 ] && return 0
+  # 13 means: every step passed, and the synced files changed while the gate
+  # ran (README "Exit codes"). A failed step keeps its code. The line goes
+  # first, so the verdict stays the last line.
+  if [ "$STRICT_TREE" = 1 ] && [ "$STEPS_GATE_CODE" = 0 ] && [ "$reason" = "files changed while it ran" ]; then
+    STEPS_GATE_CODE=13
+    echo "devbox verify: DEVBOX_STRICT_TREE=1, so this gate exits 13: every step passed, and the files are not the ones the gate ran on" >&2
+  fi
+  line="$(devbox_record_summary "$rec" | tail -n 1)"
+  printf '%s\n' "$line"
+  # The code follows the verdict. A step whose result line said pass while a
+  # test file of it failed reads red, and a red gate that exited 0 would pass
+  # every script that reads the code, as README "Exit codes" tells it to.
+  # MEASURED: a resumed gate recorded its step pass beside two failed files.
+  # 1 is the code of a failed gate whose own step gave none.
+  # After a red verdict, the failures line a landing script reads, on every
+  # path that ends here: a target, a rented pod, --local and --step. A record
+  # that does not carry reads `incomplete`, never red, and gets no line.
+  case "$line" in
+    "devbox: red ("*)
+      [ "$STEPS_GATE_CODE" != 0 ] || STEPS_GATE_CODE=1
+      devbox_record_failures "$rec" || echo "devbox verify: could not print the failures line of this gate; devbox result --json holds the record" >&2
+      ;;
+  esac
+}
+
+# The end of a gate on a rented RunPod pod, which devbox-runpod runs with its
+# own transport and its own EXIT trap: the gate's code from the result lines in
+# the output file $1, which also holds the pod's stderr, and the record, under
+# target runpod. $2 is the status the pod's gate ended with.
+# shellcheck disable=SC2317  # called from devbox-runpod, a source shellcheck does not follow
+steps_gate_finish() {
+  STEPS_TARGET=runpod
+  STEPS_RAW="$1"
+  steps_gate_code "$1" "$2"
+  steps_record_finish "$1" 1 1
+}
+
+# `--local` with the setup on: devbox_setup_local here, before the steps, so
+# the services start only after the setup passed, as on a target.
+#
+# On by default under CI, off by default on a laptop. MEASURED in consumer CI:
+# a job restores a cached node_modules/ in about a third of the time `npm ci`
+# takes. The first design ran the setup only with --setup, because a fresh
+# runner held no key file, and a setup there would run `npm ci` over the
+# restored tree in every matrix job. The shared workflow now restores the key
+# directory in the same cache as the outputs (`devbox ci cache`), so a
+# restored tree comes with the key that skips the setup, and a miss runs it.
+# On a laptop the checkout is installed already, and a project's setup may
+# call sudo, so the setup there runs only with --setup. A fallback to this
+# machine runs none: both flags need --local.
+#
+# A failed setup ends this run the way a failed remote setup ends it: with the
+# setup's own status, after its own output. It is not devbox_die and not the
+# gate's code, so strict mode maps it to 65, `a step before the gate stopped`,
+# as it maps the remote one. `|| exit` passes the status on itself: a caller
+# under `||` would switch set -e off here.
+steps_setup_local() {
+  devbox_setup_local "devbox verify" || exit
+}
+
+# The gate on this laptop: the same steps, the same runner and the same record
+# as a remote gate (R3), its logs in the private dir and the ledger of
+# ledger_local. It runs as a background job, so a TERM reaches the trap at once:
+# bash runs a trap only after a foreground command ends, so a newer gate's
+# cancel of a gate in the foreground would wait for the whole gate.
+steps_run_local() {
+  local priv root_sum hooks fpid ofd rc=0 n=0
+  priv="$(devbox_gate_private_dir)" || devbox_die 1
+  root_sum="$(printf '%s' "$ROOT" | sha256sum)" || { echo "devbox verify: sha256sum failed, so the gate has no log directory and did not run" >&2; devbox_die 1; }
+  [ "$SETUP_FLAG" = 0 ] || steps_setup_local
+  DEVBOX_STEPS_HOOKS="$(devbox_steps_hooks local "$priv/steps/local-${root_sum:0:16}" "$STEPS_DIR/plan" "$RUN_ID")"
+  # The declared services start in docker before the first step and stop at
+  # the exit, as a workspace's do (learned-selection spec, D8 and D10).
+  # devbox_services_load sources devbox-services. Before the hooks script:
+  # devbox_services_local_up exports each service's URL, which the gate below
+  # inherits, and sets DEVBOX_SERVICES_LOCAL=1, so the hooks start no
+  # workspace service. Its refusal names itself: 2 when docker is absent, 3
+  # when a service did not answer, 1 for another docker failure, and that code
+  # is this run's.
+  if [ -n "${DEVBOX_SERVICES:-}" ] && declare -F devbox_services_load >/dev/null; then
+    devbox_services_load || devbox_die 1
+    STEPS_SERVICES_UP=1
+    devbox_services_local_up "$RUN_ID" || devbox_die "$?"
+  fi
+  hooks="$(DEVBOX_HOOKS_TARGET=local devbox_hooks_script)" || { echo "devbox verify: could not build the hooks of the gate, so it did not run" >&2; devbox_die 1; }
+  STEPS_TARGET=local
+  STEPS_RAW="$STEPS_DIR/local.out"
+  STEPS_LEDGER="$LOCAL_LEDGER"
+  GATE_OWNS_EXIT=1
+  exec {ofd}> >(steps_display "$STEPS_RAW")
+  fpid=$!
+  DEVBOX_LEDGER="$LOCAL_LEDGER" DEVBOX_RESUME=0 DEVBOX_LEDGER_TOOLS="$DEVBOX_LEDGER_TOOLS_DIR" \
+    bash -c "$hooks"$'\n''devbox_environment && devbox_verify' >&"$ofd" &
+  STEPS_JOB_PID=$!
+  exec {ofd}>&-
+  trap steps_on_int INT
+  wait "$STEPS_JOB_PID" || rc=$?
+  STEPS_JOB_PID=""
+  trap - INT
+  # The display must have printed its last line before the verdict. Bounded,
+  # because a child of the gate that outlived it may still hold the pipe.
+  while kill -0 "$fpid" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+  steps_gate_code "$STEPS_RAW" "$rc"
+  steps_record_finish "$STEPS_RAW" 1 1
+  exit "$STEPS_GATE_CODE"
+}
+
+# A run has no local fallback: the laptop load it exists to remove is what a
+# fallback would put back. Every path below that would run here refuses instead.
+#
+# It never returns: the gate's code, or a refusal, ends the run. $1 is the
+# notice a fallback prints once the gate is allowed here. With no
+# .devbox.env, DEVBOX_LOCAL_GATE decides first (D11): concurrent gates of
+# several worktrees once put more test workers on one laptop than it had cores,
+# MEASURED, because a missing .devbox.env ran every gate here with one notice.
+run_local() {
+  local notice="${1-}"
+  if [ "$RUN_MODE" = "1" ]; then
+    echo "devbox run: NOT running '$RUN_SCRIPT' on this machine: no target is configured for $ROOT (.devbox.env missing, or it sets neither DEVBOX_TARGETS nor DEVBOX_RENT)." >&2
+    devbox_die 2
+  fi
+  # A gate on this laptop is not a run on a target, and its own output is in
+  # the developer's terminal: the run file of a fallback goes now.
+  devbox_runfile_remove
+  OWN_EXIT=1
+  devbox_config_load
+  OWN_EXIT=0
+  DEVBOX_ENV="$(devbox_env_find "$ROOT")" || DEVBOX_ENV=""
+  if [ -z "$DEVBOX_ENV" ] && ! devbox_local_gate_allowed "$LOCAL_ONLY"; then
+    devbox_die 2
+  fi
+  [ -z "$notice" ] || echo "$notice" >&2
+  steps_prepare
+  steps_cancel_older
+  ledger_local
+  steps_run_local
+}
+# A gate on this laptop gets the contract of a remote one (resumable gates
+# spec, section 4.1): the tools from this client's own client/share/ledger/,
+# and a fresh ledger in the private dir. A gate script that calls the tools
+# would otherwise fail here on an unset DEVBOX_LEDGER_TOOLS, and only here.
+# Nothing resumes on this laptop: no watchdog stops a local gate. The file is
+# named after a hash of the checkout path, so two worktrees keep two ledgers.
+LOCAL_LEDGER=""
+ledger_local() {
+  local dir root_sum key
+  dir="$(devbox_ledger_dir)" || {
+    echo "devbox verify: the private dir holds no ledgers directory this user owns, so the gate has no ledger to write and did not run" >&2
+    devbox_die 1
+  }
+  root_sum="$(printf '%s' "$ROOT" | sha256sum)" || { echo "devbox verify: sha256sum failed, so the gate has no ledger name and did not run" >&2; devbox_die 1; }
+  LOCAL_LEDGER="$dir/local-${root_sum:0:16}.ledger"
+  ledger_key_of key "$dir/none.$$" || key=-
+  ( umask 077; printf 'key\t%s\nresume\t0\n' "$key" >"$LOCAL_LEDGER" ) || {
+    echo "devbox verify: could not write $LOCAL_LEDGER, so the gate did not run" >&2
+    devbox_die 1
+  }
+}
+# Set the variable named $1 to the ledger key (spec section 3.2), from the
+# forwarded names after $2. $2 is a path that does not exist, the dry run's
+# destination. Returns 1 with a line on stderr when a step of the key fails: a
+# key that left out what it could not read would match a ledger written under
+# other inputs.
+ledger_key_of() {
+  local _var="$1" _dest="$2" _sum
+  shift 2
+  _sum="$(devbox_ledger_key_input "$_here/../../VERSION" "$_dest" "$@" | sha256sum)" || {
+    echo "devbox verify: could not compute the ledger key (the client version, the file list of the sync, .devbox/config.env or a forwarded value could not be read)" >&2
+    return 1
+  }
+  printf -v "$_var" '%s' "${_sum%% *}"
+}
+# The one guard every FALLBACK passes before it calls run_local. `--local` is a
+# person's choice and does not pass here. In strict mode a fallback exits 64 and
+# nothing runs, because the caller would read a laptop result as a remote one.
+local_fallback_guard() {
+  [ "$STRICT" = 1 ] || return 0
+  echo "devbox verify: DEVBOX_STRICT=1 refuses to run the gate on this machine: $1. Nothing ran." >&2
+  devbox_die 64
+}
+
+# `devbox cancel`: this checkout's config, its .devbox.env when it has one, for
+# the address of the older gate's target, and the lane-1 slug its marker is
+# named by. Nothing else of a gate's path runs.
+if [ "$CANCEL_MODE" = 1 ]; then
+  OWN_EXIT=1
+  devbox_config_load
+  OWN_EXIT=0
+  DEVBOX_DEPLOYED=()
+  DEVBOX_RENTED=()
+  DEVBOX_ENV="$(devbox_env_find "$ROOT")" || DEVBOX_ENV=""
+  [ -z "$DEVBOX_ENV" ] || devbox_env_load "$DEVBOX_ENV" || devbox_die 2
+  run_identity
+  trap 'devbox_on_exit devbox_targets_close_all' EXIT
+  cancel_rc=0
+  devbox_cancel_command "$HISTORY_SLUG" "$MACHINE_ID" || cancel_rc=$?
+  devbox_die "$cancel_rc"
+fi
+
+[ "$LOCAL_ONLY" = "1" ] && run_local
+
+# ── the developer's .devbox.env ──────────────────────────────────────────────
+#
+# devbox_env_find holds the lookup and its incident: a linked worktree borrows
+# the main checkout's file, because a worktree holds no gitignored file.
+#
+# The file is DATA, read by devbox_env_load, and never sourced. An older client
+# sourced it, so a gate password that held `$`, a quote or a backtick broke the
+# run, or ran as code on this laptop. The loader also unsets every key before it
+# reads the file: a value exported by some earlier shell must not stand in for a
+# line the file is missing, and an exported RUNPOD_KEY once did.
+DEVBOX_ENV="$(devbox_env_find "$ROOT")" || DEVBOX_ENV=""
+if [ -z "$DEVBOX_ENV" ]; then
+  if [ -n "$FORCE_TARGET" ]; then
+    echo "devbox verify: --target $FORCE_TARGET needs a .devbox.env in $ROOT or beside its git common dir; nothing ran" >&2
+    devbox_die 2
+  fi
+  local_fallback_guard "no .devbox.env in $ROOT"
+  run_local "devbox verify: no .devbox.env in $ROOT, running the gate locally"
+fi
+# In strict mode the environment wins over .devbox.env, for each DEVBOX_* key
+# of the file's list and each DEVBOX_TARGET_<NAME>. devbox_env_load reads the
+# pairs after the file and checks them like its lines. A key only the file sets
+# still comes from the file. RUNPOD_KEY and HCLOUD_TOKEN are not DEVBOX_* names,
+# so they come only from the file, in both modes.
+DEVBOX_ENV_KEEP=()
+if [ "$STRICT" = 1 ]; then
+  devbox_env_keep_from_environment
+fi
+devbox_env_load "$DEVBOX_ENV" || devbox_die 2
+if [ -z "$FORCE_TARGET" ] && [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ] && [ "${#DEVBOX_RENTED[@]}" -eq 0 ]; then
+  local_fallback_guard "$DEVBOX_ENV sets neither DEVBOX_TARGETS nor DEVBOX_RENT"
+  [ "$RUN_MODE" = "1" ] || echo "devbox verify: $DEVBOX_ENV sets neither DEVBOX_TARGETS nor DEVBOX_RENT, running the gate locally" >&2
+  run_local
+fi
+case "$FORCE_TARGET" in
+  "") ;;
+  runpod)
+    [ -n "${RUNPOD_KEY:-}" ] || { echo "devbox runpod: RUNPOD_KEY is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
+  hetzner)
+    [ -n "${HCLOUD_TOKEN:-}" ] || { echo "devbox hetzner: HCLOUD_TOKEN is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
+  *)
+    case " ${DEVBOX_DEPLOYED[*]} " in *" $FORCE_TARGET "*) ;; *)
+      echo "devbox verify: --target $FORCE_TARGET: $DEVBOX_ENV lists no such target. Its DEVBOX_TARGETS are: ${DEVBOX_DEPLOYED[*]:-none}; runpod and hetzner are the rented ones; nothing ran" >&2
+      devbox_die 2 ;;
+    esac ;;
+esac
+if [ "$FORCE_TARGET" = runpod ] || [ "$FORCE_TARGET" = hetzner ] || [ "${#DEVBOX_RENTED[@]}" -gt 0 ]; then
+  # A rental key is read only from this file, and it reaches no child: the
+  # loader set it without export, and readonly keeps a later line from
+  # replacing it.
+  [ -z "${RUNPOD_KEY:-}" ] || readonly RUNPOD_KEY
+  [ -z "${HCLOUD_TOKEN:-}" ] || readonly HCLOUD_TOKEN
+fi
+# devbox_config_load refuses a bad config.env with `return 2`, which ends this
+# script through set -e. The flag makes that 2 devbox's own config code.
+OWN_EXIT=1
+devbox_config_load
+OWN_EXIT=0
+
+# ── one rule per value that crosses to the host ─────────────────────────────
+#
+# require_safe_name, require_env_name, is_uint, require_uint and
+# require_safe_token live in lib/devbox-lib.sh since protocol 6, beside the
+# incidents that shaped each rule, because devbox-gate and gate-root apply the
+# same rules on the host. This name starts every refusal they print here. Since
+# protocol 6 each refusal also sets OWN_EXIT, so strict mode maps its 2 to 66.
+DEVBOX_GUARD_WHO="devbox verify"
+
+if [ "$RUNPOD_ACTION" = down ] || [ "$RUNPOD_ACTION" = status ]; then
+  # shellcheck source=/dev/null
+  source "$_here/devbox-runpod"
+  devbox_die "$?"
+fi
+# The rented Hetzner server is a target this run reaches with the gate
+# transport, so devbox-hetzner defines functions and runs nothing when sourced.
+# `status` and `down` need only the API.
+if [ "$FORCE_TARGET" = hetzner ] || [[ " ${DEVBOX_RENTED[*]-} " == *" hetzner "* ]]; then
+  # shellcheck source=client/libexec/devbox-hetzner
+  source "$_here/devbox-hetzner"
+fi
+if [ "$HETZNER_ACTION" = down ] || [ "$HETZNER_ACTION" = status ]; then
+  hetzner_rc=0
+  hetzner_action "$HETZNER_ACTION" || hetzner_rc=$?
+  devbox_die "$hetzner_rc"
+fi
+
+# ── a client older than the checkout's pin ──────────────────────────────────
+#
+# MEASURED: many worktrees ran a client several releases older than the one
+# their project pinned, out of their own node_modules. A worktree keeps the client
+# it installed until its dependencies are installed again, and nothing told
+# the developer or the agent that it was old. One line names the gap, and the
+# run goes on: a client of the same major speaks the same protocol.
+#
+# The pin is the @launchwrighthq/devbox-client entry of the root package.json,
+# or else the devbox-client requirement of pyproject.toml, read with sed: a
+# laptop may have no JSON or TOML reader. A tag (#vX.Y.Z, @vX.Y.Z), a
+# refs/tags/vX.Y.Z URL, ==X.Y.Z or a plain X.Y.Z is read. Any other pin, such
+# as a branch, prints nothing.
+client_pin() {
+  local value="" re='([0-9]+)\.([0-9]+)\.([0-9]+)' tag='[#@]v' url='/refs/tags/v' eq='==[[:space:]]*'
+  if [ -f package.json ]; then
+    value="$(sed -n 's/.*"@launchwrighthq\/devbox-client"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json)"
+  fi
+  if [ -z "$value" ] && [ -f pyproject.toml ]; then
+    value="$(sed -n 's/.*"\(devbox-client[[:space:]]*[@=][^"]*\)".*/\1/p' pyproject.toml)"
+  fi
+  value="${value%%$'\n'*}"
+  if [[ "$value" =~ ^$re$ ]] || [[ "$value" =~ $tag$re$ ]] || [[ "$value" =~ $url$re ]] || [[ "$value" =~ $eq$re$ ]]; then
+    printf '%s.%s.%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+  fi
+}
+# 0 when the version $1 is lower than $2, both X.Y.Z. 10# reads 08 as eight,
+# where bash arithmetic would refuse it as an octal number.
+version_lower() {
+  local i x y
+  local -a a=() b=()
+  IFS=. read -r -a a <<<"$1"
+  IFS=. read -r -a b <<<"$2"
+  for i in 0 1 2; do
+    x=$((10#${a[i]})); y=$((10#${b[i]}))
+    [ "$x" -eq "$y" ] || { [ "$x" -lt "$y" ]; return; }
+  done
+  return 1
+}
+# A client with no VERSION file beside it names no version, and says nothing.
+client_running="$(cat -- "$_here/../../VERSION" 2>/dev/null)" || client_running=""
+client_pinned="$(client_pin)"
+if [[ "$client_running" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ -n "$client_pinned" ] \
+   && version_lower "$client_running" "$client_pinned"; then
+  echo "==> devbox: this worktree runs devbox-client $client_running, and the checkout pins $client_pinned; install the dependencies again"
+fi
+
+require_safe_name "DEVBOX_PROJECT" "${DEVBOX_PROJECT:-}" "$DEVBOX_CONFIG"
+# DEVBOX_WANT_TOKENS and DEVBOX_MIN_TOKENS come from that same committed file,
+# and the last ssh in this script sends both to the `run` verb, which hands them
+# to `devbox-pool run` as root on the shared devbox. Before the gate account that
+# was one command string a root shell parsed. Read with a default, because
+# `set -u` kills an unguarded read: a profile that omits one died on the echo
+# below with "unbound variable" instead of naming the file to fix. devbox-gate,
+# gate-root and devbox-pool apply this same rule on their own side, and those
+# checks do not make this one redundant: a refusal here names the file to fix
+# before anything has crossed.
+#
+# Both keys are optional. Each project guessed its count once, and the guesses
+# were wrong both ways, MEASURED (docs/specs/2026-11-15-prep-throughput-design.md
+# section 1.1): hosts held every token with a run queued while most of their
+# cores stood idle, and one small grant used several times its count in cores.
+# A pressure host now sizes the grant itself, so a guess there can only cap it.
+# Unset, the floor is 2, the least worker hint a pressure host grants, or the
+# explicit want when that is lower, so the two never cross. Unset, the want is
+# chosen per target from its probe (join_want), and the probe asks for the floor.
+WANT_AUTO=0
+MIN_AUTO=0
+if [ -z "${DEVBOX_WANT_TOKENS:-}" ]; then WANT_AUTO=1; fi
+if [ -z "${DEVBOX_MIN_TOKENS:-}" ]; then
+  MIN_AUTO=1
+  DEVBOX_MIN_TOKENS=2
+  if [ "$WANT_AUTO" = 0 ] && is_uint "$DEVBOX_WANT_TOKENS" && [ "$DEVBOX_WANT_TOKENS" -lt 2 ]; then
+    DEVBOX_MIN_TOKENS="$DEVBOX_WANT_TOKENS"
+  fi
+fi
+[ "$WANT_AUTO" = 0 ] || DEVBOX_WANT_TOKENS="$DEVBOX_MIN_TOKENS"
+require_uint "DEVBOX_WANT_TOKENS" "${DEVBOX_WANT_TOKENS:-}" "$DEVBOX_CONFIG"
+require_uint "DEVBOX_MIN_TOKENS" "${DEVBOX_MIN_TOKENS:-}" "$DEVBOX_CONFIG"
+# The gate's wall-clock limit. The watchdog on a deployed target stops
+# a gate that runs past it. MEASURED: pytest runs spun at 100% of one core in
+# an endless loop until a person noticed, and no rule bounded a gate's wall
+# clock. Checked here, by the rule devbox-gate and gate-root apply again, so a
+# refusal names the file to fix before anything has crossed.
+# The default is 7200. At 3600, large gates on a busy host ran at their CPU
+# limit for most of the hour, so a slow gate that still did work came close to
+# the stop. The stall rule still stops a gate that does no work, whatever this
+# limit says.
+GATE_MAX_SECONDS="${DEVBOX_GATE_MAX_SECONDS:-7200}"
+require_gate_max_seconds "$GATE_MAX_SECONDS" "$DEVBOX_CONFIG"
+# A run is one test file or one scenario, so it asks for the floor and leaves
+# the rest of the shared pool to the gates queued behind it.
+GRANT_WANT="$DEVBOX_WANT_TOKENS"
+[ "$RUN_MODE" = "1" ] && GRANT_WANT="$DEVBOX_MIN_TOKENS"
+
+# ── Git LFS pointers, before anything reaches the host ──────────────────────
+#
+# The sync below is rsync of the WORKING TREE, so a checkout that never ran
+# `git lfs pull` ships each LFS file as its 130-byte pointer text. The gate on
+# the host then reads that text as the file, whatever the file claims to be.
+# A checkout that never ran `git lfs pull` ships pointer text, and the gate
+# reads that text as content. So this is refused here, while nothing on the
+# host has been created.
+#
+# Only a path a `.gitattributes` routes through `filter=lfs` is read, and only
+# its first 42 bytes: a pointer text outside such a path is ordinary content.
+lfs_pointers() {
+  local path _attr value head42
+  git grep -q 'filter=lfs' -- ':(glob).gitattributes' ':(glob)**/.gitattributes' || return 0
+  git ls-files -z | git check-attr -z --stdin filter |
+    while IFS= read -r -d '' path && IFS= read -r -d '' _attr && IFS= read -r -d '' value; do
+      if [ "$value" != "lfs" ] || [ ! -f "$path" ] || [ -L "$path" ]; then continue; fi
+      # NUL bytes are dropped before the substitution: a real binary has them in
+      # its first 42 bytes, and bash warned "ignored null byte in input" once per
+      # such file on every run. A pointer holds no NUL, so the test is unchanged.
+      head42="$(head -c 42 -- "$path" | tr -d '\000')"
+      if [ "$head42" = "version https://git-lfs.github.com/spec/v1" ]; then printf '%s\n' "$path"; fi
+    done
+}
+# A failed read is refused too: an empty answer from a broken git would pass
+# every pointer through as though the tree held none.
+pointers="$(lfs_pointers)" || {
+  echo "devbox verify: could not list the Git LFS paths in $ROOT (git ls-files or git check-attr failed), so this run cannot prove it ships no pointer file" >&2
+  devbox_die 9
+}
+if [ -n "$pointers" ]; then
+  {
+    echo "devbox verify: refusing to sync ${DEVBOX_PROJECT}: these files are Git LFS pointers, not their content, and rsync would ship the pointer text to the target:"
+    printf '%s\n' "$pointers" | head -n 20 | sed 's/^/  /'
+    echo "  $(printf '%s\n' "$pointers" | wc -l) file(s) in all. Run 'git lfs pull' in $ROOT, then verify again."
+    echo "  git-lfs missing? apt install git-lfs (Debian, Ubuntu) or brew install git-lfs (macOS), then 'git lfs install --local'."
+  } >&2
+  devbox_die 9
+fi
+
+# ── the developer's queue settings ───────────────────────────────────────────
+#
+# Both keys are validated even when the feature is off, because a typo in a
+# gitignored file is otherwise a preference that silently does nothing.
+QUEUE_WAIT="${DEVBOX_MAX_QUEUE_WAIT:-0}"
+# It lands in `devbox-pool run --max-wait $N`, one string that runs as root on
+# the shared devbox, and in a bash arithmetic context below. Same rule, and the
+# same reason, as DEVBOX_WANT_TOKENS above.
+require_uint "DEVBOX_MAX_QUEUE_WAIT" "$QUEUE_WAIT" "$DEVBOX_ENV"
+QUEUE_ACTION="${DEVBOX_QUEUE_FULL_ACTION:-fail}"
+case "$QUEUE_ACTION" in
+  local|fail) ;;
+  *) echo "devbox verify: refusing DEVBOX_QUEUE_FULL_ACTION '$QUEUE_ACTION' from $DEVBOX_ENV: write local, or fail, which is the default" >&2; devbox_die 2 ;;
+esac
+# A run waits for its tokens with no ceiling: the ceiling's only purpose is the
+# local fallback, and a run has none.
+[ "$RUN_MODE" = "1" ] && QUEUE_WAIT=0
+# The head start of the target that ran this worktree last (spec section 3.2):
+# its workspace is warm, so its run syncs the changed files and skips most of
+# the setup, where another target uploads the whole checkout and runs the full
+# setup. 0 turns it off. It lands in bash arithmetic below, so it is checked
+# like the ceiling.
+AFFINITY_GRACE="${DEVBOX_AFFINITY_GRACE:-60}"
+require_uint "DEVBOX_AFFINITY_GRACE" "$AFFINITY_GRACE" "$DEVBOX_ENV"
+# The interval of the probe a waiting run sends each target it skipped for a
+# reason that can pass (docs/specs/2026-11-15-rejoin-skipped-targets-design.md).
+# devbox_env_load refused a value that is not a whole number. 0 turns it off.
+REJOIN_SECONDS="${DEVBOX_REJOIN_SECONDS:-30}"
+# The lane wait on each target. It lands in the `lock` verb, a word the host
+# checks again, and in bash arithmetic below, a context that evaluates
+# whatever text it is given. An operator exporting it by hand is one typo away
+# from either.
+LOCK_WAIT="${DEVBOX_LOCK_WAIT:-3600}"
+require_uint "DEVBOX_LOCK_WAIT" "$LOCK_WAIT" "the environment"
+# How long the join lines wait for a grant before they are shown (join_say).
+# 0 shows each line as its target is joined. It lands in bash arithmetic
+# below, so it is checked like the lane wait.
+JOIN_QUIET_SECONDS="${DEVBOX_JOIN_QUIET_SECONDS:-10}"
+require_uint "DEVBOX_JOIN_QUIET_SECONDS" "$JOIN_QUIET_SECONDS" "the environment"
+
+# ── what this project needs from the workspace image ─────────────────────────
+#
+# A project's first remote run reported green after a set of its tests errored
+# on an image that lacked a required system tool, and the skip count changed
+# with no warning. A gate that is quietly weaker
+# than the local one is worse than no remote gate, so the image is proven before
+# the sync rather than assumed.
+#
+# Space separated, which is the format the profile commits. The array is read
+# first and checked second, so no token reaches a host before every token has
+# passed: this list is committed, so any contributor edits it, and each token
+# was once part of one command string that another machine's shell parsed as
+# root. Each one now crosses as one word of the `check-requires` verb, which
+# devbox-gate and gate-root check again.
+#
+# Unset means the project declares nothing, and then the probe asks nothing. A
+# project that has not adopted the key must not start paying an ssh for it.
+REQUIRES=()
+if [ -n "${DEVBOX_REQUIRES:-}" ]; then
+  read -r -a REQUIRES <<<"$DEVBOX_REQUIRES" || true
+  for tok in ${REQUIRES[@]+"${REQUIRES[@]}"}; do
+    require_safe_token "a DEVBOX_REQUIRES token" "$tok" "$DEVBOX_CONFIG"
+  done
+fi
+
+# Run the gate HERE instead, but only when this machine can really run it.
+#
+# This is the one local path a BUSY MACHINE chooses on the developer's behalf.
+# `verify --local` and a .devbox.env that names no target are paths a PERSON
+# chose, and they are deliberately left alone. A fallback that ran here
+# without checking would reproduce the incident this project exists to prevent,
+# tests ERRORING under a green gate, reached through queue depth
+# instead of through a missing image.
+#
+# It returns 1 when the fallback is REFUSED, and never returns at all when it
+# is taken. A caller reading that 1 keeps waiting on a target, because a slow
+# gate is a cost and a weak gate is a wrong answer.
+#
+# FALLBACK_FROM names what this run would have used instead: one target, or
+# "the targets" when none could take the gate. FALLBACK_STAY is the line a
+# refused fallback ends with, and it never promises a wait that will not happen:
+# with no target to wait on, the run exits 8 after it.
+FALLBACK_FROM="the targets"
+FALLBACK_STAY="so the gate does not run here, and no target can take it either."
+queue_fallback() {
+  local why="$1" out="" rc=0 checked_requires=0
+  # DEVBOX_REQUIRES cannot express this. Its three token forms are a path, a
+  # name on PATH and a version pin, and none of them can say "a provisioned
+  # Postgres role with its DSN exported". The remote path is the only one that
+  # provisions that, further down this file where ensure-workspace runs, so a
+  # fallback here used to call run_local with no $DEVBOX_DB_URL_VAR set at
+  # all. MEASURED: a project skipped its database tests and still exited 0
+  # that way. This machine cannot provision what the
+  # workspace provisions, and there is no way to ask a laptop whether it
+  # already has one configured by hand, so this is refused the same way an
+  # unmet DEVBOX_REQUIRES token is refused below: never probe for one, just
+  # stay remote and say what is missing. `devbox verify --local` is the
+  # escape hatch for a developer who knows their own machine is fine.
+  if [ "${DEVBOX_NEEDS_POSTGRES:-0}" = "1" ]; then
+    {
+      echo "devbox verify: NOT running $DEVBOX_PROJECT's gate on this machine."
+      echo "  $why"
+      # Defaulted rather than read bare. Under `set -u` a bare read of an
+      # unset name ends the run with a raw "unbound variable" in the middle of
+      # the sentence explaining why the gate stayed remote. The developer then
+      # loses the refusal that names the file to fix, which is the same
+      # failure the DEVBOX_WANT_TOKENS read above records against itself.
+      echo "  DEVBOX_SERVICES names postgres in $DEVBOX_CONFIG: a gate here would run with \$${DEVBOX_DB_URL_VAR:-DATABASE_URL} unset, because only a target provisions the Postgres role and database behind it."
+      echo "  MEASURED: a project skipped its database tests and still exited 0 that way."
+      echo "  $FALLBACK_STAY"
+      echo "  run 'devbox verify --local' if you know this machine already has one configured, or raise DEVBOX_MAX_QUEUE_WAIT in $DEVBOX_ENV."
+    } >&2
+    return 1
+  fi
+  if [ "${#REQUIRES[@]}" -gt 0 ]; then
+    checked_requires=1
+    # Reached through bash and its real path, not through the CLI on PATH: a
+    # wheel install carries no exec bit, and a PATH lookup would find
+    # whichever client another project vendored.
+    out="$(bash "$_here/devbox-requires-local" "${REQUIRES[@]}" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      {
+        echo "devbox verify: NOT running $DEVBOX_PROJECT's gate on this machine."
+        echo "  $why"
+        printf '%s\n' "$out"
+        echo "  a gate here would skip or ERROR the tests those requirements cover, and could still report green: that is what DEVBOX_REQUIRES exists to stop."
+        echo "  $FALLBACK_STAY"
+        echo "  install what is missing here, or raise DEVBOX_MAX_QUEUE_WAIT in $DEVBOX_ENV."
+      } >&2
+      return 1
+    fi
+  fi
+  # Here and not at the top: a fallback refused above keeps waiting on a target,
+  # which is what strict mode wants, so only the run_local below is refused.
+  local_fallback_guard "$why, and DEVBOX_QUEUE_FULL_ACTION=local would run it here"
+  {
+    echo "devbox verify: running $DEVBOX_PROJECT's gate on THIS machine instead of $FALLBACK_FROM."
+    echo "  $why"
+    # States what was actually checked, never "covers the same code as the
+    # remote one": that equivalence claim is exactly what a declared postgres
+    # disproves above, and an empty or all-whitespace DEVBOX_REQUIRES used to
+    # reach this line having checked nothing at all while it was still
+    # reported as "every token is satisfied here".
+    if [ "$checked_requires" -eq 1 ]; then
+      echo "  every DEVBOX_REQUIRES token is satisfied here: $DEVBOX_REQUIRES. DEVBOX_SERVICES names no postgres, so nothing else about this machine was checked."
+    else
+      echo "  DEVBOX_REQUIRES names nothing to check here, and DEVBOX_SERVICES names no postgres, so nothing about this machine was checked before running its gate."
+    fi
+  } >&2
+  run_local
+}
+
+# ── the plan, and one gate per checkout ──────────────────────────────────────
+#
+# Before any target is asked, the forced RunPod target included: a gate whose
+# every step carries asks no host, and the older gate of this checkout is
+# cancelled before this one joins a queue. A rental's up, status or down runs
+# no gate, so it plans nothing.
+if [ -z "$RUNPOD_ACTION$HETZNER_ACTION" ]; then
+  steps_prepare
+  steps_cancel_older
+fi
+
+if [ "$FORCE_TARGET" = runpod ]; then
+  devbox_runfile_phase rent runpod - "$ROOT" "$RUNFILE_MODE"
+  # shellcheck source=/dev/null
+  source "$_here/devbox-runpod"
+  devbox_die "$?"
+fi
+
+run_identity
+DEVBOX_RUNFILE_RUN="$RUN_ID"
+
+# Every call below goes to the gate account through devbox-transport, sourced
+# at the top: one verb and its words, never a command string for a remote
+# shell. devbox-targets, sourced at the top, probes every deployed target and
+# chooses one.
+devbox_targets_check || devbox_die 2
+
+# ── the handshake, this laptop's half ────────────────────────────────────────
+#
+# Asked of every deployed target, before anything is synced or created, as the
+# first two words of its probe line. Client and server each read
+# DEVBOX_PROTOCOL_VERSION from their OWN copy of the shared library, and the
+# release major moves with it, so a host of another major answers with a
+# different number here. The second field, the library's sha256, is a report:
+# a laptop on one minor release and a host on another load different bytes of
+# one protocol, and that is how releases are meant to roll out.
+#
+# A protocol mismatch refuses that target rather than warns, because the damage
+# is silent and shared. devbox_slug names the container, the volume, the Postgres role and
+# the database, and devbox_pg_ident truncates that slug from the left to fit
+# Postgres's 63-byte limit, keeping the last seven characters because they are
+# the only part that tells two worktrees apart. A client and a server that
+# disagree about either algorithm put two checkouts on ONE Postgres role while
+# their container names stay distinct, which is the collision devbox_pg_ident's
+# own comment records as already having happened once. A warning would be read
+# after both gates had written to the same database.
+#
+# The parse and the comparison are devbox_handshake_verdict's, in the shared
+# library, called by devbox_select. Three hand-written copies of one protocol
+# rule is what left devbox-gc's copy a field behind, so that it read a correct
+# two-field answer as no version at all and exited 5 on every run.
+#
+# The function is guarded rather than called blind, because a library copy on
+# THIS laptop that predates the handshake carries neither DEVBOX_PROTOCOL_VERSION
+# nor this function. An unguarded read of that variable died with a raw "unbound
+# variable" under `set -u`, and an unguarded call reports "command not found":
+# either way the one case the handshake exists to explain was the one case it
+# could not report. A stale library here is a client-side repair, which no
+# `devbox server install` can make, so this names that fix.
+if ! declare -F devbox_handshake_verdict >/dev/null 2>&1; then
+  echo "devbox verify: $DEVBOX_LIB carries no devbox_handshake_verdict, so this client predates the handshake. Reinstall or update the devbox client on this machine." >&2
+  devbox_die 5
+fi
+
+# ── the joins: a lane and a place in the queue of every eligible target ──────
+#
+# A run waits in the queue of every eligible target at once and runs on the
+# first whose pool grants (spec section 3). MEASURED: tickets waited up to tens
+# of minutes in the queue of a full target while a second target ran at about a
+# third of its CPU, because the target was chosen once from a probe and the
+# choice was final.
+#
+# One join per target, each a background job with its own target selected:
+#   1. `lock <wait> <lane slugs>`: the host takes the first free lane of this
+#      worktree and answers `LOCKED <slug>`, then holds that lane's flock until
+#      the session's stdin ends. A dropped laptop drops the session, and the
+#      lock with it, with no stale state to reap.
+#   2. `run` in hold mode: the pool queues as it always did, and at its grant
+#      prints `devbox-pool: held <granted> <want>` on stderr and waits for one
+#      line on stdin. `go` starts the gate in the process that holds the grant;
+#      `abort`, or the end of stdin, releases the grant at once.
+# The first `held` line read wins. Every other join is aborted on the spot, so
+# a duplicate grant costs one poll of tokens on the other host.
+#
+# This shell holds both stdins: one fifo each, opened read-write, so neither
+# open blocks on the other end and a fifo keeps what is written to it until the
+# job's ssh reads it. Every job closes every fd this shell opened for another
+# join first, or that join's stdin would never reach its end.
+JOIN_DIR=""
+JOINED=()
+JOIN_FDS=()
+JOIN_T0=""
+WINNER=""
+declare -A JOIN_LOCK_FD=() JOIN_RUN_FD=() JOIN_PID=() JOIN_STATE=()
+
+# The want the `run` verb sends to target $1. An explicit DEVBOX_WANT_TOKENS,
+# and every `devbox run`, send GRANT_WANT as before. With the key unset it comes
+# from the pool total of the target's probe (JOIN_FACT), read by its admission
+# rule (JOIN_ADMISSION). A pressure host caps its worker hint at the want, so a
+# want below its total takes workers from a gate alone on the host: the want is
+# the total. A token host grants the want only while that many tokens are free,
+# so a want of its total would wait for an empty pool on every run: the want is
+# half the total, which lets two such gates run at once, and never under the
+# floor. A host older than the admission record sends none, and it admits on
+# tokens. A target with no total in its probe gets GRANT_WANT, the floor.
+# Trade-off: the probe went out before the total was known, with the floor as
+# its want, so on a token host a `now` verdict can still mean a wait of up to
+# the pool's DEVBOX_MIN_WAIT, after which the pool grants what is free.
+# shellcheck disable=SC2317  # called from join_job, which runs in the background
+join_want() {
+  local name="$1" tokens total want
+  if [ "$WANT_AUTO" = 0 ] || [ "$RUN_MODE" = 1 ]; then printf '%s' "$GRANT_WANT"; return 0; fi
+  read -r _ _ tokens _ <<<"${JOIN_FACT[$name]-}"
+  total="${tokens#*/}"
+  if ! [[ "$total" =~ ^[1-9][0-9]*$ ]]; then printf '%s' "$GRANT_WANT"; return 0; fi
+  if [ -n "${JOIN_ADMISSION[$name]-}" ] && devbox_admission_parse "admission ${JOIN_ADMISSION[$name]}" \
+     && [ "$ADMISSION_RULE" = pressure ]; then
+    want="$total"
+  else
+    want=$((total / 2))
+  fi
+  [ "$want" -ge "$DEVBOX_MIN_TOKENS" ] || want="$DEVBOX_MIN_TOKENS"
+  printf '%s' "$want"
+}
+
+# The job of one join. $1 the target, $2 the max wait the pool is sent. It
+# writes what happened into its directory: `lane` once it holds one, `end`
+# when it stopped before a run, and `run.rc` when its run ended. `run.err` is
+# a copy of the run's stderr, which also reaches the developer as it streams.
+#
+# Every `kill` here names a process that may have ended already, and that end
+# is the one asked for, so its "no such process" is dropped with 2>/dev/null.
+# `set +e`: each status here is read as data, and a job that died on one would
+# leave its join neither ended nor running.
+#
+# Braces, not a subshell body, and only ever started with `&`, which forks the
+# one process that runs it. A `( ... )` body forked twice, and the first
+# process held every fd this shell had opened while it waited for the second:
+# MEASURED, the gate's stdin never reached its end, and the run hung after
+# `go`.
+# shellcheck disable=SC2317  # started in the background by join_start
+join_job() {
+  set +e
+  local name="$1" maxwait="$2" d="$JOIN_DIR/$1" f answer slug lpid rpid efd tpid ofd opid="" p n rc
+  for f in "${JOIN_FDS[@]}"; do exec {f}>&-; done
+  # The address was checked by devbox_targets_check, and its message went out
+  # then; this second use only selects the target in this job.
+  devbox_target_use "$name" >/dev/null 2>&1 || { echo "its address is not an address" >"$d/end"; exit 0; }
+  join_fifo_reader "$d/lock.in"
+  devbox_gate_spawn lock "$LOCK_WAIT" "${LANE_SLUGS[@]}" <&"$JOIN_READER" >"$d/lock.out" 2>"$d/lock.err" \
+    || { echo "the lock could not be sent" >"$d/end"; exit 0; }
+  exec {JOIN_READER}<&-
+  lpid="$GATE_SPAWN_PID"
+  answer=""
+  while :; do
+    answer="$(sed -n '/^LOCKED/{p;q;}' "$d/lock.out")"
+    [ -z "$answer" ] || break
+    if [ -e "$d/abort" ]; then kill -KILL "$lpid" 2>/dev/null; exit 0; fi
+    if ! kill -0 "$lpid" 2>/dev/null; then
+      # A LOCKED line written just before the exit is read once more.
+      answer="$(sed -n '/^LOCKED/{p;q;}' "$d/lock.out")"
+      [ -n "$answer" ] || { echo lock >"$d/end"; exit 0; }
+      break
+    fi
+    sleep 0.2
+  done
+  slug="${answer#LOCKED}"
+  slug="${slug# }"
+  # The host answers with one of the slugs it was sent. Anything else is not a
+  # lane of this worktree, and a run in it would take another workspace's tree.
+  # A bare LOCKED is the answer of a lock with no lanes: it ends the join here,
+  # where waiting for a lane name would hold the lane and this run forever.
+  case " ${LANE_SLUGS[*]} " in *" ${slug:-?} "*) ;; *)
+    echo "the lock answered '$answer', which names no lane of this worktree" >"$d/end"
+    exit 0 ;;
+  esac
+  printf '%s\n' "$slug" >"$d/lane.tmp" && mv -f "$d/lane.tmp" "$d/lane"
+  [ ! -e "$d/abort" ] || exit 0
+  exec {efd}> >(gate_err_display "$d/run.err")
+  tpid=$!
+  # A gate's stdout carries the runner's result lines, which the record reads
+  # from run.out and the reader never sees. A run's stdout is its command's
+  # own, and passes untouched.
+  if [ "$STEPS_ACTIVE" = 1 ]; then
+    exec {ofd}> >(steps_display "$d/run.out")
+    opid=$!
+  else
+    exec {ofd}>&1
+  fi
+  join_fifo_reader "$d/run.in"
+  devbox_gate_spawn run "$slug" "$DEVBOX_PROJECT" "$(join_want "$name")" "$DEVBOX_MIN_TOKENS" "$maxwait" \
+    "$GATE_MAX_SECONDS" "$GATE_MODE" "$HISTORY_SLUG" "$RUN_ID" <&"$JOIN_READER" 2>&"$efd" >&"$ofd" \
+    || { exec {efd}>&- {ofd}>&-; echo "the run could not be sent" >"$d/end"; exit 0; }
+  exec {JOIN_READER}<&-
+  rpid="$GATE_SPAWN_PID"
+  printf '%s\n' "$rpid" >"$d/run.pid"
+  exec {efd}>&- {ofd}>&-
+  rc=""
+  while kill -0 "$rpid" 2>/dev/null; do
+    if [ -e "$d/abort" ]; then
+      # A held grant ends on the abort line at once. A pool still in its queue
+      # reads no stdin, so the session is dropped: SIGKILL, because ssh prints
+      # a line on any signal it catches, and this run's terminal is not the
+      # place for it.
+      #
+      # bash prints `line N: <pid> Killed <command>` on its stderr when it
+      # reaps a job that a signal ended, and the job's ssh is that job.
+      # MEASURED: every join that lost printed that line, with the whole ssh
+      # command, on the terminal of the gate that won. The reap is the wait in
+      # the same group as the kill, whose stderr goes nowhere.
+      n=0
+      while kill -0 "$rpid" 2>/dev/null && [ "$n" -lt 5 ]; do sleep 0.2; n=$((n + 1)); done
+      { kill -KILL "$rpid"; wait "$rpid"; } 2>/dev/null
+      rc=$?
+      break
+    fi
+    sleep 0.2
+  done
+  [ -n "$rc" ] || { wait "$rpid"; rc=$?; }
+  printf '%s\n' "$rc" >"$d/run.rc.tmp"
+  # The tee must have written its last line before run.rc says the run ended.
+  # Bounded, because a killed ssh's child may still hold the pipe, and a job
+  # that never ends holds this run's exit. The display of the gate's stdout
+  # likewise, because the record reads run.out once run.rc is there.
+  for p in "$tpid" $opid; do
+    n=0
+    while kill -0 "$p" 2>/dev/null && [ "$n" -lt 25 ]; do sleep 0.2; n=$((n + 1)); done
+    kill "$p" 2>/dev/null
+  done
+  mv -f "$d/run.rc.tmp" "$d/run.rc"
+}
+
+# Open fifo $1 read-only in JOIN_READER, for a job's ssh, without blocking. A
+# plain `<fifo` blocks until some process holds the write end, and this shell
+# closes its end when it aborts the join: a join aborted before its job reached
+# that open would hang the job, and with it this run's exit. The job's own
+# read-write open is the writer for that one moment, and it closes it at once,
+# so the reader still sees the end of the stream when this shell closes its end.
+JOIN_READER=""
+join_fifo_reader() {
+  local rw
+  exec {rw}<>"$1"
+  exec {JOIN_READER}<"$1"
+  exec {rw}>&-
+}
+
+# Join one target: its two fifos, its fds, its job. $1 the target, $2 the max
+# wait for its pool, $3 the line that says why it is joined.
+join_start() {
+  local name="$1" d lfd rfd
+  # Here and not in join_targets: the wait for a target to clear joins its
+  # first target through rejoin_read, with no join_targets before it.
+  if [ -z "$JOIN_DIR" ]; then
+    JOIN_DIR="$PROBE_DIR/join"
+    mkdir -m 700 "$JOIN_DIR"
+  fi
+  d="$JOIN_DIR/$name"
+  rm -rf "$d"
+  mkdir -m 700 "$d"
+  mkfifo -m 600 "$d/lock.in" "$d/run.in"
+  exec {lfd}<>"$d/lock.in"
+  exec {rfd}<>"$d/run.in"
+  JOIN_FDS+=("$lfd" "$rfd")
+  JOIN_LOCK_FD[$name]="$lfd"
+  JOIN_RUN_FD[$name]="$rfd"
+  join_job "$name" "$2" &
+  JOIN_PID[$name]=$!
+  JOIN_STATE[$name]=lock
+  JOINED+=("$name")
+  [ -n "$JOIN_T0" ] || JOIN_T0="$SECONDS"
+  join_say "==> devbox: queuing on $name$3"
+}
+
+# The join lines are held until JOIN_QUIET_SECONDS after the first join, and a
+# grant within that time drops them. MEASURED: agents that ran gates read
+# `queuing on <t>: no usable queue estimate, so this run waits in its queue`
+# and `waiting up to 60s on <t> alone` and told their operator the devbox was
+# busy, again and again, while every host stood mostly idle and the grant came
+# about 3 seconds later. A run with no grant by then shows one line with its
+# wait so far, then every held line, so a real wait is visible within the
+# quiet time and still names each target's answer. An exit before any grant
+# shows them too (cleanup_probe), so the reader sees why no target took it.
+JOIN_HELD=()
+JOIN_HOLDING=1
+[ "$JOIN_QUIET_SECONDS" -gt 0 ] || JOIN_HOLDING=0
+join_say() {
+  if [ "$JOIN_HOLDING" = 1 ]; then
+    JOIN_HELD+=("$1")
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# Show the held lines, under one line with the wait so far. Every later line
+# is shown at once.
+join_show_held() {
+  local line
+  [ "${#JOIN_HELD[@]}" -gt 0 ] || return 0
+  JOIN_HOLDING=0
+  echo "==> devbox: waiting for a host: no grant after $((SECONDS - ${JOIN_T0:-$SECONDS}))s"
+  for line in "${JOIN_HELD[@]}"; do printf '%s\n' "$line"; done
+  JOIN_HELD=()
+}
+
+# Close one fd of a join, once. No redirection on the close: see devbox_on_exit.
+join_close_fd() {
+  local fd="$1"
+  [ -n "$fd" ] || return 0
+  exec {fd}>&-
+}
+
+# Leave one join: its lane, its place in the queue, or its held grant. The
+# abort mark comes first, so a job that holds a lane and has not yet sent `run`
+# never sends it.
+join_abort() {
+  local name="$1" d="$JOIN_DIR/$1" rfd
+  [ "${JOIN_STATE[$name]-}" != gone ] || return 0
+  : >"$d/abort"
+  rfd="${JOIN_RUN_FD[$name]-}"
+  if [ -n "$rfd" ]; then
+    printf 'abort\n' >&"$rfd"
+    join_close_fd "$rfd"
+  fi
+  join_close_fd "${JOIN_LOCK_FD[$name]-}"
+  JOIN_RUN_FD[$name]=""
+  JOIN_LOCK_FD[$name]=""
+  JOIN_STATE[$name]=gone
+}
+
+# Every join ends, and its job with it: the EXIT trap and a ceiling that ran
+# out. The winner's lane is released here too, so it is called at exit only
+# once the gate is over.
+# shellcheck disable=SC2317  # reached through cleanup_probe, from the EXIT trap
+join_release_all() {
+  local name
+  for name in ${JOINED[@]+"${JOINED[@]}"}; do
+    join_abort "$name"
+  done
+  for name in ${JOINED[@]+"${JOINED[@]}"}; do
+    wait "${JOIN_PID[$name]}" 2>/dev/null || true  # the job's own status is in its directory
+  done
+  JOINED=()
+  JOIN_FDS=()
+  JOIN_T0=""
+}
+
+# Why one join ended without a grant, as one phrase. The host's first line
+# says why, when it printed one; grep finds none in an empty file, and the
+# phrase then goes without it, so its status 1 is no failure.
+join_end_reason() {
+  local d="$JOIN_DIR/$1" rc line
+  if [ -e "$d/end" ]; then
+    IFS= read -r line <"$d/end" || true
+    if [ "$line" = lock ]; then
+      line="$(grep -m1 . "$d/lock.err" || true)"
+      printf 'no lane of %s was free%s' "$SLUG" "${line:+ ($line)}"
+    else
+      printf '%s' "$line"
+    fi
+    return 0
+  fi
+  read -r rc <"$d/run.rc" || rc="?"
+  line="$(grep -m1 . "$d/run.err" || true)"
+  printf 'its run ended with status %s before a grant%s' "$rc" "${line:+ ($line)}"
+}
+
+# The joined targets that still wait, joined by $1.
+join_live() {
+  local sep="$1" name out=""
+  for name in ${JOINED[@]+"${JOINED[@]}"}; do
+    case "${JOIN_STATE[$name]}" in lock|queued) out="$out${out:+$sep}$name" ;; esac
+  done
+  printf '%s' "$out"
+}
+
+# Wait for the first grant. $1 the ceiling in seconds, 0 for none, counted from
+# the first join. GRACE_REST holds the targets that join once GRACE_UNTIL (a
+# SECONDS value) has passed, or once the grace target left the run.
+#   0  WINNER is set
+#   1  the ceiling ran out
+#   2  every join ended without a grant
+GRACE_REST=()
+GRACE_UNTIL=0
+GRACE_TARGET=""
+join_wait() {
+  local ceiling="$1" name d phase targets last="" now
+  while :; do
+    for name in ${JOINED[@]+"${JOINED[@]}"}; do
+      case "${JOIN_STATE[$name]}" in lock|queued) ;; *) continue ;; esac
+      d="$JOIN_DIR/$name"
+      # No run.err until the join holds a lane and sent its run: grep's
+      # "no such file" then means "not held yet", which the test already says.
+      if grep -q '^devbox-pool: held ' "$d/run.err" 2>/dev/null; then
+        WINNER="$name"
+        return 0
+      fi
+      if [ -e "$d/end" ] || [ -e "$d/run.rc" ]; then
+        JOIN_STATE[$name]=ended
+        echo "==> devbox: $name left this run: $(join_end_reason "$name")"
+        continue
+      fi
+      [ ! -e "$d/lane" ] || JOIN_STATE[$name]=queued
+    done
+    if [ "$JOIN_HOLDING" = 1 ] && [ $((SECONDS - JOIN_T0)) -ge "$JOIN_QUIET_SECONDS" ]; then
+      join_show_held
+    fi
+    if [ "${#GRACE_REST[@]}" -gt 0 ]; then
+      if [ "$SECONDS" -ge "$GRACE_UNTIL" ] || [ "${JOIN_STATE[$GRACE_TARGET]-}" = ended ]; then
+        join_say "==> devbox: no grant on $GRACE_TARGET within the grace, so this run joins the other targets"
+        for name in "${GRACE_REST[@]}"; do join_start_target "$name"; done
+        GRACE_REST=()
+        continue
+      fi
+    fi
+    rejoin_tick
+    targets="$(join_live +)"
+    [ -n "$targets" ] || return 2
+    phase=lock
+    for name in ${JOINED[@]+"${JOINED[@]}"}; do
+      [ "${JOIN_STATE[$name]}" != queued ] || phase=queued
+    done
+    if [ "$phase $targets" != "$last" ]; then
+      devbox_runfile_phase "$phase" "$targets" "$SLUG"
+      last="$phase $targets"
+    fi
+    now="$SECONDS"
+    if [ "$ceiling" -gt 0 ] && [ $((now - JOIN_T0)) -ge "$ceiling" ]; then
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+# ── the targets a waiting run skipped ────────────────────────────────────────
+#
+# Selection runs once, and a run used to wait on the targets it joined for as
+# long as that took. MEASURED: a run queued for minutes on one host whose
+# cores were mostly busy, while other hosts of its list stood nearly idle with
+# no queue. A target is skipped for reasons that last
+# seconds: a probe that missed its connect or answer limit on a loaded host, a
+# health record a few seconds past its age limit, or the unreachable cache,
+# which skips a target for every run that starts within
+# DEVBOX_UNREACHABLE_SECONDS of one failed probe.
+#
+# So while no join holds a grant, and once the affinity grace is over, each
+# target skipped for such a reason is probed again every REJOIN_SECONDS, with
+# the probe of the selection and without the cache. A target the answer makes
+# eligible is joined like any other, and the first grant still wins. The
+# ceiling counts from the first join, so a late join never extends the wait.
+#
+# Two classes are probed again:
+#   unreachable  no answer, a verb past its limit or a dropped connection: the
+#                network and a loaded sshd both recover within a run
+#   unhealthy    a stale, degraded, down or unreadable health record: the
+#                watchdog writes it every 30 seconds, and a full disk or swap
+#                past its limit can clear
+# Every other class is final for this run, and its target is never probed
+# again. A refused password or a host key off its pin (auth) is a repair for a
+# person. Another protocol, or a probe line that a host of this protocol wrote
+# and this client cannot read (handshake, client), is a deploy, because the
+# same library writes the same line again. An image that lacks a
+# DEVBOX_REQUIRES token (requires) is a deploy, and a pool that can never hold
+# DEVBOX_MIN_TOKENS (never) is a config change. None of those changes while a
+# run waits, and a second ask would cost an ssh for the same answer.
+#
+# The probe runs in the background. One pass may take the open limit and two
+# answer limits per target, and the wait loop must read a grant within 0.2
+# seconds of the host's line. A grant, the ceiling or the exit ends a probe
+# that is still running, with every process under it.
+REJOIN_PENDING=()
+REJOIN_PID=""
+REJOIN_NEXT=0
+REJOIN_DIR=""
+# The skip text of the newest pass for each target it skipped, which
+# skip_lines prints in place of the selection's: a refusal after a wait names
+# each target's last reason, not the one it had when the wait started.
+declare -A REJOIN_TEXT=()
+
+# The skipped targets of SELECTION that a later probe may find eligible. None
+# for a forced target or the rented Hetzner server, which a run joins alone.
+rejoin_arm() {
+  if [ "$REJOIN_SECONDS" -eq 0 ] || [ -n "$FORCE_TARGET" ] || [ "${SELECT_TARGETS[*]}" = hetzner ]; then
+    REJOIN_PENDING=()
+    return 0
+  fi
+  rejoin_skipped
+}
+
+# Every target SELECTION skipped as unreachable or unhealthy, into
+# REJOIN_PENDING, with the first pass one interval away.
+rejoin_skipped() {
+  local kind name class _text
+  REJOIN_PENDING=()
+  REJOIN_NEXT=$((SECONDS + REJOIN_SECONDS))
+  while read -r kind name class _text; do
+    [ "$kind" = skip ] || continue
+    case "$class" in unreachable|unhealthy) REJOIN_PENDING+=("$name") ;; esac
+  done <<<"$SELECTION"
+}
+
+# One step of the wait loop: read a pass that ended, or start the next one when
+# it is due. Nothing runs during the affinity grace.
+rejoin_tick() {
+  local rc=0 err
+  [ "${#REJOIN_PENDING[@]}" -gt 0 ] || return 0
+  [ "${#GRACE_REST[@]}" -eq 0 ] || return 0
+  if [ -n "$REJOIN_PID" ]; then
+    ! kill -0 "$REJOIN_PID" 2>/dev/null || return 0
+    wait "$REJOIN_PID" || rc=$?
+    REJOIN_PID=""
+    if [ "$rc" -ne 0 ]; then
+      # devbox_targets_probe fails only on its own limits, which the probe of
+      # the selection already passed. The line names the failure, and the next
+      # pass asks again. grep finds no line in an empty file, and the line then
+      # goes without one, so its status 1 is no failure.
+      err="$(grep -m1 . "$REJOIN_DIR/err" || true)"
+      echo "==> devbox: the probe of ${REJOIN_PENDING[*]} while waiting failed with status $rc${err:+ ($err)}"
+      return 0
+    fi
+    rejoin_read
+    return 0
+  fi
+  [ "$SECONDS" -ge "$REJOIN_NEXT" ] || return 0
+  REJOIN_NEXT=$((SECONDS + REJOIN_SECONDS))
+  if [ -z "$REJOIN_DIR" ]; then
+    REJOIN_DIR="$PROBE_DIR/rejoin"
+    mkdir -m 700 "$REJOIN_DIR"
+  fi
+  rejoin_probe "${REJOIN_PENDING[@]}" >"$REJOIN_DIR/facts" 2>"$REJOIN_DIR/err" </dev/null &
+  REJOIN_PID=$!
+}
+
+# The background job of one pass. It closes every fd this shell opened for a
+# join first: a write end held here would keep that join's stdin from its end,
+# as join_job says, and its lane would stay locked until this pass ended.
+# shellcheck disable=SC2317  # started in the background by rejoin_tick
+rejoin_probe() {
+  local f
+  for f in ${JOIN_FDS[@]+"${JOIN_FDS[@]}"}; do exec {f}>&-; done
+  devbox_targets_probe "$GRANT_WANT" "$DEVBOX_MIN_TOKENS" "$REJOIN_DIR" 0 "$@"
+}
+
+# devbox_select over the targets of one pass, as a list of its own: no
+# affinity, no grace, no rental. Only its skip and join lines are read.
+rejoin_select() {
+  # shellcheck disable=SC2034  # read by devbox_select, which these locals shadow the globals for
+  local -a SELECT_TARGETS=("$@") SELECT_RENT=()
+  # shellcheck disable=SC2034  # read by devbox_select, as above
+  local SELECT_AFFINITY="" SELECT_GRACE=0 SELECT_ACTION=fail
+  devbox_select
+}
+
+# Act on one pass: join each target that is eligible now, keep each that is
+# still out for a reason that can pass, and name each that turned final. A
+# target that is still out is not named again: a line every REJOIN_SECONDS for
+# the length of a wait says nothing its skip line at the selection did not.
+rejoin_read() {
+  local facts selection kind name rest class text
+  local -a still=() late=()
+  facts="$(sed '/^$/d' "$REJOIN_DIR/facts")"
+  newkey_lines "$facts"
+  admission_facts "$facts"
+  selection="$(printf '%s\n' "$facts" | rejoin_select "${REJOIN_PENDING[@]}")"
+  while read -r kind name rest; do
+    case "$kind" in
+      join) late+=("$name"); JOIN_FACT[$name]="$rest" ;;
+      skip)
+        read -r class text <<<"$rest"
+        REJOIN_TEXT[$name]="$text"
+        case "$class" in
+          unreachable|unhealthy) still+=("$name") ;;
+          *) echo "==> devbox: $name $text" ;;
+        esac ;;
+    esac
+  done <<<"$selection"
+  REJOIN_PENDING=(${still[@]+"${still[@]}"})
+  # Joined after the loop, so no join job holds the here-string as its stdin.
+  for name in ${late[@]+"${late[@]}"}; do
+    join_say "==> devbox: $name answered again, so this run joins it too"
+    join_start_target "$name"
+  done
+}
+
+# End a pass that is still running, and every process under it. A process of
+# the tree may end between the list and the kill, and that end is the one asked
+# for, so its "no such process" is dropped. The status is a killed pass's, and
+# no answer is read from it.
+rejoin_stop() {
+  local -a pids=()
+  [ -n "$REJOIN_PID" ] || return 0
+  mapfile -t pids < <(devbox_job_tree "$REJOIN_PID")
+  kill "${pids[@]}" 2>/dev/null || true
+  wait "$REJOIN_PID" 2>/dev/null || true
+  REJOIN_PID=""
+}
+
+# ── the wait for a target to clear ───────────────────────────────────────────
+#
+# A selection with no eligible target exited 8 at once. MEASURED: two hosts
+# of one list crossed their disk collector's trigger in the same minute, and
+# each watchdog wrote `degraded disk` while the collector ran. Both were
+# healthy again within 4 minutes, and every gate started in that window
+# exited 8 with no wait, which the agents that ran them read as a failure.
+#
+# So a `fail 8 none` whose skips include an unhealthy target waits: the
+# targets skipped as unreachable or unhealthy are probed again every
+# REJOIN_SECONDS by the passes of the probe while waiting, and the first that
+# turns eligible is joined like any other. Every other class is final for
+# the run, for the reasons the probe while waiting gives above, and its target
+# is named in the wait line and never probed again. So a mix waits when at
+# least one target is unhealthy: one target `requires` and one `unhealthy`
+# waits for the second, and one `requires` and one `unreachable` exits as
+# before. A run whose every skip is unreachable has no health to wait for;
+# that is the cafe case, and a rental, the laptop or exit 3 answer it at once.
+#
+# Only `none` reaches this. Rules 4 and 5 come first in devbox_select, so a
+# run that can rent or fall back to the laptop does that at once.
+#
+# The wait counts from its start, under DEVBOX_MAX_QUEUE_WAIT, and a target
+# joined during it queues under what is left. With no ceiling the bound is
+# HEALTH_WAIT_SECONDS, the hour of DEVBOX_POOL_DEADLINE's default, which ends a
+# queued run with no ceiling on a host: a target whose watchdog never writes
+# again would otherwise hold the run for good. DEVBOX_REJOIN_SECONDS=0
+# turns the probe while waiting off, and this wait with it. The rented Hetzner
+# server is left out, as rejoin_arm leaves it out.
+#
+# Returns 0 with the first join started, or 1 when the run has nothing to
+# wait for, nothing left to probe, or the ceiling ran out.
+HEALTH_WAIT_SECONDS=3600
+health_wait() {
+  local kind name class text unhealthy=0 why="" ceiling targets last=""
+  [ "$REJOIN_SECONDS" -gt 0 ] || return 1
+  [ "${SELECT_TARGETS[*]}" != hetzner ] || return 1
+  while read -r kind name class text; do
+    [ "$kind" = skip ] || continue
+    [ "$class" != unhealthy ] || unhealthy=1
+    why="$why${why:+; }$name $text"
+  done <<<"$SELECTION"
+  [ "$unhealthy" = 1 ] || return 1
+  rejoin_skipped
+  ceiling="$QUEUE_WAIT"
+  [ "$ceiling" -gt 0 ] || ceiling="$HEALTH_WAIT_SECONDS"
+  echo "==> devbox: no target can take this gate now, so this run waits up to ${ceiling}s for one to clear, and probes ${REJOIN_PENDING[*]} again every ${REJOIN_SECONDS}s: $why"
+  JOIN_FACT=()
+  JOIN_MAXWAIT="$QUEUE_WAIT"
+  GRACE_TARGET=""
+  GRACE_REST=()
+  JOIN_T0="$SECONDS"
+  while [ "${#JOINED[@]}" -eq 0 ]; do
+    if [ "${#REJOIN_PENDING[@]}" -eq 0 ]; then
+      echo "devbox verify: no target is left that can clear while this run waits." >&2
+      return 1
+    fi
+    # devbox status lists the run as waiting, on the targets it probes.
+    targets="${REJOIN_PENDING[*]}"
+    targets="${targets// /+}"
+    if [ "$targets" != "$last" ]; then
+      devbox_runfile_phase wait "$targets" "$SLUG"
+      last="$targets"
+    fi
+    if [ $((SECONDS - JOIN_T0)) -ge "$ceiling" ]; then
+      rejoin_stop
+      echo "devbox verify: no target cleared within the wait of ${ceiling}s." >&2
+      return 1
+    fi
+    # Short, so a TERM reaches its trap within 0.2 seconds, as in join_wait.
+    sleep 0.2
+    rejoin_tick
+  done
+}
+
+# ── choose the target ────────────────────────────────────────────────────────
+#
+# Every deployed target is probed at once, with a 3-second connect timeout and
+# a limit on each ssh after it (DEVBOX_PROBE_ANSWER_SECONDS), and
+# devbox_select takes the first selection rule that matches. A forced target
+# is probed alone, and the unreachable cache is not read for it: a person who
+# names a target wants that target asked.
+#
+# The question is asked while nothing has been spent. A developer who met a long
+# queue only at the acquire had already paid for a container, a Postgres role, a
+# full rsync and an `npm ci`, and abandoning to a local gate threw all of it
+# away. The answer is an ESTIMATE and never a reservation, and the queue moves
+# while a run waits. So the probe only says which targets are eligible, and
+# the run then waits in the queue of every one of them and takes the first
+# grant (the joins further down). The ceiling counts from the first join.
+PROBE_DIR="$(mktemp -d)" || { echo "devbox verify: mktemp -d failed; refusing to probe without a directory for the answers" >&2; devbox_die 1; }
+# A Hetzner server this run created and never saw ready is deleted here too.
+# Every join ends first: its lane lock, its place in a queue, or its held grant.
+# shellcheck disable=SC2317  # reached through the EXIT trap below, never by name
+cleanup_probe() {
+  join_show_held
+  join_release_all
+  # Before the masters close: a pass still running would open one more.
+  rejoin_stop
+  devbox_targets_close_all
+  rm -rf "$PROBE_DIR"
+  if declare -F hetzner_cleanup >/dev/null; then hetzner_cleanup || true; fi
+}
+# Through devbox_on_exit, because a second `trap ... EXIT` replaces the first,
+# and the strict map at the top must still run beside this cleanup.
+trap 'devbox_on_exit cleanup_probe' EXIT
+SELECT_TARGETS=("${DEVBOX_DEPLOYED[@]}")
+SELECT_RENT=(${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"})
+SELECT_AFFINITY="$(devbox_affinity_read)"
+use_cache=1
+if [ -n "$FORCE_TARGET" ]; then
+  SELECT_TARGETS=("$FORCE_TARGET"); SELECT_RENT=(); SELECT_AFFINITY=""; use_cache=0
+fi
+SELECT_GRACE="$AFFINITY_GRACE"
+SELECT_ACTION="$QUEUE_ACTION"
+# A run has no local fallback, so rule 5 never applies to it.
+[ "$RUN_MODE" = "0" ] || SELECT_ACTION=fail
+SELECT_LIB="$DEVBOX_LIB"
+SELECT_MIN="$DEVBOX_MIN_TOKENS"
+DEVBOX_PROBE_REQUIRES=(${REQUIRES[@]+"${REQUIRES[@]}"})
+[ "${#REQUIRES[@]}" -eq 0 ] || echo "==> image requirements: ${REQUIRES[*]}"
+choose_target() {
+  # The target is named in the run file once the probe asks one target alone.
+  local probe_target=-
+  [ "${#SELECT_TARGETS[@]}" -ne 1 ] || [ "${#SELECT_RENT[@]}" -ne 0 ] || probe_target="${SELECT_TARGETS[0]}"
+  devbox_runfile_phase probe "$probe_target" "$SLUG" "$ROOT" "$RUNFILE_MODE"
+  FACTS=""
+  if [ "${#SELECT_TARGETS[@]}" -gt 0 ]; then
+    FACTS="$(devbox_targets_probe "$GRANT_WANT" "$DEVBOX_MIN_TOKENS" "$PROBE_DIR" "$use_cache" "${SELECT_TARGETS[@]}")" || devbox_die 2
+  fi
+  newkey_lines "$FACTS"
+  SELECTION="$(printf '%s\n' "$FACTS" | sed '/^$/d' | devbox_select)"
+  DECISION="${SELECTION##*$'\n'}"
+  read -r d_kind d_name d_rule _ <<<"$DECISION"
+}
+# One line when a forced target queues and another deployed target would start
+# the run now. MEASURED: agents ran `devbox run --target <host>` by habit while
+# that host was saturated, with runs queued 4 to 9 minutes, and another host
+# the checkout may use stood nearly idle. --target joins that one host, so the
+# affinity grace and the late joins never happen. The other deployed targets
+# get one probe, in parallel and under the probe's own limits, only when the
+# forced target's estimate is not `now`: a forced target that fits now costs no
+# contact with another host, as before. The line never changes where the run
+# goes, and nothing here fails the run.
+forced_target_hint() {
+  local verdict secs name facts sel b_kind b_name b_rule b_verdict estimate deployed=0
+  local -a others=()
+  [ -n "$FORCE_TARGET" ] && [ "$d_kind" = pick ] && [ "$d_name" = "$FORCE_TARGET" ] || return 0
+  read -r _ _ _ verdict secs _ <<<"$DECISION"
+  [ "$verdict" != now ] || return 0
+  # A deployed target only: the rented Hetzner server is this checkout's own.
+  for name in ${DEVBOX_DEPLOYED[@]+"${DEVBOX_DEPLOYED[@]}"}; do
+    if [ "$name" = "$FORCE_TARGET" ]; then deployed=1; else others+=("$name"); fi
+  done
+  [ "$deployed" = 1 ] && [ "${#others[@]}" -gt 0 ] || return 0
+  # Silent when the probe cannot run, or its directory cannot be made:
+  # devbox_targets_probe fails only on its own limits, which the forced
+  # target's probe already passed, and a hint that is not given leaves the
+  # run exactly as --target asked for it.
+  mkdir -m 700 "$PROBE_DIR/others" 2>/dev/null || return 0
+  facts="$(devbox_targets_probe "$GRANT_WANT" "$DEVBOX_MIN_TOKENS" "$PROBE_DIR/others" 1 "${others[@]}")" || return 0
+  newkey_lines "$facts"
+  sel="$(printf '%s\n' "$facts" | sed '/^$/d' | rejoin_select "${others[@]}")"
+  read -r b_kind b_name b_rule b_verdict _ <<<"${sel##*$'\n'}"
+  [ "$b_kind" = pick ] && [ "$b_rule" = 2 ] && [ "$b_verdict" = now ] || return 0
+  estimate="$verdict"
+  [ "$verdict" != wait ] || estimate="wait ${secs}s"
+  echo "devbox: --target $FORCE_TARGET queues (estimate $estimate); $b_name would start now. Drop --target to let devbox choose." >&2
+}
+# The rented Hetzner server becomes a target once it answers, and the choice then
+# runs on it alone: rules 1, 2, 3, 5 and 6, as for any forced target. The probe
+# proves its handshake, its health, DEVBOX_REQUIRES and its queue, like a deployed
+# target's. A rented target is never recorded for affinity.
+hetzner_target() {
+  devbox_runfile_phase rent hetzner "$SLUG" "$ROOT" "$RUNFILE_MODE"
+  hetzner_ready || devbox_die "$?"
+  if [ "$HETZNER_ACTION" = up ]; then
+    echo "==> devbox: the Hetzner server of this checkout is up; no gate ran"
+    devbox_die 0
+  fi
+  SELECT_TARGETS=(hetzner); SELECT_RENT=(); SELECT_AFFINITY=""; use_cache=0
+}
+
+# One line per skipped target, never a silent skip. The same lines
+# name each target in the refusal when no target can take the gate.
+skip_lines() {
+  local prefix="$1" kind name _class text
+  while read -r kind name _class text; do
+    [ "$kind" = skip ] || continue
+    printf '%s%s %s\n' "$prefix" "$name" "${REJOIN_TEXT[$name]-$text}"
+  done <<<"$SELECTION"
+}
+target_addr() { local var="DEVBOX_TARGET_${1^^}"; printf '%s' "${!var-}"; }
+# The first contact records a host key, and only the one its pin names
+# (devbox_gate_pin), so the line says which key a later run will hold the
+# host to. $1 the facts of a probe: the selection's, or a pass while waiting.
+newkey_lines() {
+  local f_name f_kind f_key
+  while read -r f_name f_kind f_key; do
+    [ "$f_kind" = newkey ] || continue
+    echo "==> recorded the pinned host key of $f_name ($(target_addr "$f_name")): $f_key"
+  done <<<"$1"
+}
+# The admission record of each target that answered a probe, into
+# JOIN_ADMISSION, for the line join_start_target prints. A target that answered
+# with no record, a host older than it, loses the one an earlier probe gave.
+admission_facts() {
+  local f_name f_kind f_rest
+  while read -r f_name f_kind f_rest; do
+    case "$f_kind" in
+      probe) unset 'JOIN_ADMISSION[$f_name]' ;;
+      admission) JOIN_ADMISSION[$f_name]="$f_rest" ;;
+    esac
+  done <<<"$1"
+}
+# How the server half of one target is brought up to this client. A rented
+# Hetzner server is a snapshot, so its repair is a new snapshot and a new server.
+repair_hint() {
+  if [ "$1" = hetzner ]; then
+    printf "The Hetzner snapshot is older than this client: the operator of the server half rebuilds it, then 'devbox hetzner down' deletes this checkout's server so that the next run creates one from it."
+  else
+    printf "Run 'devbox server install' for %s (%s)." "$1" "$(target_addr "$1")"
+  fi
+}
+
+# The refusals a person must act on, with the code each had when a client knew
+# one host. They name every target, because each one needs the same repair.
+refuse_handshake() {
+  local name kind line verdict vrc
+  while read -r name kind line; do
+    [ "$kind" = probe ] || continue
+    devbox_probe_parse "$line" || true
+    vrc=0
+    verdict="$(devbox_handshake_verdict "$PROBE_PROTOCOL${PROBE_LIB:+ $PROBE_LIB}" "$DEVBOX_LIB")" || vrc=$?
+    case "$vrc" in
+      # A stale library on THIS laptop, which no `devbox server install` repairs.
+      1) echo "devbox verify: $verdict. Reinstall or update the devbox client on this machine." ;;
+      # Nothing, or an answer that is not a version at all: a host whose
+      # devbox-gate predates the probe verb refuses it as an unknown verb, and
+      # an older devbox-runner prints its usage to stderr and exits 2, so both
+      # shapes reach this client. An older host has no devbox-gate account, so it
+      # fails at the login with exit 3 and never reaches this line.
+      3|5) echo "devbox verify: $name: $verdict. $name's devbox-runner is missing, or it predates the handshake or the probe. $(repair_hint "$name")" ;;
+      # A server on another protocol. The library's line names both integers.
+      0) echo "devbox verify: $name: its probe answer is not a line this client reads. $(repair_hint "$name")" ;;
+      *) echo "devbox verify: $name: $verdict. $(devbox_protocol_repair "$(repair_hint "$name")")" ;;
+    esac
+  done <<<"$FACTS"
+}
+refuse_requires() {
+  local name kind _rc
+  while read -r name kind _rc; do
+    [ "$kind" = requires ] || continue
+    # The verb's exit status is the verdict and its output is the evidence,
+    # relayed verbatim rather than parsed: it names the image and each unmet
+    # token, and only the server knows which image it runs. Parsing a format the
+    # server owns would break this refusal every time that format gained a line,
+    # and a refusal that lost its detail is a refusal nobody can act on.
+    echo "devbox verify: refusing to run $DEVBOX_PROJECT's gate on $name: its workspace image does not satisfy the DEVBOX_REQUIRES in $DEVBOX_CONFIG."
+    if [ -s "$PROBE_DIR/$name.requires" ]; then
+      cat "$PROBE_DIR/$name.requires"
+    else
+      # A verb that fails without a word would otherwise produce a refusal that
+      # names no token and no image. Say what was asked instead, so the reader
+      # can run the same check by hand.
+      echo "devbox-runner check-requires exited $_rc and printed nothing; it was asked about: ${REQUIRES[*]}"
+    fi
+  done <<<"$FACTS"
+  echo "devbox verify: the fix is in the DEPLOYMENT and not in this project. Add the missing feature to the deployment config of each target and redeploy it with the server's deploy.sh."
+}
+# The strict kind of an 8 (see EXIT_KIND): `queue` when every skipped target
+# was skipped for its pool alone, never able to grant, and
+# nothing when one was down, degraded or unreachable.
+queue_kind() {
+  local kind _name class _text n=0
+  while read -r kind _name class _text; do
+    [ "$kind" = skip ] || continue
+    case "$class" in never) n=$((n + 1)) ;; *) return 0 ;; esac
+  done <<<"$SELECTION"
+  [ "$n" -eq 0 ] || printf queue
+}
+refuse_none() {
+  echo "devbox verify: no target can take this gate:"
+  skip_lines "  "
+  echo "  the gate did not run, here or there."
+}
+
+# ── what crosses with the gate ───────────────────────────────────────────────
+#
+# Fixed before any target is joined, so a value this run refuses is refused
+# before a lane or a grant is held for it.
+#
+# The hooks cross on stdin; the workspace bash expands each entry after reading
+# them. gate-root holds the entry, `eval "$(cat)" && devbox_environment &&
+# devbox_setup`, as a fixed string, so nothing on this line reaches a shell as
+# code except through the workspace bash that reads stdin.
+HOOKS="$(devbox_hooks_script)"
+# A run swaps devbox_verify for its own command after the hooks on stdin. The
+# mode word says which, and gate-root holds both entries as fixed strings: the
+# command itself never enters this argv.
+GATE_MODE=verify
+GATE_STDIN="$HOOKS"
+if [ "$RUN_MODE" = "1" ]; then
+  GATE_MODE="command"
+  # A run never calls devbox_verify, whose hooks start the declared services
+  # (learned-selection spec, D8), so the command starts them first when the
+  # hooks define devbox_services.
+  GATE_STDIN="$HOOKS"$'\n'"$(devbox_services_first)"' && '"devbox_environment && $RUN_SCRIPT"
+fi
+GATE_ENV=()
+
+# ── the switches a project asks to carry over ────────────────────────────────
+#
+# DEVBOX_FORWARD_ENV is a committed list of NAMES in .devbox/config.env, never
+# values. The project says which of its own switches make sense on a devbox; the
+# developer's environment says what they are on this run.
+#
+# Before this, the gate ran with `-e DEVBOX_TOKENS -e PYTEST_WORKERS` and
+# nothing else, so `EXAMPLE_SLOW_TIER=1 make verify` set a variable on the LAPTOP that
+# never arrived. The run looked ordinary and the tier it asked for stayed off,
+# which is worse than a refusal: the only way to use such a switch was to run
+# the gate locally, and a local gate is what this tool exists to remove.
+#
+# NAMES are checked and values are not, and that asymmetry is the point. A name
+# becomes the left side of a line in an env file on the host, so it is refused
+# unless it is an environment variable name and nothing else; the host checks
+# it again. A value never becomes an argument anywhere: it travels the way the
+# DSN does, on stdin into a file the gate reads with --env-file, so no shell on
+# either host ever parses it.
+#
+# A value holding a newline is refused rather than escaped. An env file is one
+# NAME=value per line, so a newline forges a second assignment, and no project
+# switch is worth carrying that.
+#
+# An unset name is skipped in silence. The list is what a project CAN forward,
+# not what this run must have, so a developer who sets none of them pays one
+# loop and nothing else. devbox_forward_name in devbox-config holds the rest of
+# the rule: a .devbox.env key is refused by name, and only an EXPORTED variable
+# crosses, because the loader keeps the gate password as a shell variable.
+if [ -n "${DEVBOX_FORWARD_ENV:-}" ]; then
+  fwd_names=()
+  read -r -a fwd_names <<<"$DEVBOX_FORWARD_ENV" || true
+  fwd_crossed=""
+  for fwd_name in "${fwd_names[@]}"; do
+    devbox_forward_name "$fwd_name" || continue
+    case "${!fwd_name}" in
+      *$'\n'*)
+        echo "devbox verify: refusing to forward $fwd_name: its value holds a newline, and an env file is one NAME=value per line" >&2
+        devbox_die 2 ;;
+    esac
+    GATE_ENV+=("$fwd_name=${!fwd_name}")
+    fwd_crossed="$fwd_crossed $fwd_name"
+  done
+  if [ -n "$fwd_crossed" ]; then
+    # Names only. A value may be a switch today and a token tomorrow, and this
+    # line is read from a terminal a screen share can see.
+    echo "==> forwarding to the gate:$fwd_crossed"
+  fi
+fi
+
+# ── the ledger: resume a gate that did not return its own code ──────────────
+#
+# A gate the watchdog stopped at DEVBOX_GATE_MAX_SECONDS kept nothing. MEASURED:
+# one project's full gate was stopped at its limit several times in one day,
+# each time with its type check, lint and builds passed and only the test suite
+# unfinished, and each rerun repeated all of it. A landing that wrapped the gate
+# in its own time limit lost the same work when that limit killed the client.
+# docs/specs/2026-11-13-resumable-gates-design.md holds the design.
+#
+# The gate writes a ledger of its finished steps and test files into the
+# workspace. This client keeps a marker per worktree, <private dir>/ledgers/
+# <lane-1 slug>.open, from `go` until the gate returns its own exit code. A
+# marker that remains names a gate that never returned: a watchdog stop (10),
+# a memory kill (7), or a client that died or lost its session. Each line of
+# the marker is a name, a tab and a value:
+#
+#   target <name>      the target that ran the gate
+#   lane <slug>        the lane it ran in, the workspace that holds the ledger
+#   run <run id>       this run's id
+#   key <sha256>       the ledger key of section 3.2
+#   base <lines>       the lines of the ledger this client wrote at `go`
+#   open <unit>        one per unit that was open at the stop this run resumes
+#   fetched            once the ledger of that gate is in the local copy
+#
+# The local copy, <lane-1 slug>.ledger, is the ledger fetched with the `ledger`
+# verb, mode 0600. `base` splits a ledger into the records of the earlier runs
+# and those of the last one, so a unit open at the last stop is told from one
+# that was open at an earlier stop and never reached again.
+LEDGER_DIR=""
+LEDGER_MARK=""
+LEDGER_COPY=""
+LEDGER_KEY=""
+LEDGER_RESUME=0
+LEDGER_FILE="$PROBE_DIR/ledger"
+LEDGER_BASE=0
+LEDGER_OPEN=""
+# The line a resume prints at `go`, before its gate. Not before the joins: a
+# run that ends up on a rented RunPod pod, which keeps no ledger, runs in full.
+LEDGER_RESUME_LINE=""
+LEDGER_MARKED=0
+LEDGER_PREV_MARK=""
+# A FIFO swapped in for the ledger can stall the read on the host, and the
+# fetch stands between a stop and its resume, so it has a limit of its own.
+LEDGER_FETCH_SECONDS=30
+TAB=$'\t'
+
+# One value of the marker: the rest of the first line named $1.
+ledger_mark_get() {
+  awk -F'\t' -v k="$1" '$1 == k { sub(/^[^\t]*\t/, ""); print; exit }' "$LEDGER_MARK"
+}
+
+# Every unit of the ledger $1, after its first $2 lines, whose last record
+# there is the one named $3 (pass, start), one per line: `step<TAB><name>` or
+# `file<TAB><runner><TAB><path>`. A unit counts as passed only when its LAST
+# record is `pass`, and as open only when its last record is `start`: a later
+# `start` or `fail` makes a passed unit not passed again (spec section 3.3).
+ledger_units() {
+  awk -F'\t' -v base="$2" -v want="$3" '
+    NR <= base { next }
+    $1 == "step" { id = $1 FS $2; st = $3 }
+    $1 == "file" { id = $1 FS $2 FS $3; st = $4 }
+    $1 == "step" || $1 == "file" { if (!(id in last)) order[++n] = id; last[id] = st }
+    END { for (i = 1; i <= n; i++) if (want == "" || last[order[i]] == want) print order[i] }
+  ' "$1"
+}
+
+# Discard the marker and the local copy of this worktree.
+ledger_forget() {
+  [ -z "$LEDGER_MARK" ] || rm -f "$LEDGER_MARK" "$LEDGER_COPY"
+}
+
+# A gate that never started after `go` (the pool lost its ticket, or released
+# the grant before the gate began) wrote nothing. The marker of the gate this
+# run would have resumed goes back, so the next run still resumes that one.
+ledger_unmark() {
+  [ "$LEDGER_MARKED" = 1 ] || return 0
+  LEDGER_MARKED=0
+  if [ -n "$LEDGER_PREV_MARK" ]; then
+    printf '%s\n' "$LEDGER_PREV_MARK" >"$LEDGER_MARK"
+  else
+    rm -f "$LEDGER_MARK"
+  fi
+}
+
+# Fetch the ledger of lane $2 on target $1, which the caller selected with
+# devbox_target_use, into the local copy. $3 says what follows a failure, for
+# its one line; an empty $3 prints nothing. Returns 1 on any failure.
+#
+# The `ledger` verb exits 0 with the ledger, 1 when the workspace holds none,
+# and 2 for a ledger it refuses (too large, not a regular file, unreadable). A
+# host older than the verb refuses it as an unknown verb, also with 2, so that
+# case is read from its line, and the repair it names is the host's.
+ledger_fetch() {
+  local name="$1" lane="$2" then="$3" tmp="$LEDGER_DIR/fetch.$$" err="$LEDGER_DIR/fetch.$$.err" rc=0 line=""
+  # Its own refusal names the install; this line names the consequence instead.
+  if ! devbox_need_timeout 2>/dev/null; then
+    [ -z "$then" ] || echo "devbox verify: this laptop has no 'timeout' command to bound the ledger fetch from $name, so $then" >&2
+    return 1
+  fi
+  # Local, so devbox_gate_open and devbox_gate see the limit, and the caller's
+  # value is back when this function returns.
+  local GATE_TIME_LIMIT="$LEDGER_FETCH_SECONDS"
+  # Both streams are files, never a pipe: a master this verb starts keeps the
+  # streams it was started with, and a pipe would then stay open after the
+  # verb ended.
+  : >"$tmp"
+  chmod 0600 "$tmp"
+  devbox_gate ledger "$lane" "$DEVBOX_PROJECT" >"$tmp" 2>"$err" || rc=$?
+  if _gate_limit_hit "$rc"; then line="no answer within ${LEDGER_FETCH_SECONDS}s"; fi
+  # grep finds no line in an empty file, and the reason then goes without one.
+  [ -n "${line-}" ] || line="$(grep -m1 . "$err" || true)"
+  rm -f "$err"
+  if [ "$rc" -eq 0 ]; then
+    mv -f "$tmp" "$LEDGER_COPY"
+    return 0
+  fi
+  rm -f "$tmp"
+  [ -n "$then" ] || return 1
+  case "$line" in
+    *"unknown verb 'ledger'"*)
+      echo "devbox verify: $name predates the ledger verb, so $then. $(repair_hint "$name")" >&2 ;;
+    *)
+      if [ "$rc" -eq 1 ]; then
+        echo "devbox verify: $name holds no ledger of this worktree's gate (${line:-exit 1}), so $then" >&2
+      else
+        echo "devbox verify: could not fetch the ledger of this worktree's gate from $name (${line:-exit $rc}), so $then" >&2
+      fi ;;
+  esac
+  return 1
+}
+
+# Name each unit that was open at the stop this run resumed (the marker's
+# `open` lines) and is open at this stop too (spec section 5, step 7). $1 is
+# the marker's `base`.
+ledger_hang_check() {
+  local unit
+  [ -s "$LEDGER_COPY" ] || return 0
+  while IFS= read -r unit; do
+    [ -n "$unit" ] || continue
+    grep -qxF "open$TAB$unit" "$LEDGER_MARK" || continue
+    echo "devbox verify: ${unit##*"$TAB"} was running at both stops; it may hang" >&2
+  done <<<"$(ledger_units "$LEDGER_COPY" "$1" start)"
+}
+
+# The resume count of the local copy, or nothing when it holds no whole number.
+ledger_count() {
+  local count
+  count="$(awk -F'\t' '$1 == "resume" { print $2; exit }' "$LEDGER_COPY")"
+  is_uint "$count" || return 1
+  printf '%s' "$count"
+}
+
+# Before any target is joined: compute the key, and decide from the marker
+# whether this run resumes (spec section 5, steps 1 to 5). Sets LEDGER_FILE,
+# the ledger the hooks write into the workspace, LEDGER_RESUME, LEDGER_OPEN and
+# LEDGER_RESUME_LINE.
+ledger_prelude() {
+  local -a fwd=()
+  local target lane base count passed total
+  [ -z "${fwd_crossed:-}" ] || read -r -a fwd <<<"$fwd_crossed"
+  if LEDGER_DIR="$(devbox_ledger_dir)"; then
+    LEDGER_MARK="$LEDGER_DIR/$HISTORY_SLUG.open"
+    LEDGER_COPY="$LEDGER_DIR/$HISTORY_SLUG.ledger"
+    ledger_key_of LEDGER_KEY "$PROBE_DIR/none" ${fwd[@]+"${fwd[@]}"} || LEDGER_KEY=""
+  else
+    LEDGER_DIR=""
+  fi
+  if [ -z "$LEDGER_KEY" ]; then
+    echo "devbox verify: this gate keeps no ledger marker, so a stop cannot resume it" >&2
+    printf 'key\t-\nresume\t0\n' >"$LEDGER_FILE"
+    LEDGER_BASE=2
+    return 0
+  fi
+  GATE_ENV+=("DEVBOX_LEDGER_KEY=$LEDGER_KEY")
+  printf 'key\t%s\nresume\t0\n' "$LEDGER_KEY" >"$LEDGER_FILE"
+  LEDGER_BASE=2
+  [ -f "$LEDGER_MARK" ] || { rm -f "$LEDGER_COPY"; return 0; }
+  if [ "$FRESH" = 1 ]; then
+    echo "devbox verify: --fresh, so the unfinished gate of this worktree is discarded and the gate runs in full" >&2
+    ledger_forget
+    return 0
+  fi
+  if [ "$(ledger_mark_get key)" != "$LEDGER_KEY" ]; then
+    echo "devbox verify: the unfinished gate of this worktree ran on other inputs (its ledger key differs), so its ledger is discarded and the gate runs in full" >&2
+    ledger_forget
+    return 0
+  fi
+  target="$(ledger_mark_get target)"
+  lane="$(ledger_mark_get lane)"
+  base="$(ledger_mark_get base)"
+  is_uint "$base" || base=0
+  # Once fetched, the ledger of a gate that ended can no longer change, so the
+  # local copy is as new as the host's (step 3).
+  if ! grep -qx 'fetched' "$LEDGER_MARK" || [ ! -s "$LEDGER_COPY" ]; then
+    case " ${DEVBOX_DEPLOYED[*]} " in
+      *" ${target:-?} "*) ;;
+      *)
+        echo "devbox verify: the unfinished gate of this worktree ran on ${target:-no named target}, which $DEVBOX_ENV does not list as a deployed target, so its ledger cannot be fetched and the gate runs in full" >&2
+        ledger_forget
+        return 0 ;;
+    esac
+    if ! devbox_target_use "$target" >/dev/null 2>&1 || ! ledger_fetch "$target" "$lane" "the gate runs in full"; then
+      ledger_forget
+      return 0
+    fi
+    printf 'fetched\n' >>"$LEDGER_MARK"
+    ledger_hang_check "$base"
+  fi
+  if [ "$(awk -F'\t' 'NR == 1 && $1 == "key" { print $2 }' "$LEDGER_COPY")" != "$LEDGER_KEY" ]; then
+    echo "devbox verify: the ledger of the unfinished gate does not carry this run's key, so it is discarded and the gate runs in full" >&2
+    ledger_forget
+    return 0
+  fi
+  if ! count="$(ledger_count)"; then
+    echo "devbox verify: the ledger of the unfinished gate holds no resume count, so it is discarded and the gate runs in full" >&2
+    ledger_forget
+    return 0
+  fi
+  if [ "$count" -ge "$DEVBOX_MAX_RESUMES" ]; then
+    echo "devbox verify: the unfinished gate of this worktree resumed $count time(s), and DEVBOX_MAX_RESUMES in $DEVBOX_CONFIG is $DEVBOX_MAX_RESUMES, so its ledger is discarded and the gate runs in full" >&2
+    ledger_forget
+    return 0
+  fi
+  awk -F'\t' -v OFS='\t' '$1 == "resume" && !done { $2 = $2 + 1; done = 1 } { print }' "$LEDGER_COPY" >"$LEDGER_FILE"
+  LEDGER_BASE="$(wc -l <"$LEDGER_FILE" | tr -d ' ')"
+  LEDGER_OPEN="$(ledger_units "$LEDGER_COPY" "$base" start)"
+  LEDGER_RESUME=1
+  passed="$(ledger_units "$LEDGER_COPY" 0 pass | grep -c . || true)"  # grep -c exits 1 on a count of 0
+  total="$(ledger_units "$LEDGER_COPY" 0 "" | grep -c . || true)"  # the same
+  LEDGER_RESUME_LINE="devbox: resuming, $passed of $total units passed earlier, resume $((count + 1)) of $DEVBOX_MAX_RESUMES"
+}
+
+# At `go`: record this gate in the marker. The marker it replaces is kept in
+# memory for ledger_unmark.
+ledger_mark() {
+  local unit
+  [ -z "$LEDGER_RESUME_LINE" ] || echo "$LEDGER_RESUME_LINE"
+  [ -n "$LEDGER_KEY" ] || return 0
+  LEDGER_PREV_MARK=""
+  [ ! -f "$LEDGER_MARK" ] || LEDGER_PREV_MARK="$(cat "$LEDGER_MARK")"
+  if ! {
+    printf 'target\t%s\nlane\t%s\nrun\t%s\nkey\t%s\nbase\t%s\n' "$TARGET" "$SLUG" "$RUN_ID" "$LEDGER_KEY" "$LEDGER_BASE"
+    while IFS= read -r unit; do
+      [ -z "$unit" ] || printf 'open\t%s\n' "$unit"
+    done <<<"$LEDGER_OPEN"
+  } >"$LEDGER_MARK.tmp" || ! chmod 0600 "$LEDGER_MARK.tmp" || ! mv -f "$LEDGER_MARK.tmp" "$LEDGER_MARK"; then
+    echo "devbox verify: could not write $LEDGER_MARK, so a stop of this gate cannot resume it" >&2
+    return 0
+  fi
+  LEDGER_MARKED=1
+}
+
+# After a stop, exit 10 or 7: fetch the ledger at once, name a unit open
+# at two stops in a row, and when the count allows, start the resume in this
+# same `devbox verify`, so a landing needs no second call (spec section 5, step
+# 6). It returns when no resume follows, and the caller exits with its 10 or
+# 7; the marker stays, because the gate did not return its own code.
+#
+# The resume is this program run again, with the same --target: it joins the
+# targets as any run does, so it may land on another target or lane (D6), and
+# it reads the marker and the local copy this function leaves. Every join of
+# this run ends first, or its lane lock would hold lane 1 against the resume.
+#
+# It starts by exec, and applies the strict map to its own code. A child
+# process would have a pid of its own, and the one-gate-per-checkout cancel of
+# its start would read this waiting process as the checkout's older gate and
+# stop it. exec keeps the pid, so the gate marker still names the running gate,
+# and the run id with it. The steps the run named and its rerun setting go
+# along. --fresh goes as --full: --fresh again would discard the ledger of the
+# gate that just stopped, which is the ledger the resume reads.
+#
+# The key is computed again before the exec. A worktree that changed while the
+# gate ran has another key, and the run the exec starts would discard the ledger
+# and run the whole gate with a resume count of 0. MEASURED: an agent kept
+# editing its worktree under a gate that the watchdog stopped at its time limit,
+# and each stop started the whole gate again, so one `devbox verify` ran for
+# hours at the limit and DEVBOX_MAX_RESUMES never ended it. So such a stop ends
+# here, with the stop's own code.
+ledger_after_stop() {
+  local base count step now=""
+  local -a again=() fwd=()
+  [ "$LEDGER_MARKED" = 1 ] || return 0
+  if ! ledger_fetch "$TARGET" "$SLUG" "the stopped gate cannot resume"; then
+    ledger_forget
+    return 0
+  fi
+  STEPS_LEDGER="$LEDGER_COPY"
+  printf 'fetched\n' >>"$LEDGER_MARK"
+  base="$(ledger_mark_get base)"
+  ledger_hang_check "${base:-0}"
+  count="$(ledger_count)" || count=""
+  if [ -z "$count" ] || [ "$count" -ge "$DEVBOX_MAX_RESUMES" ]; then
+    echo "devbox verify: this gate resumed ${count:-an unknown number of} time(s), and DEVBOX_MAX_RESUMES in $DEVBOX_CONFIG is $DEVBOX_MAX_RESUMES, so it does not resume again" >&2
+    return 0
+  fi
+  # The listing of DEVBOX_MANIFEST_FILE was made before the gate ran, so the
+  # files are listed again here.
+  [ -z "${fwd_crossed:-}" ] || read -r -a fwd <<<"$fwd_crossed"
+  DEVBOX_MANIFEST_FILE="" ledger_key_of now "$PROBE_DIR/none" ${fwd[@]+"${fwd[@]}"} || now=""
+  if [ "$now" != "$LEDGER_KEY" ]; then
+    echo "devbox verify: this worktree changed while the gate ran (its ledger key differs), so a resume would run the whole gate again, and it does not resume" >&2
+    return 0
+  fi
+  [ -z "$FORCE_TARGET" ] || again=(--target "$FORCE_TARGET")
+  [ -z "$RERUN_FLAG" ] || again+=("--$RERUN_FLAG")
+  for step in ${STEPS_ASKED[@]+"${STEPS_ASKED[@]}"}; do again+=(--step "$step"); done
+  cleanup_probe
+  trap - EXIT
+  devbox_runfile_remove
+  steps_before_exec
+  exec bash "$_here/devbox-verify" ${again[@]+"${again[@]}"}
+}
+
+# After the gate returned its own code: fetch the ledger once and warn when it
+# holds no `step` and no `file` record (spec section 7, release 1). The code
+# stays the gate's. A fetch that fails says nothing here: the gate is over, and
+# the warning is advice about the next stop. Then the record of the gate reads
+# its file lines from the fetched copy (client-owns-the-gate spec, section 7),
+# and the marker and the local copy go, because a completed run is never
+# resumed (section 2).
+ledger_finished() {
+  [ "$RUN_MODE" = 0 ] || return 0
+  if [ -n "$LEDGER_DIR" ] && ledger_fetch "$TARGET" "$SLUG" ""; then
+    if [ -z "$(ledger_units "$LEDGER_COPY" 0 "")" ]; then
+      echo "devbox verify: this gate wrote no ledger, so a stop cannot resume it" >&2
+    fi
+    STEPS_LEDGER="$LEDGER_COPY"
+  fi
+  [ "$STEPS_ACTIVE" = 0 ] || steps_record_finish "$STEPS_RAW" 1 1
+  ledger_forget
+}
+
+if [ "$RUN_MODE" = 0 ]; then
+  ledger_prelude
+  ledger_hooks="$(devbox_ledger_hooks "$DEVBOX_PROJECT" "$LEDGER_RESUME" "$LEDGER_FILE")" || {
+    echo "devbox verify: could not encode the ledger tools for the workspace (base64 failed), so the gate did not run" >&2
+    devbox_die 1
+  }
+  # The services start before gate-root's entry runs devbox_environment, as
+  # in a run: devbox_services_first says why.
+  GATE_STDIN="$HOOKS"$'\n'"$ledger_hooks"$'\n'"$(devbox_services_first)"
+fi
+
+# ── did a run's own connection fail? ─────────────────────────────────────────
+#
+# The run verb opens a NEW connection with a fresh password login (devbox_gate
+# gives it no master), after the probe and the lock. When that login is
+# refused (the gate password was rotated during the run) or the connect fails
+# (sshd MaxStartups, a network drop), ssh exits 255 before anything runs on the
+# host. That 255 fell through as the gate's own status: exit 255 with a line
+# about the OOM counter, and under strict mode 255 unmapped, where a refused
+# password must give 3 (75). ssh's own line in the run's stderr tells it apart
+# from a gate that exits 255 itself.
+#
+# $1 the status, $2 the file that holds the run's stderr, $3 the target. It
+# returns when the status is not ssh's own failure.
+refuse_ssh_failure() {
+  local status="$1" err="$2" target="$3" ssh_line
+  [ "$status" -eq 255 ] || return 0
+  ssh_line="$(grep -m1 -E "^devbox-gate@.*: Permission denied|Too many authentication failures|REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed" "$err" 2>/dev/null || true)"
+  if [ -n "$ssh_line" ]; then
+    case "$ssh_line" in
+      *"Host key verification failed"*|*"REMOTE HOST IDENTIFICATION HAS CHANGED"*)
+        echo "devbox verify: the host key of $target is not its pin at the run step; the gate did not run, and no password was sent ($ssh_line)" >&2 ;;
+      *) echo "devbox verify: the gate password was refused by $target at the run step; the gate did not run ($ssh_line)" >&2 ;;
+    esac
+    devbox_die 3 auth
+  fi
+  ssh_line="$(grep -m1 -E "^ssh: connect to host |^ssh: Could not resolve hostname |^kex_exchange_identification: |Connection closed by |Connection reset by " "$err" 2>/dev/null || true)"
+  if [ -n "$ssh_line" ]; then
+    echo "devbox verify: the run step could not reach $target, so the gate's result is unknown ($ssh_line)" >&2
+    devbox_die 3
+  fi
+}
+
+# ── did the pool lose this gate's place in line? ─────────────────────────────
+#
+# 78 from devbox-pool means its queue ticket was gone and could not be written
+# again, so the gate never ran. MEASURED on a live host: runs showed "queued"
+# for over an hour while the host's queue was empty. A waiter is granted only
+# at the head of the queue, so one without a ticket never is. The pool now
+# restores a lost ticket, and when it cannot, it stops with 78 rather than wait
+# for a turn that cannot come. A gate that exits 78 of its own prints no such
+# line, and its status passes through as any other gate status does.
+TICKET_LINE="devbox-pool: lost its queue ticket "
+refuse_lost_ticket() {
+  local status="$1" err="$2" target="$3" ticket_line
+  [ "$status" -eq 78 ] || return 0
+  ticket_line="$(grep -m1 -F "$TICKET_LINE" "$err" 2>/dev/null)" || return 0
+  {
+    echo "devbox verify: the pool on $target lost this gate's queue ticket and could not restore it, so the gate did not run (${ticket_line#devbox-pool: })"
+    echo "  this is not a test result. The pool's state directory on $target is not writable or not there: run devbox doctor, and redeploy the host when it names the pool."
+  } >&2
+  ledger_unmark
+  devbox_die 11
+}
+
+# ── did the grant run out before the gate started? ──────────────────────────
+#
+# The sync and the setup run under the grant (D2), so a host releases a grant
+# whose gate has not started within DEVBOX_HOLD_PREP_SECONDS: a stuck client
+# must not keep tokens other runs wait for. The pool then exits 80 with its
+# line. 80 alone is not enough, because a gate may exit 80 of its own, and that
+# one keeps its code.
+#
+# The first release queues the run once more, and only the second exits 12.
+# Exit 12 alone threw the finished sync and setup away: MEASURED, an agent's
+# one-file test run lost its grant on one target and then on another, each
+# after a long wait, and its third try, by hand, passed in a fraction of that
+# time on the lane the second try had warmed. The sync and the setup are done when the grant goes,
+# and affinity already names this target, so the second try pays only an
+# incremental sync. The script starts again by exec, after the cleanup its EXIT
+# trap would run, so the joins, the probe directory and the run file go first
+# and the pid stays the one a caller signals.
+PREP_LINE="devbox-pool: released the grant: no go within "
+refuse_prep_limit() {
+  local status="$1" err="$2" target="$3" prep_line
+  [ "$status" -eq 80 ] || return 0
+  prep_line="$(grep -m1 -F "$PREP_LINE" "$err" 2>/dev/null)" || return 0
+  echo "devbox verify: the pool on $target released this run's grant before the gate started (${prep_line#devbox-pool: }), so the gate did not run" >&2
+  ledger_unmark
+  if [ "${DEVBOX_PREP_RETRY:-0}" != 1 ]; then
+    echo "  the sync and the setup took longer than DEVBOX_HOLD_PREP_SECONDS on $target allows. They are done, so this run queues once more, and $target is warm for it." >&2
+    trap - EXIT
+    cleanup_probe
+    devbox_runfile_remove
+    # The gate marker stays: exec keeps the pid, so it still names this run.
+    steps_before_exec
+    DEVBOX_PREP_RETRY=1 exec bash "$_here/devbox-verify" ${DEVBOX_VERIFY_ARGS[@]+"${DEVBOX_VERIFY_ARGS[@]}"}
+  fi
+  echo "  this is not a test result. The sync and the setup took longer than DEVBOX_HOLD_PREP_SECONDS on $target allows, on the second try too. The lane is warm now, so the next run there pays only an incremental sync." >&2
+  devbox_die 12
+}
+
+# ── joining the targets ──────────────────────────────────────────────────────
+#
+# Each join takes a free lane of this worktree, then a place in that target's
+# queue (D3). A run whose lanes are all busy on one target still waits in the
+# queue of every other target.
+#
+# A lane is one workspace of one worktree on one target, and its lock is the
+# per-worktree lock this client always took. One workspace serves one (machine,
+# project, worktree, lane), deliberately, because that is what keeps
+# node_modules and the mypy cache warm between runs. Two runs from the SAME lane
+# share one tree, and until the lock existed they mutated it concurrently: the
+# token pool serialises the GATE, but the sync and `devbox_setup` ran before any
+# token was held. A second run from one checkout reached `devbox_setup` while
+# the first was mid-gate, reinstalled the dependencies under it, and the first
+# run died, MEASURED. Lanes keep that rule, and give the second run a second
+# tree instead of a wait: several runs of one worktree started at once, and all
+# but one waited tens of minutes on one host's lock while that host ran at about
+# a third of its CPU.
+#
+# The fifos and the answer files live in the private `mktemp -d` directory of
+# the probe. In the shared /tmp the answer file was the fifo's public name plus
+# `.out`, opened with `>`, so another local user could plant a symlink there
+# and have this client truncate the file it named. macOS /tmp has no
+# fs.protected_symlinks. That directory's cleanup is armed the moment it
+# exists: a cleanup armed 117 lines after the fifo once left one more fifo
+# directory in the temp directory on every abort in between, a refused rsync,
+# a docker exec that failed, a Ctrl-C.
+declare -A JOIN_FACT=() JOIN_ADMISSION=()
+JOIN_MAXWAIT=0
+# Join one target, with the line that says why and what its probe answered.
+join_start_target() {
+  local name="$1" why="" verdict secs tokens jobs queued state pool fits="this ask fits now"
+  [ -z "$FORCE_TARGET" ] || why=" (--target $FORCE_TARGET)"
+  [ "$name" != hetzner ] || why=" (the rented Hetzner server of this checkout)"
+  [ -n "$why" ] || [ "$name" != "$SELECT_AFFINITY" ] || why=" (the last run of this worktree was here)"
+  read -r verdict secs tokens jobs queued <<<"${JOIN_FACT[$name]-}"
+  # The pool's state is printed as it was answered, so the reader sees the
+  # numbers the join rested on.
+  pool="$tokens tokens, $jobs jobs, $queued waiting"
+  # Under pressure the token figures decide nothing. A line once read
+  # `12/8 tokens, 3/6 jobs, 0 waiting: this ask fits now` for a host that
+  # admits on its idle cores, and the reader could not see what it judged. So
+  # the line names the rule and its readings, and `now` is the host's verdict.
+  if [ -n "${JOIN_ADMISSION[$name]-}" ] && devbox_admission_parse "admission ${JOIN_ADMISSION[$name]}" \
+     && [ "$ADMISSION_RULE" = pressure ]; then
+    pool="admits on pressure, $(admission_text), $queued waiting"
+    fits="the host admits this ask now"
+  fi
+  case "$verdict" in
+    now) state="$pool: $fits" ;;
+    wait) state="$pool: about ${secs}s of queuing" ;;
+    # unknown: the pool would not put a number on the wait. The ceiling still
+    # holds, and the only thing lost is the chance to skip a target.
+    *) if [ "$JOIN_MAXWAIT" -gt 0 ]; then
+         state="no usable queue estimate, so this run waits on it under a ${JOIN_MAXWAIT}s ceiling"
+       else
+         state="no usable queue estimate, so this run waits in its queue"
+       fi ;;
+  esac
+  join_start "$name" "$JOIN_MAXWAIT" "$why: $state"
+}
+
+# What a pressure host judged, from the ADMISSION_ variables of one record: the
+# running jobs and the idle share against its limit, then each other reading
+# only when it holds the next job. With no job running the host admits at once
+# and reads no idle share.
+admission_text() {
+  local t s=s
+  if [ "$ADMISSION_JOBS" = 0 ]; then
+    printf 'no job running'
+    return 0
+  fi
+  [ "$ADMISSION_JOBS" != 1 ] || s=""
+  t="$ADMISSION_JOBS job$s running, cpu idle "
+  if [ "$ADMISSION_CPU_IDLE" = - ]; then t+="not read"; else t+="$ADMISSION_CPU_IDLE%"; fi
+  t+=" (at least $ADMISSION_CPU_IDLE_MIN%)"
+  if [ "$ADMISSION_MEMORY" != - ] && [ "$ADMISSION_MEMORY_MAX" != - ] \
+     && [ "${ADMISSION_MEMORY%.*}" -ge "$ADMISSION_MEMORY_MAX" ]; then
+    t+=", memory pressure $ADMISSION_MEMORY% (limit $ADMISSION_MEMORY_MAX%)"
+  fi
+  if [ "$ADMISSION_IO" != - ] && [ "$ADMISSION_IO_MAX" != - ] \
+     && [ "${ADMISSION_IO%.*}" -ge "$ADMISSION_IO_MAX" ]; then
+    t+=", io pressure $ADMISSION_IO% (limit $ADMISSION_IO_MAX%)"
+  fi
+  [ "$ADMISSION_SETTLE_LEFT" = - ] || [ "$ADMISSION_SETTLE_LEFT" -eq 0 ] \
+    || t+=", the newest grant settles in ${ADMISSION_SETTLE_LEFT}s"
+  [ "$ADMISSION_HEADROOM" != short ] || t+=", too little free memory for the headroom"
+  printf '%s' "$t"
+}
+
+# Join every target named, after the affinity grace when GRACE_TARGET is set.
+join_targets() {
+  local name
+  GRACE_REST=()
+  if [ -n "$GRACE_TARGET" ]; then
+    for name in "$@"; do
+      [ "$name" = "$GRACE_TARGET" ] || GRACE_REST+=("$name")
+    done
+    join_start_target "$GRACE_TARGET"
+    # SECONDS counts whole seconds, so one more makes the grace at least its
+    # length: a deadline of SECONDS + 2 read at x.9 seconds ended 1.1 seconds on.
+    GRACE_UNTIL=$((SECONDS + AFFINITY_GRACE + 1))
+    join_say "==> devbox: waiting up to ${AFFINITY_GRACE}s on $GRACE_TARGET alone, where this worktree's workspace is warm, before joining ${GRACE_REST[*]}"
+    return 0
+  fi
+  for name in "$@"; do join_start_target "$name"; done
+}
+
+# Every join ended with no grant. All of them at the lane lock exits 4, as one
+# lock that could not be taken did. Otherwise the first run that ended says
+# why, by the rules its status had when this client knew one target.
+joins_failed() {
+  local name d rc first="" reasons=""
+  for name in "${JOINED[@]}"; do
+    d="$JOIN_DIR/$name"
+    reasons="$reasons"$'\n'"  $name: $(join_end_reason "$name")"
+    [ -n "$first" ] || [ ! -e "$d/run.rc" ] || first="$name"
+  done
+  if [ -z "$first" ]; then
+    echo "devbox verify: could not take the lock of a lane of $SLUG on any target within DEVBOX_LOCK_WAIT of ${LOCK_WAIT}s, so the gate did not run:$reasons" >&2
+    devbox_die 4
+  fi
+  d="$JOIN_DIR/$first"
+  read -r rc <"$d/run.rc" || rc=1
+  refuse_ssh_failure "$rc" "$d/run.err" "$first"
+  refuse_lost_ticket "$rc" "$d/run.err" "$first"
+  # 75 from devbox-pool means it gave up queuing and ran NOTHING, on the
+  # ceiling this client sent or on its own DEVBOX_POOL_DEADLINE. Before the
+  # hold mode this client could not tell that 75 from a gate that exits 75
+  # itself. Now the gate starts only after `go`, so a 75 before a grant is the
+  # pool's: under a ceiling it is the ceiling, and without one the deadline.
+  if [ "$rc" -eq 75 ] && [ "$JOIN_CEILING" -gt 0 ]; then
+    return 1
+  fi
+  if [ "$rc" -eq 75 ]; then
+    echo "devbox verify: the pool on $first gave up waiting for tokens and ran nothing (devbox-pool exit 75).$reasons" >&2
+    devbox_die 75
+  fi
+  echo "devbox verify: no target granted this gate, so it did not run:$reasons" >&2
+  devbox_die 1
+}
+
+# Wait on the joins under one ceiling. Returns 0 with WINNER set, or 1 when the
+# ceiling ran out; every other end exits.
+JOIN_CEILING=0
+run_joins() {
+  local rc=0
+  JOIN_CEILING="$1"
+  join_wait "$1" || rc=$?
+  rejoin_stop
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+  esac
+  # Before the refusal, so each target's join line comes ahead of its reason.
+  join_show_held
+  joins_failed
+}
+
+# The ceiling ran out with no grant: every join ends, and rules 4 to 6 apply,
+# as they did when the probe found no target under the ceiling.
+RENT_RUNPOD=0
+queued_past_ceiling=0
+queue_ceiling() {
+  local -a waited=()
+  local name
+  # A ceiling shorter than the quiet time ends the joins with their lines held.
+  join_show_held
+  for name in "${JOINED[@]}"; do
+    case "${JOIN_STATE[$name]}" in lock|queued) waited+=("$name") ;; esac
+  done
+  [ "${#waited[@]}" -gt 0 ] || waited=("${JOINED[@]}")
+  join_release_all
+  if [ "${#SELECT_RENT[@]}" -gt 0 ]; then
+    echo "==> devbox: renting ${SELECT_RENT[0]}: no target granted this gate within your DEVBOX_MAX_QUEUE_WAIT of ${QUEUE_WAIT}s"
+    if [ "${SELECT_RENT[0]}" = hetzner ]; then
+      hetzner_target
+      choose_target
+      decide
+    else
+      RENT_RUNPOD=1
+    fi
+    return 0
+  fi
+  if [ "$QUEUE_ACTION" = local ]; then
+    FALLBACK_FROM="${waited[*]}"
+    FALLBACK_STAY="so this run keeps waiting on ${waited[*]} instead."
+    # Returns only when this machine cannot run the gate. The ceiling is then
+    # dropped, so this second wait is bounded by DEVBOX_POOL_DEADLINE like every
+    # run before this feature.
+    queue_fallback "the queue on ${waited[*]} did not free up within your DEVBOX_MAX_QUEUE_WAIT of ${QUEUE_WAIT}s" || true
+    echo "devbox verify: waiting on ${waited[*]} without a ceiling, because this machine cannot run this gate." >&2
+    queued_past_ceiling=1
+    JOIN_MAXWAIT=0
+    GRACE_TARGET=""
+    join_targets "${waited[@]}"
+    run_joins 0
+    return 0
+  fi
+  {
+    echo "devbox verify: gave up waiting for tokens on ${waited[*]} after ${QUEUE_WAIT}s. The gate did not run, here or there."
+    echo "  raise DEVBOX_MAX_QUEUE_WAIT in $DEVBOX_ENV, or set DEVBOX_QUEUE_FULL_ACTION=local to run it here when this machine can."
+  } >&2
+  devbox_die 8 queue
+}
+
+# Act on the decision of devbox_select. It returns with WINNER set, or with
+# RENT_RUNPOD=1, which the top level acts on, because devbox-runpod is sourced
+# there and nowhere else. Every other end exits.
+decide() {
+  local kind name rest
+  local -a names=()
+  case "$d_kind" in
+    pick|rent|local) skip_lines "==> devbox: " ;;
+  esac
+  case "$d_kind" in
+    pick)
+      JOIN_FACT=()
+      while read -r kind name rest; do
+        [ "$kind" = join ] || continue
+        names+=("$name")
+        JOIN_FACT[$name]="$rest"
+      done <<<"$SELECTION"
+      admission_facts "$FACTS"
+      # Rule 1 is the affinity target within the grace. It gets a head start
+      # only when there is another target to join after it.
+      GRACE_TARGET=""
+      if [ "$d_rule" = 1 ] && [ "$AFFINITY_GRACE" -gt 0 ] && [ "${#names[@]}" -gt 1 ]; then
+        GRACE_TARGET="$d_name"
+      fi
+      JOIN_MAXWAIT="$QUEUE_WAIT"
+      rejoin_arm
+      join_targets "${names[@]}"
+      run_joins "$QUEUE_WAIT" || queue_ceiling ;;
+    rent)
+      RENT_RUNPOD=1 ;;
+    local)
+      # No target is eligible, so a target over the ceiling is never the
+      # reason: devbox_select joins those. Returns only when this machine
+      # cannot run the gate, and nothing is left to wait on.
+      queue_fallback "no target can take this gate now, and DEVBOX_QUEUE_FULL_ACTION is local" || true
+      refuse_none >&2
+      devbox_die 8 "$(queue_kind)" ;;
+    fail)
+      # A target that can clear within the run is waited for (health_wait).
+      # The ceiling of the joins counts from the start of that wait.
+      if [ "$d_rule" = none ] && health_wait; then
+        run_joins "$QUEUE_WAIT" || queue_ceiling
+        return 0
+      fi
+      case "$d_rule" in
+        auth)
+          while read -r f_name f_kind f_rest; do
+            case "$f_kind" in
+              refused) echo "devbox verify: the gate password was refused by $f_name ($(target_addr "$f_name")). Set the current DEVBOX_GATE_PASSWORD in $DEVBOX_ENV." >&2 ;;
+              hostkey) echo "devbox verify: $f_name: $f_rest" >&2 ;;
+            esac
+          done <<<"$FACTS" ;;
+        handshake) refuse_handshake >&2 ;;
+        requires) refuse_requires >&2 ;;
+        never)
+          # A permanent misconfiguration and not a busy afternoon, so it is refused
+          # whatever the action says. Routing around it would send every future run
+          # to a laptop and leave the targets unused with nobody told why.
+          {
+            echo "devbox verify: every target can NEVER grant this gate's tokens:"
+            skip_lines "  "
+            if [ "$MIN_AUTO" = 1 ]; then
+              echo "  DEVBOX_MIN_TOKENS is $DEVBOX_MIN_TOKENS, the default, because $DEVBOX_CONFIG sets none."
+              echo "  raise DEVBOX_TOTAL_TOKENS in the deployment config of each target and redeploy it with the server's deploy.sh."
+            else
+              echo "  DEVBOX_MIN_TOKENS is $DEVBOX_MIN_TOKENS in $DEVBOX_CONFIG."
+              echo "  lower DEVBOX_MIN_TOKENS there, or raise DEVBOX_TOTAL_TOKENS in the deployment config of each target and redeploy it with the server's deploy.sh."
+            fi
+            echo "  without this check the acquire would have waited out DEVBOX_POOL_DEADLINE, an hour, and then failed."
+          } >&2 ;;
+        unreachable)
+          {
+            echo "devbox verify: no target answered:"
+            skip_lines "  "
+            echo "  use 'devbox verify --local' to run here, or set DEVBOX_RENT to rent a target."
+          } >&2 ;;
+        *)
+          {
+            refuse_none
+            echo "  raise DEVBOX_MAX_QUEUE_WAIT in $DEVBOX_ENV, set DEVBOX_QUEUE_FULL_ACTION=local to run it here when this machine can, or DEVBOX_RENT=runpod to rent a target."
+          } >&2 ;;
+      esac
+      # A fail decision reads `fail <code> <class>`, so the code is the second word.
+      case "$d_rule" in
+        auth) devbox_die "$d_name" auth ;;
+        never) devbox_die "$d_name" queue ;;
+        none) devbox_die "$d_name" "$(queue_kind)" ;;
+        *) devbox_die "$d_name" ;;
+      esac ;;
+    *)
+      echo "devbox verify: the target choice ended without a decision: $DECISION" >&2
+      devbox_die 1 ;;
+  esac
+}
+
+[ "$FORCE_TARGET" != hetzner ] || hetzner_target
+choose_target
+forced_target_hint
+if [ "$d_kind" = rent ] && [ "$d_name" = hetzner ]; then
+  skip_lines "==> devbox: "
+  echo "==> devbox: renting hetzner: no deployed target can take this gate"
+  hetzner_target
+  choose_target
+fi
+decide
+
+if [ "$RENT_RUNPOD" = 1 ]; then
+  # The rented target owns its own transport and its own EXIT trap, so every
+  # join and the deployed targets' masters are closed first.
+  # The strict map stays armed until devbox-runpod arms its own trap, which
+  # applies the same map.
+  cleanup_probe
+  trap devbox_on_exit EXIT
+  devbox_runfile_phase rent runpod
+  [ "$d_kind" != rent ] || echo "==> devbox: renting runpod: no deployed target can take this gate"
+  # shellcheck source=/dev/null
+  source "$_here/devbox-runpod"
+  devbox_die "$?"
+fi
+
+# ── the grant ────────────────────────────────────────────────────────────────
+#
+# The target is fixed here, at the first grant, and every other join ends on
+# the spot. The workspace, the sync and the setup run on the granted target
+# while this run holds its tokens (D2): they run under the grant's CPU limit,
+# and the gate then starts in the same pool process that holds the grant.
+for name in "${JOINED[@]}"; do
+  [ "$name" = "$WINNER" ] || join_abort "$name"
+done
+# A grant within the quiet time drops the held join lines: the grant line
+# names the other targets.
+JOIN_HELD=()
+JOIN_HOLDING=0
+also=""
+for name in "${JOINED[@]}"; do
+  [ "$name" != "$WINNER" ] || continue
+  case "${JOIN_STATE[$name]}" in ended) ;; *) also="$also${also:+, }$name" ;; esac
+done
+devbox_target_use "$WINNER"
+WIN_DIR="$JOIN_DIR/$WINNER"
+GATE_ERR="$WIN_DIR/run.err"
+read -r SLUG <"$WIN_DIR/lane"
+lane=1
+while [ "$lane" -lt "${#LANE_SLUGS[@]}" ] && [ "${LANE_SLUGS[lane - 1]}" != "$SLUG" ]; do lane=$((lane + 1)); done
+granted="$(sed -n 's/^devbox-pool: held \([0-9][0-9]*\) .*/\1/p' "$GATE_ERR" | sed -n 1p)"
+echo "==> devbox: granted ${granted:-?} tokens on $TARGET lane $lane after $((SECONDS - JOIN_T0))s${also:+ (also asked $also)}"
+# The marker names the target from the grant on, so a newer gate of this
+# checkout reaches this gate's host with the cancel verb even when this client
+# is gone (section 6.5). A marker that cannot be written leaves its own line.
+if [ "$STEPS_ACTIVE" = 1 ]; then
+  STEPS_TARGET="$TARGET"
+  [ "$STEPS_MARKED" = 0 ] || devbox_gate_marker_write "$HISTORY_SLUG" "$RUN_ID" "$TARGET" || true
+fi
+
+# The held run must still hold its grant before each step that spends time on
+# it. A grant the host released, or a session that dropped, ends this run with
+# the reason, rather than a sync into a workspace no gate will run in.
+held_or_die() {
+  local rc
+  [ -e "$WIN_DIR/run.rc" ] || return 0
+  read -r rc <"$WIN_DIR/run.rc" || rc=1
+  refuse_prep_limit "$rc" "$GATE_ERR" "$TARGET"
+  refuse_ssh_failure "$rc" "$GATE_ERR" "$TARGET"
+  echo "devbox verify: the held run on $TARGET ended with status $rc before the gate started, so the gate did not run" >&2
+  devbox_die 1
+}
+
+# The sync phase of the run file starts here: the workspace and the rsync both
+# prepare the tree before the setup.
+devbox_runfile_phase sync "$TARGET" "$SLUG"
+echo "==> workspace $SLUG on $TARGET"
+# ensure-workspace's contract is that stdout carries only the DSN; it enforces
+# that on its own side by routing every diagnostic line (container id, ALTER/
+# CREATE ROLE, CREATE DATABASE) to stderr. `tail -n1` is defense in depth on
+# top of that, not a substitute for it. The shape check below is what actually
+# refuses to trust a violation of that contract instead of writing garbage
+# into --env-file.
+DSN="$(devbox_gate ensure-workspace "$SLUG" "$MACHINE_ID" | tail -n1)"
+case "$DSN" in
+  postgresql*) ;;
+  *) echo "devbox verify: ensure-workspace on $TARGET did not return a DSN as its last output line; refusing to trust it" >&2; devbox_die 1 ;;
+esac
+# Affinity: this worktree now has a workspace on this target, so the
+# next run prefers it, and pays an incremental sync there instead of a full one
+# somewhere else. Written once the workspace exists, so a run that fails in the
+# gate still records where its warm workspace is. The record names the target,
+# not the lane: every lane of a worktree there shares its history.
+# A rented target is never recorded: it is gone after its idle time.
+if [ "$TARGET" != hetzner ]; then
+  devbox_affinity_write "$TARGET" || echo "devbox verify: could not record $TARGET as this worktree's last target; the next run may choose another" >&2
+fi
+held_or_die
+
+# ── the seed ─────────────────────────────────────────────────────────────────
+#
+# docs/specs/2026-11-15-prep-throughput-design.md, section 3. MEASURED: each
+# agent worktree got a new, empty workspace on every target, and its first run
+# sent the whole git common dir and ran the whole setup. The seed verb copies a
+# warm idle workspace of this owner and project on the same host into a new
+# one, so the sync below sends only the difference and the setup key matches.
+#
+# A seed never fails the gate. Every outcome is one `==> seed:` line, and the
+# run prepares as before. A host older than the verb refuses it with exit 2 and
+# `unknown verb`. Any other failure, exit 1 for a host fault among them, reads
+# as cold, and the host's own stderr follows. The rented Hetzner server holds
+# one workspace, so it has no sibling to copy, and the RunPod path never
+# reaches this point.
+seed_workspace() {
+  local answer="" rc=0 err="$WIN_DIR/seed.err"
+  answer="$(devbox_gate seed "$SLUG" "$MACHINE_ID" "$DEVBOX_PROJECT" 2>"$err")" || rc=$?
+  answer="${answer%%$'\n'*}"
+  if [ "$rc" -eq 0 ] && [[ "$answer" == "seed "?* ]]; then
+    echo "==> seed: ${answer#seed }"
+  elif [ "$rc" -eq 2 ] && grep -q 'unknown verb' "$err"; then
+    echo "==> seed: skipped, $TARGET predates seed"
+  else
+    echo "==> seed: cold, $TARGET gave no seed answer (exit $rc)"
+    [ ! -s "$err" ] || sed 's/^/devbox verify: seed: /' "$err" >&2
+  fi
+}
+if [ "$TARGET" != hetzner ]; then
+  seed_workspace
+  held_or_die
+fi
+
+# ── the workspace's OOM counter, before the gate ─────────────────────────────
+#
+# The workspace runs under a memory cap, and the kernel enforces that cap by
+# KILLING a process. pytest dies mid-run, prints no summary, and this script
+# returns a bare non-zero status with no cause, and a developer chased wrong
+# theories until dmesg named it. The
+# container's own cgroup counts every such kill, so the number is asked for
+# rather than inferred, and the tail of this file turns it into a sentence.
+
+echo "==> holding the $SLUG lock"
+echo "==> sync"
+# rsync straight into the workspace volume, NOT into a temp dir followed by
+# `docker cp`. docker cp MERGES, so with that shape a file deleted locally
+# survives in the workspace and can keep a stale test green. That is the same
+# class of fault as the silently-skipped Postgres tests this whole runner
+# exists to prevent, so --delete has to act on the real target.
+#
+# The client only names sync/<slug>/<project>/. gate-root maps that to
+# /home/dev/<project>/ in ws-<slug>, where the volume is mounted, and runs the
+# rsync receiver there with docker exec. A symlink that workspace code plants
+# then resolves inside the container and never on the host.
+#
+# The two remote steps devbox-sync asks its caller for. `sync-finish` also does
+# the `chown -R dev:dev` that followed the sync, before the finish script runs
+# as dev in the workspace.
+devbox_sync_push() {
+  local sub="$1"; shift
+  devbox_gate_rsync "$@" "sync/$SLUG/$DEVBOX_PROJECT/${sub:+$sub/}"
+}
+devbox_sync_finish() {
+  devbox_gate sync-finish "$SLUG" "$DEVBOX_PROJECT" ${1:+"$1"}
+}
+# The sync and the setup run in the foreground, so a newer gate's TERM reaches
+# this gate's trap only when the current command returns. The newer gate waits
+# its 30 s grace and starts anyway. The marker names this target from the grant
+# on, so the newer gate's cancel verb frees the held grant at once, but a setup
+# already running in the workspace finishes first. Only the gate itself, after
+# `go`, stops at once.
+devbox_sync
+held_or_die
+
+devbox_runfile_phase setup
+echo "==> setup"
+devbox_gate setup "$SLUG" "$DEVBOX_PROJECT" <<< "$HOOKS"
+held_or_die
+
+# DEVBOX_TOKENS and PYTEST_WORKERS are exported by devbox-pool run itself, so
+# only the DSN has to cross from here. It must not cross as `docker exec -e
+# VAR=value`: that string sits verbatim in the argv of the ssh-spawned shell,
+# of devbox-pool's own process, AND of the final docker exec, for the whole
+# multi-minute run of the gate, readable by anyone on the devbox via `ps`.
+# Route it through `docker exec --env-file` instead: that flag takes only a
+# PATH (never secret), and Docker resolves the file itself rather than handing
+# its contents to any process as an argument. Same reasoning devbox-runner
+# already applies to the admin and workspace Postgres passwords, just for a
+# value that has to cross a host boundary instead of staying local to one exec.
+#
+# The value travels after `go` on the held run's stdin: a count, then that
+# many NAME=value lines, then the gate's own stdin. The pool reads the header,
+# writes the lines to a 0600 file of its own under /run, passes that path with
+# --env-file, and removes the file when the gate ends. The lines are built with
+# `printf`, a shell builtin with no process and no argv of its own, and cross
+# ssh's data channel, never its command line, so the DSN (a password included)
+# never becomes an argument anywhere on either host. The file is the host's to
+# remove: the client once named it, created it over ssh and removed it on exit
+# with one more ssh, and a Ctrl-C at the wrong moment left a Postgres password
+# in /run on the host.
+if [ "${DEVBOX_NEEDS_POSTGRES:-0}" = "1" ]; then
+  GATE_ENV=("$DEVBOX_DB_URL_VAR=$DSN" ${GATE_ENV[@]+"${GATE_ENV[@]}"})
+fi
+GATE_HEADER="${#GATE_ENV[@]}"
+if [ "${#GATE_ENV[@]}" -gt 0 ]; then
+  GATE_HEADER="$GATE_HEADER"$'\n'"$(printf '%s\n' "${GATE_ENV[@]}")"
+fi
+
+# ── the workspace's OOM counter, read as late as possible ───────────────────
+#
+# The counter is CUMULATIVE for the life of the container, so the two reads
+# around it define the interval a kill is charged to. That interval must be the
+# gate and nothing else, which is why this read sits here rather than beside
+# ensure-workspace where it is cheaper.
+#
+# Two long stretches would otherwise fall inside it, and both are real. The
+# lane lock above waits up to DEVBOX_LOCK_WAIT, one hour by default, and
+# ANOTHER run of this same slug holds that lock and uses this same container: its
+# kill would be charged here, and a genuinely failing test in this run would be
+# reported as a memory kill. That is not hypothetical, and the lock's own comment
+# records why: two runs from one checkout happen from two terminals or a
+# re-triggered job. devbox_setup is the other stretch, and `npm ci` or a tsc
+# build is the memory-heaviest step of many gates; a setup that swallows a killed
+# child would poison the reading before a single test ran.
+#
+# A counter that cannot be read is kept as the empty string and never as 0. A
+# zero baseline against a second read that also failed would report a real test
+# failure as a memory kill, which is the opposite of this file's job.
+OOM_BEFORE="$(devbox_gate oom-count "$SLUG" 2>/dev/null || true)"
+is_uint "$OOM_BEFORE" || OOM_BEFORE=""
+held_or_die
+
+# ── go ───────────────────────────────────────────────────────────────────────
+#
+# ONE ssh session holds the grant and runs the gate. devbox-pool run is what
+# keeps the two together: the grant is keyed to a PID, so the process that holds
+# it must be the process doing the work. Splitting this into an acquire call and
+# a separate exec would key the grant to a shell that exits at once, and the
+# reaper would give the tokens away mid-run. `go` starts the gate's clock on the
+# host (D10): DEVBOX_GATE_MAX_SECONDS and the watchdog's stall rule measure the
+# gate, and the preparation has its own limit.
+#
+# The gate's stderr is copied to GATE_ERR as it streams, because the watchdog's
+# reason reaches this laptop as one line of it, and exit 10 names that reason.
+# tee writes every byte to GATE_ERR at once, and gate_err_display passes each
+# line on as it ends, so a gate's progress output streams as before.
+#
+# The stdin is written into the fifo this shell holds read-write, so a host
+# that ends early can never answer the write with SIGPIPE. A mock ssh that
+# exited at once raced a printf into a pipe and returned 141 for a successful
+# gate.
+#
+# The write runs in a background job. The ledger tools, and on a resume the
+# ledger, made the stdin larger than a pipe's buffer: MEASURED, a gate that
+# ended before it read its stdin left this shell blocked in the write for
+# good, because its own read-write end keeps the fifo from ever failing the
+# write. The job holds that end until its write is done, then exits, and the
+# reader sees the end of the stream. A job still blocked once the run ended is
+# killed, since nothing will read the rest.
+devbox_runfile_phase gate
+[ "$RUN_MODE" = 1 ] || ledger_mark
+[ "$STEPS_ACTIVE" = 0 ] || STEPS_RAW="$WIN_DIR/run.out"
+printf 'go\n%s\n%s\n' "$GATE_HEADER" "$GATE_STDIN" >&"${JOIN_RUN_FD[$WINNER]}" &
+go_writer=$!
+join_close_fd "${JOIN_RUN_FD[$WINNER]}"
+JOIN_RUN_FD[$WINNER]=""
+wait "${JOIN_PID[$WINNER]}" || true  # the job's own status is the run's, in run.rc
+# The writer may have ended already, and that end is the one asked for.
+kill "$go_writer" 2>/dev/null || true
+wait "$go_writer" 2>/dev/null || true  # its status is a write the gate did not need
+status=1
+read -r status <"$WIN_DIR/run.rc" || status=1
+
+refuse_ssh_failure "$status" "$GATE_ERR" "$TARGET"
+refuse_prep_limit "$status" "$GATE_ERR" "$TARGET"
+
+# ── was it cancelled? ────────────────────────────────────────────────────────
+#
+# The pool stops a gate through one path, `devbox-pool stop`, for the watchdog
+# and for the `cancel` verb alike, and exits 79 either way. Its line tells them
+# apart (devbox_cancel_reason_is_newer): a newer gate of this checkout, or
+# `devbox cancel`, stopped this one, and that is exit 14, never 10. A
+# consumer's wrapper read every stop as one kind, so an agent reported a cancel
+# that never happened.
+if [ "$status" -eq 79 ] && [ "$STEPS_ACTIVE" = 1 ] && devbox_cancel_reason_is_newer "$GATE_ERR"; then
+  echo "devbox verify: $DEVBOX_CANCEL_REASON: the pool on $TARGET stopped this gate" >&2
+  steps_record_finish "$STEPS_RAW" 0 0 "$DEVBOX_CANCEL_REASON"
+  devbox_die 14
+fi
+
+# ── did the watchdog stop it? ────────────────────────────────────────────────
+#
+# 79 from devbox-pool means the watchdog on the target stopped this gate: past
+# its DEVBOX_GATE_MAX_SECONDS, or with no CPU used for DEVBOX_GATE_STALL_SECONDS.
+# That is not a test result, and an agent that read it as one would
+# rerun the same gate into the same stop. So it is exit 10, with the reason the
+# pool printed. A gate that exits 79 of its own prints no such line, and its
+# status passes through below as any other gate status does.
+WATCHDOG_LINE="devbox-pool: the watchdog stopped this gate: "
+if [ "$status" -eq 79 ] && stop_reason="$(grep -m1 -F "$WATCHDOG_LINE" "$GATE_ERR" 2>/dev/null)"; then
+  {
+    echo "devbox verify: the watchdog on $TARGET stopped this gate: ${stop_reason#*"$WATCHDOG_LINE"}"
+    echo "  this is not a test result. Do not rerun the gate unchanged: find the test that hangs or spins, or raise DEVBOX_GATE_MAX_SECONDS in $DEVBOX_CONFIG when the gate is really that long."
+  } >&2
+  ledger_after_stop
+  [ "$STEPS_ACTIVE" = 0 ] || steps_record_finish "$STEPS_RAW" 0 0 "stopped by the watchdog on $TARGET: ${stop_reason#*"$WATCHDOG_LINE"}"
+  devbox_die 10
+fi
+refuse_lost_ticket "$status" "$GATE_ERR" "$TARGET"
+# From here the status is the gate's own. A planned gate's code is the code of
+# its first failed step in plan order, read from the runner's result lines: the
+# runner itself exits 1 for any failure, and a step whose command exited 3
+# must still make this run exit 3.
+if [ "$STEPS_ACTIVE" = 1 ]; then
+  steps_gate_code "$STEPS_RAW" "$status"
+  status="$STEPS_GATE_CODE"
+fi
+# A 75 is the gate's own here. The pool exits 75 only while it queues, before
+# its `held` line, and joins_failed reads that one. Before the hold mode a gate
+# of its own that exited exactly 75 was read as a pool that gave up, a known
+# collision that the `go` line removed.
+
+# ── did the gate fail, or was it killed?─────────────────────────────────────
+#
+# A non-zero status is not proof of a failing test. When memory runs out the
+# kernel kills the process, and the partial test summary, or the missing one, is
+# the SYMPTOM of that rather than the cause. Read the counter a second time and
+# compare: a count that GREW means this run was killed.
+#
+# What the counter proves, and what it does not. memory.events oom_kill counts
+# processes in this cgroup killed by ANY OOM killer, not only by this cgroup
+# hitting its own limit. The host running short and the kernel choosing a process
+# in here increments the same field. So the message below reports the KILL as
+# fact and keeps both causes open, because telling somebody to raise the cap when
+# the box is already oversubscribed makes the next kill more likely.
+#
+# Only on a non-zero status, and only with a baseline to compare against. A
+# green gate pays nothing for this, and a red gate has already lost minutes.
+#
+# Strict mode reads the counter after a green gate too. A kill inside a gate
+# that still ran to its end is an event its caller must see, so it is named on
+# stderr while the code stays the gate's. A status of 128 or more is a gate
+# that was killed and did not run to its end: that one keeps the plain exit 7,
+# which the map turns into 71.
+oom_keeps_gate_status=0
+[ "$STRICT" = 1 ] && [ "$status" -lt 128 ] && oom_keeps_gate_status=1
+if [ "$status" -ne 0 ] || [ "$STRICT" = 1 ]; then
+  oom_after=""
+  if [ -n "$OOM_BEFORE" ]; then
+    oom_after="$(devbox_gate oom-count "$SLUG" 2>/dev/null || true)"
+  fi
+  if ! is_uint "$oom_after"; then
+    # Say so, and pass the gate's own status through unchanged. An unreadable
+    # counter must never turn a real test failure into a reported OOM.
+    [ "$status" -eq 0 ] || echo "devbox verify: could not read the workspace's OOM counter on $TARGET, so this run cannot tell a memory kill from a test failure. The status below is the gate's own." >&2
+  elif [ "$oom_after" -gt "$OOM_BEFORE" ]; then
+    # The cap is read from the file the fix edits, so the message names a value
+    # the reader can go and change. The gate verb reads it out of
+    # /etc/devbox/config on the host.
+    cap="$(devbox_gate memory-cap 2>/dev/null || true)"
+    if [ -n "$cap" ]; then
+      cap_text="a $cap cap: DEVBOX_WORKSPACE_MEMORY in /etc/devbox/config on $TARGET"
+    else
+      # Never a number this laptop invented. A host that records no key runs the
+      # workspace under devbox-runner's own default, and only that host knows it.
+      cap_text="devbox-runner's default cap, because $TARGET records no DEVBOX_WORKSPACE_MEMORY in /etc/devbox/config"
+    fi
+    {
+      if [ "$oom_keeps_gate_status" = 1 ]; then
+        echo "devbox verify: a process in $DEVBOX_PROJECT's gate on $TARGET was OOM-KILLED. The gate ran to its end, so the status below is the gate's own ($status)."
+      else
+        echo "devbox verify: $DEVBOX_PROJECT's gate on $TARGET was OOM-KILLED. It did not fail."
+      fi
+      echo "  the cgroup for ws-$SLUG counted $(( oom_after - OOM_BEFORE )) new OOM kill(s) while the gate ran"
+      echo "  a partial test summary, or none at all, is the SYMPTOM: the kernel kills the process before it can print one"
+      echo "  the counter does not say WHICH killer, so both causes are live:"
+      echo "    this workspace crossed its own cap, which is $cap_text"
+      if [ "$WANT_AUTO" = 1 ]; then
+        echo "      then set DEVBOX_WANT_TOKENS in $DEVBOX_CONFIG below the worker count the host gave this gate: every token is one more worker sharing that cap"
+      else
+        echo "      then lower DEVBOX_WANT_TOKENS, now $DEVBOX_WANT_TOKENS, in $DEVBOX_CONFIG: every token is one more worker sharing that cap"
+      fi
+      echo "      or raise DEVBOX_WORKSPACE_MEMORY in the deployment config for $TARGET, then redeploy the host with the server's deploy.sh"
+      echo "    or $TARGET ran out of memory host-wide and the kernel chose a process in here"
+      echo "      then RAISING the cap makes the next one more likely: cap times DEVBOX_MAX_JOBS is a budget against the box's RAM"
+      echo "      check with: free -g on $TARGET, and devbox doctor reports the ratio"
+    } >&2
+    # 7 and not the gate's own status: this run says nothing about the tests.
+    if [ "$oom_keeps_gate_status" != 1 ]; then
+      ledger_after_stop
+      [ "$STEPS_ACTIVE" = 0 ] || steps_record_finish "$STEPS_RAW" 0 0 "OOM-killed on $TARGET"
+      devbox_die 7
+    fi
+    echo '::devbox-infra::oom' >&2
+  fi
+fi
+if [ "$STRICT" = 1 ] && [ "$queued_past_ceiling" = 1 ]; then
+  echo '::devbox-infra::queue' >&2
+fi
+ledger_finished
+# A record that reads red raised STEPS_GATE_CODE from 0 (steps_record_finish).
+[ "$STEPS_ACTIVE" = 0 ] || [ "$status" != 0 ] || status="$STEPS_GATE_CODE"
+GATE_OWNS_EXIT=1
+exit "$status"

@@ -1,0 +1,17 @@
+# When devbox-vhost-gc.service runs: hourly, because the 6-hour idle rule is
+# measured in passes. A pass that sees a vhost idle starts its clock, so an
+# hourly timer removes a leaked vhost between 6 and 7 hours after its last use.
+#
+# MONOTONIC, on devbox-volume-gc.timer's reasoning, and half an hour after boot
+# so the broker has finished starting before its vhosts are judged.
+#
+# No Unit= line: a timer activates the service of its own name.
+[Unit]
+Description=devbox: collect idle broker vhosts every hour
+
+[Timer]
+OnBootSec=30min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,68 @@
+# When devbox-rescue-gc.service runs. A pressure valve nobody opens is a wall.
+#
+# Every five minutes, which reads as aggressive next to the other two timers and
+# is not. This is a VALVE and not a schedule. A pass below
+# DEVBOX_RESCUE_TRIGGER_PCT is one df and an immediate exit: it removes nothing,
+# it prints nothing an operator must read, and it costs no more than the disk
+# check any monitor on the box already makes. The expensive thing is the
+# DECISION a pass can make, and the trigger is what gates that, not the period.
+#
+# Why the trigger defaults to 92 and not 99, which is the whole reason this unit
+# exists. Take a 500 GB disk as the worked example. At 99% there are 5 GB
+# left. One `npm install` in one workspace can consume that between two ticks, so
+# a 99% trigger is a check that arrives after the failure it was watching for.
+# Postgres dies first in any case: MEASURED, at 100% with 0 bytes free it entered
+# a restart loop and took every gate on the box with it, and no gate reported a
+# disk problem because each one failed on whatever write it happened to be
+# making. At 92% the same disk has about 40 GB of headroom, which is several
+# ticks of consumption, and a pass has room to free the 60 GB that reaching an
+# 80% target costs before anything on the box notices.
+#
+# Shorter is not the noise the reconcile timer guards against, because a pass
+# under the trigger says nothing. It is worse than that: it is a second eviction
+# decided before the first one's effect is visible. An eviction costs one
+# developer's next gate, MEASURED at about twice an ordinary gate, so the box
+# deserves a window in which usage can
+# fall for some reason other than this unit. A finishing gate frees its build
+# tree. Five minutes is that window, and it is still twelve chances an hour.
+#
+# Longer is the incident. Thirty minutes gives one workspace's dependency install
+# the whole headroom above the trigger, and the pass that would have reclaimed
+# the space then runs against a disk that is already at 100% with Postgres
+# in a restart loop. A valve is worth what its response time is worth.
+#
+# systemd's default AccuracySec is one minute, so a tick can land up to a minute
+# late. That is inside the headroom above, which is why no AccuracySec= line
+# tightens it: a timer pinned to the second wakes the box more often for a check
+# that is almost always a no-op.
+#
+# MONOTONIC, not OnCalendar, and for the reason devbox-reconcile.timer gave
+# before the watchdog replaced it, rather than devbox-volume-gc.timer's: what
+# mattered there was the time since the last pass, not the time of day. What
+# matters here is the time since the last CHECK. Disk
+# pressure has no time of day, no pass owes any other pass a catch-up, and a
+# calendar timer that made up missed shots after downtime would fire them at the
+# one moment the disk picture is least settled.
+#
+# The first check is five minutes after boot, which is one period and not
+# devbox-volume-gc.timer's hour. That unit waits an hour so a box restoring
+# containers presents a settled picture, and it can afford to wait because its
+# orphans are not going anywhere. This one cannot: the box most likely to need a
+# rescue pass is the box that just rebooted with a full disk. Five minutes rather
+# than zero, because dockerd is still coming up in the first seconds, and this
+# service FAILS CLOSED on a docker it cannot reach. A pass that fired too early
+# would paint the unit red on every single boot, and an operator who has learned
+# to read past a red unit is an operator who misses the boot where it means
+# something.
+#
+# No Unit= line: a timer activates the service of its own name, and naming it
+# here would be a second place for that pairing to be wrong.
+[Unit]
+Description=devbox: check root filesystem pressure every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

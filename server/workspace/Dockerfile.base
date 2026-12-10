@@ -1,0 +1,99 @@
+# The workspace base: what EVERY devbox needs, and nothing that one project
+# needs. One container per workspace, all built from this same image: that is
+# what makes "fresh installation" a real property rather than a claim. Every
+# workspace starts identical, then diverges independently the moment somebody
+# installs something inside it, and rebuilding this image never touches a
+# workspace already running from an older build.
+#
+# render.sh emits this file first and appends one features/<name>.Dockerfile per
+# name in DEVBOX_FEATURES, so a fragment runs with everything below already
+# present. A fragment must not carry FROM or CMD: the LAST CMD in the rendered
+# file wins, and a workspace has to come up on the blocking CMD at the bottom or
+# the runner has nothing to exec into. Only the docker fragment carries an
+# ENTRYPOINT, and that ENTRYPOINT execs this CMD, so the blocking CMD stays
+# PID 1. A second ENTRYPOINT would replace it, and
+# tests/test-workspace-features.sh holds that no other fragment declares one.
+FROM debian:trixie-slim
+
+# socat and rsync are the runner's own dependencies, not a convenience. The
+# runner forwards the workspace's 127.0.0.1:5435 to the shared Postgres with
+# socat, and the client syncs the checkout in with rsync, so an image without
+# either fails at the first gate rather than at one test.
+#
+# build-essential is the floor under any source checkout before a feature is
+# chosen: a project extension that has to compile before its own gate can run.
+#
+# jq, because agent hooks parse their JSON payload with it, and a project's gate
+# may test its hooks. MEASURED: a project's hook failed OPEN in a workspace
+# without jq, so its hook tests failed on every full verify. The RunPod pod already
+# installs jq; this keeps the two backends alike.
+#
+# openssh-server, unzip and less were on this list and are not any more. Nothing
+# in this repository opens an ssh connection to a workspace, so the daemon was a
+# listening service on every workspace that nothing used; the CMD at the bottom
+# records what replaced it. unzip belongs to the aws-cli feature, which is the
+# only thing that unpacks a vendor zip, and aws-cli is not a default, so the base
+# carried it for every workspace that never asked for it. Nothing this repository
+# runs uses a pager.
+#
+# strace, because the step runner learns what a step command reads from
+# `strace -f` (docs/specs/2026-11-14-learned-selection-design.md section 5.3).
+# A workspace without it runs every step untraced, so a step with no inputs=
+# hashes every synced file and any change, a Markdown edit included, runs it.
+#
+# nftables and iproute2, for `nft` and `ip`. MEASURED: a workspace had neither,
+# so a test that called them could only fail or be skipped in a remote gate
+# while it passed on a laptop that has them.
+#
+# Recommends are left ON here, deliberately. The live image was built this way,
+# and --no-install-recommends on this list would quietly drop packages that a
+# project's gate has been finding all along. It also decides what the two
+# removals above cost: git Recommends less and ssh-client, so a human debugging
+# inside a workspace still has both, and a project that clones over ssh still
+# has the client. Turning Recommends off here takes those away as well.
+RUN apt-get update && apt-get install -y \
+    git \
+    curl \
+    ca-certificates \
+    build-essential \
+    rsync \
+    socat \
+    sudo \
+    procps \
+    jq \
+    strace \
+    nftables \
+    iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+# The dev user is not optional either. Every `docker exec -u dev` the runner
+# issues names it, and the gate runs as that uid so a file the sync wrote is a
+# file the gate can write. Passwordless sudo, because a gate that has to install
+# a package mid-run has no tty to type a password into.
+#
+# This block sits ahead of the features rather than after them, as it did in the
+# image this base generalises, so a fragment can chown something to dev.
+#
+# /var/run/sshd was created here and is not any more: it is the privilege
+# separation directory of the daemon this base no longer installs. /home/dev/.ssh
+# stays, because it is the ssh CLIENT's directory, where git puts known_hosts.
+RUN useradd -m -s /bin/bash -G sudo dev \
+    && mkdir -p /home/dev/.ssh /home/dev/Projects \
+    && chmod 700 /home/dev/.ssh \
+    && chown -R dev:dev /home/dev \
+    && echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev
+
+# The workspace stays up on a blocking shell rather than on a daemon, and
+# EXPOSE 22 is gone with the daemon. The runner reaches a workspace ONLY through
+# docker exec: ensure_workspace_under_lock publishes no port, probes readiness
+# with `docker exec <container> true`, writes the password file with
+# `docker exec -i`, and runs the setup and the gate with `docker exec -u dev`.
+#
+# bash rather than `sleep infinity`, for two reasons that both come from being
+# PID 1. The kernel discards a signal with a default action sent to PID 1 of a
+# namespace, so a bare sleep there never sees SIGTERM and every `docker stop`
+# waits the full ten seconds for the SIGKILL; the trap installs a handler, which
+# is what makes the signal deliverable. And PID 1 inherits every process a gate
+# orphans, so it has to reap them or the container accumulates zombies for as
+# long as it lives: bash does, sleep does not, and sshd -D did.
+CMD ["bash", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait"]
