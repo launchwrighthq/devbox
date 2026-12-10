@@ -9,7 +9,7 @@ Before you declare any code task complete:
    a check to make a finding go away.
 3. **Did you touch `lib/devbox-lib.sh` or a gate verb?** Decide whether the two halves now
    disagree, by the rule in `AGENTS.md`. If they do, `DEVBOX_PROTOCOL_VERSION`, the major in
-   `VERSION`, the pinned values in `tests/test-devbox-lib.sh` and the README sentence that
+   `VERSION`, the pinned values in `tests/test-devbox-lib.sh` and the `docs/reference.md` sentence that
    names the protocol moved in the same diff.
 4. **Every file you touch is published.** `publishing.md` says what may not appear. Did you
    touch a client file? Then run `tools/export-client.sh` into an empty scratch directory and

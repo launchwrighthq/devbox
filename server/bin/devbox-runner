@@ -4859,7 +4859,7 @@ cmd_reconcile() {
 # One long-running service, devbox-watchdog.service, in place of the 15-minute
 # reconcile timer. The timer left five gaps, G1 to G5 in
 # devbox-watchdog.service: a
-# finding only turned a unit red (README, "Reconciling a devbox": red on most
+# finding only turned a unit red (docs/operating.md, "Reconciling a devbox": red on most
 # passes, and nobody was told), a leaked
 # transaction was never ended, a gate in a busy loop had no wall-clock limit
 # (test processes spun for days), a host-wide fault failed every gate one at a

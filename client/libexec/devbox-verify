@@ -813,7 +813,7 @@ steps_record_finish() {
   fi
   [ "$verdict" = 0 ] && return 0
   # 13 means: every step passed, and the synced files changed while the gate
-  # ran (README "Exit codes"). A failed step keeps its code. The line goes
+  # ran (docs/reference.md "Exit codes"). A failed step keeps its code. The line goes
   # first, so the verdict stays the last line.
   if [ "$STRICT_TREE" = 1 ] && [ "$STEPS_GATE_CODE" = 0 ] && [ "$reason" = "files changed while it ran" ]; then
     STEPS_GATE_CODE=13
@@ -823,7 +823,7 @@ steps_record_finish() {
   printf '%s\n' "$line"
   # The code follows the verdict. A step whose result line said pass while a
   # test file of it failed reads red, and a red gate that exited 0 would pass
-  # every script that reads the code, as README "Exit codes" tells it to.
+  # every script that reads the code, as docs/reference.md "Exit codes" tells it to.
   # MEASURED: a resumed gate recorded its step pass beside two failed files.
   # 1 is the code of a failed gate whose own step gave none.
   # After a red verdict, the failures line a landing script reads, on every

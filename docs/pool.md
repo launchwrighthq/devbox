@@ -495,7 +495,7 @@ waited for an idle moment and raced the next grant. `devbox-runner drain on` wri
 
 The file is in `/etc`, so a reboot keeps it. `lib/devbox-lib.sh` reads it for the pool and the
 runner alike (`devbox_drain_read`), and a file that does not parse still drains: the operator
-wrote it to take the host out. README "Draining a host" and `infra/README.md` hold the
+wrote it to take the host out. `docs/operating.md` "Draining a host" and `infra/README.md` hold the
 commands and the restart sequence.
 
 ## 4. The queue estimate

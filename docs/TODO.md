@@ -5,7 +5,7 @@ that it is real, and what closing it looks like. An entry leaves this file when 
 when it is recorded as a decision in a spec.
 
 For work that is designed but not built, see `docs/specs/`. For behaviour that is working as
-intended but has a sharp edge, see the Known limitations section of `README.md`.
+intended but has a sharp edge, see the Known limitations section of `docs/reference.md`.
 
 ## Prove the probe manifest on a host is the one this repository ships
 

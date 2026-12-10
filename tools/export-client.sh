@@ -18,7 +18,7 @@ ROOT="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
 
 # The client tests that exercise only client/, lib/ and the RunPod runtime, and
 # pass with no other server file present. Every other test reads server/,
-# deploy.sh or the full README, and fails in the distribution for that reason
+# deploy.sh or the full manual, and fails in the distribution for that reason
 # alone. test-verify-forward-env.sh is the one that looks like a client test and
 # is not: it reads server/bin/devbox-runner. test-services.sh and
 # test-steps-trace.sh are two more: the first reads the minio feature and the

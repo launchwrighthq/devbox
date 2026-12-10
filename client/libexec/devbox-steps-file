@@ -3,7 +3,7 @@
 # plan and the runner read (docs/specs/2026-11-14-client-owns-the-gate-design.md,
 # sections 4.2 and 6.7, and docs/specs/2026-11-14-learned-selection-design.md,
 # sections 4.2 and 5.6, for dir=, shards= and requires=). cgroup= is in
-# README.md, "The steps of a gate".
+# docs/reference.md, "The steps of a gate".
 # shellcheck shell=bash
 
 # Every rule of section 4.2 is checked here, on the laptop, before any target is

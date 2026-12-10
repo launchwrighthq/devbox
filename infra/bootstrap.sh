@@ -113,8 +113,8 @@ fi
 # target. Five runs in 10 minutes, which an agent loop makes in minutes, banned
 # the laptop's address for an hour. The ban rejects the connection, so the
 # client reported the target unreachable (exit 3, or 67 under strict mode, which
-# a driver may retry) and never "the gate password was refused" (75), which the
-# README promises. Behind a shared NAT one developer also banned every other one and
+# a driver may retry) and never "the gate password was refused" (75), which
+# docs/reference.md promises. Behind a shared NAT one developer also banned every other one and
 # the operator's root ssh. The pattern is anchored at the start of the message,
 # after the filter's prefregex strips the syslog prefix, so a bot that puts the
 # text in a user name ("Failed password for invalid user Failed password for

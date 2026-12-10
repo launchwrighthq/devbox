@@ -8,7 +8,7 @@
   says why ignoring the failure is right. Without one, a reviewer reads it as a hidden bug.
 - **Fail with a message that names the program and the cause.** Follow the `die()` shape in
   `tools/export-client.sh`: `<program>: <what was wrong>` on stderr.
-- **Separate "refused" from "broken" in the exit code.** `README.md` "Exit codes" holds the
+- **Separate "refused" from "broken" in the exit code.** `docs/reference.md` "Exit codes" holds the
   table. A refusal is not a failure, and a caller scripts against the difference.
 - **A check that cannot run says "skipped", never "ok".** `devbox doctor` runs every check
   that can run, and names the ones it could not.

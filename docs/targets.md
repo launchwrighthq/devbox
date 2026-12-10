@@ -510,7 +510,7 @@ setting in `/etc/devbox/config`, so an operator moves it without a release.
 ## 9. Strict mode
 
 A caller that reads the exit code as "the remote gate ran" sets `DEVBOX_STRICT=1` in the
-environment of `devbox verify`. The README's "Strict mode" table gives the codes. With many
+environment of `devbox verify`. The "Strict mode" table of `docs/reference.md` gives the codes. With many
 targets, every rule of that mode holds:
 
 - **No local fallback.** A missing `.devbox.env`, a file that sets neither `DEVBOX_TARGETS` nor

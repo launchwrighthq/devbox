@@ -52,7 +52,7 @@ text, because the code is then what a reader should trust.
   `lib/devbox-lib.sh`. A change that makes the two halves disagree bumps
   `DEVBOX_PROTOCOL_VERSION` and the release major (`AGENTS.md` says which), and the spec says
   so.
-- Name the exit code of every new refusal, against `README.md` "Exit codes".
+- Name the exit code of every new refusal, against `docs/reference.md` "Exit codes".
 - State the version effect: does `VERSION` move, does the protocol move, and must every
   consumer bump.
 - Copy `skeleton.md` from this directory and extend it. It shows the shape only. Its feature
@@ -76,12 +76,12 @@ The last numbered section is `## N. Done means`. It is one table:
 - **Level is one rung** from `.claude/rules/operator-report.md`: `built`, `merged`, `pushed`,
   `released`, `deployed` or `proven`.
 - **Consider every wiring row, and add each one that applies:**
-  - `README.md`, and `packaging/client/README.md`, the page of the client distribution;
+  - `docs/reference.md`, `docs/operating.md`, and `packaging/client/README.md`, the page of the client distribution;
   - a new test, and whether `tools/export-client.sh` must export it;
   - `server/install.sh`, when the host gains a file, a timer or a config key;
   - `server/systemd/`, and the schedule table in `AGENTS.md`;
   - the `AGENTS.md` layout table, when a file is added or moved;
-  - `DEVBOX_PROTOCOL_VERSION` and the README sentence that names it;
+  - `DEVBOX_PROTOCOL_VERSION` and the `docs/reference.md` sentence that names it;
   - the redeploy, and a pin bump in every consumer, when the protocol moves.
 - **A change the operator asks for after approval becomes a row first.** Number it `A1`,
   `A2`, and write the date the operator asked. Then continue the work.

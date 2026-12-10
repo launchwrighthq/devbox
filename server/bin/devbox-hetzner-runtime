@@ -12,7 +12,7 @@
 # and the workspace containers cannot reach 169.254.169.254, where the user data
 # stays readable for the life of the server. A gate runs any code as `dev` in a
 # workspace, and without the block that code could read the token and
-# the gate password with one curl. The README tells the user to keep a dedicated
+# the gate password with one curl. docs/reference.md tells the user to keep a dedicated
 # Hetzner project for devbox, so the worst a leaked token can delete is devbox.
 #
 # The idle rule is devbox-rented-idle's. gate-root takes its shared lock for every

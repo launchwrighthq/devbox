@@ -50,7 +50,7 @@ git -C <main> symbolic-ref --short HEAD
      `DEVBOX_PROTOCOL_VERSION` must differ from the value in `git -C W show vL:lib/devbox-lib.sh`,
      and `X` is the next major. If the change came without its bump, bump it now, with the
      pinned values in `tests/test-devbox-lib.sh`.
-   - A protocol bump also moves the `README.md` sentence "It is `N` today" in "The version
+   - A protocol bump also moves the `docs/reference.md` sentence "It is `N` today" in "The version
      handshake", and adds one clause saying what made it `N`.
    - A comment, a new function or a new verb keeps the protocol, and the release is a minor
      or a patch. A new verb reaches a client only after its hosts are deployed, because an

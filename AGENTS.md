@@ -9,6 +9,11 @@ token pool and the queue), `docs/workspace-image.md` (the image and its probes) 
 `docs/rented-targets.md` (RunPod and Hetzner). A comment that cites a design section points
 there.
 
+The manual is in two files. `docs/reference.md` is the project user's: the project contract,
+the rented targets, CI, the subcommands, the handshake and the exit codes. `docs/operating.md`
+is the host operator's: the deploy, a new host, the reconcile, the broker and the disk rescue.
+`README.md` holds the introduction, the install and a first gate, and links both.
+
 ## Layout, and where each part runs
 
 | Path | Runs on | Job |

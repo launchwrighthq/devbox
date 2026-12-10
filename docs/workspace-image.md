@@ -50,7 +50,7 @@ user that the runner executes as.
   `docker exec -u dev` depend on them, so they are base, not a feature. The runner also loads
   a kernel forward for the same ports into the workspace's network namespace, from the host
   with the host's `nft`, and socat serves whenever that forward is missing or fails its proof
-  (README, "The workspace's own kernel forwards those ports").
+  (`docs/operating.md`, "The workspace's own kernel forwards those ports").
 - **`rsync` is base** because the sync's receiver runs inside the workspace
   (`docs/architecture.md` section 5.5).
 - **`nftables` and `iproute2` are base** because a test may call `nft` and `ip` as it does on a
@@ -73,7 +73,7 @@ long as it lives.
 
 A feature is a fragment, `server/workspace/features/<name>.Dockerfile`, appended to the base
 in the order `DEVBOX_FEATURES` names it. The directory is the menu. A deployment picks from it,
-and the README lists what each feature carries.
+and `docs/operating.md` lists what each feature carries.
 
 The usual default set is `postgres-client node python`. `postgres-client` matters most: the
 runner hands each workspace a DSN, and the DSN is worthless without a client in the workspace.

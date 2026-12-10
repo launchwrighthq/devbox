@@ -2,7 +2,7 @@
 
 devbox runs a project's gate on a remote host and returns the gate's exit code. This document
 says which part runs where, what the two halves share, and how a client reaches a host. The
-README is the manual. This file holds the reasoning behind it.
+`docs/reference.md` and `docs/operating.md` are the manual. This file holds the reasoning behind it.
 
 ## 1. Two halves and one library
 
