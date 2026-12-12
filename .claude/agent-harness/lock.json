@@ -262,5 +262,5 @@
     ".claude/hooks/prompt-directives.sh": "prompt-directives",
     ".claude/hooks/workspace-guard.py": "workspace-guard"
   },
-  "alwaysLoaded": 34856
+  "alwaysLoaded": 34871
 }
