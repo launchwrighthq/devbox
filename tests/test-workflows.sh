@@ -194,7 +194,17 @@ text="$(run_text "$VERIFY")"
 agents_sc="$(grep -E '^shellcheck -x ' "$REPO/AGENTS.md")"
 assert_eq "1" "$(grep -c . <<<"$agents_sc")" "AGENTS.md holds one shellcheck command"
 assert_ok "verify runs the AGENTS.md shellcheck command word for word" has_line "$agents_sc" "$text"
-assert_ok "verify runs the suite as AGENTS.md says" has_line "bash tests/run-tests.sh" "$text"
+# The suite runs as shards, and the matrix lists every shard from 1 to the count the run line
+# names, so no shard, and no file, is left out of CI.
+# shellcheck disable=SC2016  # the run line's own text, which the runner's shell expands
+shard_line="$(grep -E '^bash tests/run-tests\.sh --shard "\$SHARD/[0-9]+"$' <<<"$text")"
+assert_eq "1" "$(grep -c . <<<"$shard_line")" "verify runs the suite once, as shards of run-tests.sh"
+# shellcheck disable=SC2016  # the run line's own text, which the runner's shell expands
+shard_count="$(sed -nE 's#.*"\$SHARD/([0-9]+)"$#\1#p' <<<"$shard_line")"
+matrix="$(sed -nE 's/^ +shard: \[([0-9, ]+)\]$/\1/p' "$VERIFY" | tr -d ' ')"
+assert_eq "$(seq -s, 1 "${shard_count:-0}")" "$matrix" "the shard matrix lists every shard from 1 to $shard_count"
+# shellcheck disable=SC2016  # the literal text of a workflow expression
+assert_ok "each shard job reads its shard from the matrix" grep -qxF '          SHARD: ${{ matrix.shard }}' "$VERIFY"
 # shellcheck disable=SC2016  # the run line's own text, which the runner's shell expands
 assert_ok "verify runs the export check" contains 'bash tools/export-client.sh "$(mktemp -d)"' "$text"
 assert_ok "verify installs the pinned shellcheck 0.9.0 release" contains "shellcheck-v0.9.0.linux.x86_64.tar.xz" "$text"

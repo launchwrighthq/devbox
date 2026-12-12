@@ -15,13 +15,21 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  # The suite in parallel shards. On the hosted runner the whole suite ran past the old
+  # 20-minute job limit and was cancelled with 108 of 123 files done (2026-12-12), where a
+  # laptop runs it in a few minutes. Each shard runs every fourth file, and the four together
+  # run each file once (tests/test-run-tests-shard.sh).
+  tests:
     # A named image, not ubuntu-latest: GitHub moved that label from 24.04 to 26.04 one
     # repository at a time from 2026-10-19, so the gate could change OS on a day nobody chose.
     runs-on: ubuntu-26.04
-    # The suite takes a few minutes. A hung file stops at its own 120 s budget in
-    # run-tests.sh, so 20 minutes is far past a green run.
-    timeout-minutes: 20
+    # A hung file stops at its own 120 s budget in run-tests.sh. A shard runs a quarter of the
+    # files, and 30 minutes is past the 20 the whole suite overran.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,6 +39,22 @@ jobs:
       # exits 1 without it, and tools/export-client.sh refuses to start), and ssh-keygen and git,
       # which the runner image carries. jq is installed here, so a runner image that drops it
       # cannot turn the gate red.
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq
+
+      - name: Tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bash tests/run-tests.sh --shard "$SHARD/4"
+
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # tools/export-client.sh refuses to start without jq.
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq
 
@@ -54,9 +78,6 @@ jobs:
           shellcheck --version
           jq --version
           bash --version | head -1
-
-      - name: Tests
-        run: bash tests/run-tests.sh
 
       # The command AGENTS.md names, word for word. tests/test-workflows.sh fails when the two
       # differ: the documented list once kept checking an older file set while new executables
