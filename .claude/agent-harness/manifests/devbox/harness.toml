@@ -1,0 +1,14 @@
+# The devbox-only items that `ah install` adds beside the agent-harness package, named by
+# `harness.manifests` in `.agents/harness.toml`. The format is docs/install.md of the package.
+
+[[githook]]
+id = "devbox-commit-msg"
+summary = "Refuse a subject that is not a conventional commit of this project's six types"
+name = "commit-msg"
+script = "githooks/commit-msg"
+
+[[githook]]
+id = "devbox-pre-commit"
+summary = "Run shellcheck on the staged shell files"
+name = "pre-commit"
+script = "githooks/pre-commit"

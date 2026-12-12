@@ -62,7 +62,7 @@ jobs:
       # differ: the documented list once kept checking an older file set while new executables
       # went unchecked.
       - name: shellcheck
-        run: shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .githooks/* .claude/hooks/*.sh
+        run: shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .agents/devbox/githooks/* .claude/hooks/*.sh
 
       # The client distribution, written into a scratch directory, with its lib/devbox-lib.sh
       # compared to this checkout's.

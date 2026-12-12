@@ -73,7 +73,8 @@ is the host operator's: the deploy, a new host, the reconcile, the broker and th
 | `lib/devbox-lib.sh` | BOTH | `DEVBOX_PROTOCOL_VERSION`, `devbox_slug` and the lane slugs of `devbox_lane_slugs`, `devbox_pg_ident`, `devbox_machine_id`, `devbox_lib_fingerprint`, `devbox_handshake_verdict`, `devbox_version_match_text`, `pool_held`, `pool_may_grant`, the argument guards `require_safe_name`, `require_env_name`, `is_uint`, `require_uint`, `require_safe_token`, `require_gate_max_seconds`, `require_machine_id`, `require_lanes`, `require_run_id` and their one exit `devbox_guard_exit`, the cgroup lookup `container_cgroup_file` and `container_cgroup_dir` that the pool and the runner share, the meta readers `grant_meta`, `grant_max_seconds` and `grant_go_epoch` and the stuck cap `devbox_grant_cap` that reconcile and the pool's status share, `devbox_sync_finish_script`, the probe line's `devbox_probe_line` and `devbox_probe_parse`, `devbox_health_fields`, the one reading of the watchdog's health line that the probe line and the status reply share, the status reply's `devbox_status_line` and `devbox_status_parse`, and the drain's `devbox_drain_reason_ok`, `devbox_drain_read` and `devbox_drain_text`, which the pool, the runner and `infra/deploy` share |
 | `tests/` | laptop | `run-tests.sh` and its cases |
 | `tools/export-client.sh` | laptop | write the client distribution (`launchwrighthq/devbox-client`) into a directory, with `client/ci/gate.yml` moved to `.github/workflows/gate.yml` and its major filled in, and check that its `lib/devbox-lib.sh` equals this checkout's |
-| `.claude/` | laptop | Claude Code rules, the memory index, skills and hooks. `tools/export-client.sh` does not copy it into the client distribution |
+| `.claude/` | laptop | Claude Code rules, the memory index, the release and deploy skills, and the agent-harness install: its engine in `.claude/agent-harness/`, the `lw-*` skills, the rules in `.claude/rules/lw/` and the hooks. `tools/export-client.sh` does not copy it into the client distribution |
+| `.agents/` | laptop | the agent-harness config, `harness.toml`, and the devbox manifest `devbox/harness.toml` with the two git hooks in `devbox/githooks/`: the conventional-commit subject check and shellcheck of the staged shell files |
 
 The workspace manifest is READ where `devbox-image-check` and `render.sh` run, which for a
 deployment is the laptop. `deploy.sh` runs `render.sh` here and ships the one rendered
@@ -139,7 +140,8 @@ checks every word again. A new remote action is a new verb in BOTH programs, wit
 
 `CLAUDE.md` imports this file. `.claude/rules/` adds Claude Code habits and points back here for
 every project rule. `.claude/memory/memory.md` is the memory index, and it ships with no row.
-`.claude/skills/` holds the release, deploy, land and spec procedures. All of it is published
+`.claude/skills/` holds the release and deploy procedures, and the `lw-*` skills of agent-harness
+hold the land, branch, work-status and spec procedures. All of it is published
 with the rest of this repository. A fact about one operator's hosts, accounts or projects
 belongs in that operator's deployment directory, never in `.claude/`.
 
@@ -177,7 +179,7 @@ Both of these, copied as they stand and run from the repository root, on every c
 
 ```
 bash tests/run-tests.sh
-shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .githooks/* .claude/hooks/*.sh
+shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .agents/devbox/githooks/* .claude/hooks/*.sh
 ```
 
 Green tests, and a shellcheck that prints nothing and exits 0. `-x` is required, because the
@@ -242,3 +244,27 @@ description of what the line does.
 When you change code under a comment, keep the comment's evidence and update only what the
 code changed. When you add a non-obvious decision, write a comment in the same voice: state
 the failure it prevents.
+
+<!-- lw-harness:start -->
+## Harness rules and skills
+
+`ah install` writes this block from the harness manifests. Do not edit it by hand.
+Claude Code loads the rule files by itself. Codex does not load `.claude/rules/` and does not expand
+`@` imports, so read each rule below that covers the files you change before you change them.
+
+| Rule | Covers | File |
+|---|---|---|
+| Anti-slop: Simplified Technical English, banned words and patterns, no em dashes | every file | `.claude/rules/lw/anti-slop.md` |
+| Git workflow: worktrees, landing, no stash | every file | `.claude/rules/lw/git-workflow.md` |
+| Secrets: never read a credential file | every file | `.claude/rules/lw/secrets.md` |
+| Spec format and rendering | `docs/specs/**`, `docs/superpowers/plans/**` | `.claude/rules/lw/spec-format.md` |
+| The report at the end of a task and the levels of done | every file | `.claude/rules/lw/operator-report.md` |
+| Codex: hooks, trust and the skill adapters | every file | `.claude/rules/lw/codex.md` |
+| Instance-agnostic code: correct with two or more replicas | every file | `.claude/rules/lw/instance-agnostic.md` |
+| Code limits: one concern per file, small functions, layer boundaries, the comment budget and error handling | every file | `.claude/rules/lw/code-limits.md` |
+| Core principles: truth over optimism, verify before done, ask before an uncertain change | every file | `.claude/rules/lw/core-principles.md` |
+
+Skills: `lw-spec-write`, `lw-spec-audit`, `lw-spec-reconcile`, `lw-goal-spec`, `lw-work-status`, `lw-branch-audit`, `lw-land`, `lw-env`, `lw-deploy-status`, `lw-spec-mockup`, `deploy`, `release`. Claude Code runs one as `/<name>`, Codex as `$<name>`.
+A skill reads project facts from `.agents/harness.toml` and free-text notes from `.claude/adapters/<skill name without lw->/`.
+
+<!-- lw-harness:end -->

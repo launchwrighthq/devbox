@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-PY="${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/goal-spec.py"  # python3 guard; $1 is Stop, start, status, clear or check
-[ -f "$PY" ] || exit 0
-command -v python3 >/dev/null 2>&1 || exit 0
-# goal-spec.py imports the spec-audit skill's audit_file.py. Without it, every Stop printed an
-# import error and let the turn end. No goal can exist without that file, so Stop is silent.
-# start, status, clear and check still run, and name the missing file.
-AUDIT="${CLAUDE_PROJECT_DIR:-.}/.claude/skills/spec-audit/audit_file.py"
-[ "${1:-}" = Stop ] && [ ! -f "$AUDIT" ] && exit 0
-exec python3 "$PY" "$@"
+# A legacy hook path of [harness.legacyHooks] in .agents/harness.toml. ah install writes this shim: it runs the hook goal-spec.
+set -u
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+payload=$(cat; printf x)
+payload=${payload%x}
+read_event='import json, sys; print(json.load(sys.stdin)["hook_event_name"])'
+event=$(printf '%s' "$payload" | python3 -c "$read_event" 2>/dev/null) || {
+  echo ".claude/hooks/goal-spec.sh: the payload holds no hook_event_name, so the hook goal-spec did not run" >&2
+  exit 1
+}
+printf '%s' "$payload" | python3 "$root/.claude/agent-harness/hooks/goal-spec.py" "$event"

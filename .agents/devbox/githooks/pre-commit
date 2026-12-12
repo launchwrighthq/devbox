@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Runs shellcheck on the files this commit stages, and nothing else, so a commit waits
+# seconds. The full gate in AGENTS.md runs in CI on every push to main. As a commit
+# hook it took minutes per commit, in every worktree and for every session that commits here,
+# and a test that failed under load refused commits that had not touched it.
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+staged=()
+# Every staged change except a deletion.
+while IFS= read -r -d '' f; do
+  staged+=("$f")
+done < <(git diff --cached --name-only --diff-filter=d -z)
+
+[ "${#staged[@]}" -gt 0 ] || exit 0
+
+files=()
+for f in "${staged[@]}"; do
+  [ -f "$f" ] || continue
+  case $f in
+    *.sh) files+=("$f"); continue ;;
+  esac
+  # A `head -n1 | grep -q` here dies of SIGPIPE when grep exits first, and pipefail would
+  # then skip the file in silence. One read of the first line has no pipe.
+  first=
+  IFS= read -r first <"$f" || true
+  if [[ $first =~ ^\#!.*(/|[[:space:]])(ba)?sh([[:space:]]|$) ]]; then
+    files+=("$f")
+  fi
+done
+
+[ "${#files[@]}" -gt 0 ] || exit 0
+
+if ! shellcheck -x -- "${files[@]}"; then
+  echo >&2
+  echo "pre-commit: shellcheck findings above. Fix each one, or disable one code with a reason." >&2
+  exit 1
+fi

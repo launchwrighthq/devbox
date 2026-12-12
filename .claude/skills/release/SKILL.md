@@ -60,7 +60,7 @@ git -C <main> symbolic-ref --short HEAD
 
 1. Both commands under "Definition of done" in `AGENTS.md`, as they stand, from the root of `W`.
 2. Commit the bump by name as `chore(release): devbox X.Y.Z`.
-3. `/land` it onto local `main`. Do not push yet.
+3. `/lw-land` it onto local `main`. Do not push yet.
 
 ## 4. Export
 
@@ -129,7 +129,7 @@ git -C <main> ls-remote origin main refs/tags/vX.Y.Z
 Each push names its refs and is atomic, so a half-published repository cannot happen: the
 client `main`, the tag and `vX` move together, or none moves. In the client answer,
 `refs/heads/vX` names the commit of `main`. The devbox tag marks the commit the export came
-from. After `/land`, that commit is also local `main`.
+from. After `/lw-land`, that commit is also local `main`.
 
 ## 9. Redeploy and consumers
 

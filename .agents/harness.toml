@@ -1,0 +1,40 @@
+# The project facts of agent-harness. Every key has a default, so this file can stay as it is.
+# `ah install` writes this file only when none exists. It never rewrites it.
+# `python3 .claude/agent-harness/bin/ah config get <key>` prints a value, for example
+# harness.baseBranch. The agent-harness README lists every key.
+
+[harness]
+baseBranch = "main"
+# The two commands under "Definition of done" in AGENTS.md.
+gateCommand = "bash tests/run-tests.sh && shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .agents/devbox/githooks/* .claude/hooks/*.sh"
+testCommand = "bash tests/run-tests.sh"
+# The harness commit-msg hook strips attribution trailers. The global commit-msg hook of the
+# operator's machine strips them too, and devbox's own commit-msg checks the subject, so the
+# project hook takes the commit-msg name.
+disable = ["commit-msg-strip"]
+manifests = [".agents/devbox/harness.toml"]
+memoryIndex = ".claude/memory/memory.md"
+# A consumer's .devbox.env names hosts and can carry the gate password. The host keeps the
+# Postgres password at /etc/devbox/pgpassword, and a workspace reads it at
+# /run/secrets/pgpassword.
+secretFiles = [
+  { pattern = ".devbox.env", hint = "Read .devbox.env.example for the key names." },
+  { pattern = "pgpassword", hint = "Prove the file exists with test -s, never print it." },
+]
+
+# devbox's own hook scripts before agent-harness. An older worktree keeps a settings file that
+# calls them, so each path runs the harness hook that replaced it.
+[harness.legacyHooks]
+".claude/hooks/load-memory.sh" = "load-memory"
+".claude/hooks/prompt-directives.sh" = "prompt-directives"
+".claude/hooks/workspace-guard.py" = "workspace-guard"
+".claude/hooks/bash-read-guard.sh" = "bash-read-guard"
+".claude/hooks/deny-foreign-branch-moves.sh" = "deny-foreign-branch-moves"
+".claude/hooks/deny-env-reads.sh" = "deny-env-reads"
+".claude/hooks/goal-spec.sh" = "goal-spec"
+
+[specs]
+dirs = ["docs/specs"]
+
+[deploy]
+# docs/deploy.md has examples, one for a workstation deploy with Kamal nodes

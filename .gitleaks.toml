@@ -1,0 +1,10 @@
+# gitleaks reads this file from the repository root. The agent-harness lockfile holds sha256
+# file hashes, and gitleaks reads a hash beside a path that names secrets or keys as an API key.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "File hashes of the agent-harness lockfile"
+paths = [
+  '''(^|/)\.claude/agent-harness/lock\.json$''',
+]
