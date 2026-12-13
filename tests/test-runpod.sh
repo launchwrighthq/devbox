@@ -49,7 +49,7 @@ assert_fail 'cleanup rejects malformed laptop identifiers' runpod_owner_name dev
 # names them again.
 use_test_rental() {
   # shellcheck disable=SC2034  # read by the core's rented_down and the adapter
-  RENTED_P=runpod RENTED_WHO="devbox runpod" RENTED_WHAT="RunPod pod" RENTED_POLL=0     RENTED_DIR="$TMP/state" RENTED_RECORD="$TMP/state/pod.json" RP_STATE="$TMP/state"
+  RENTED_P=runpod RENTED_WHO="devbox runpod" RENTED_WHAT="RunPod pod" RENTED_POLL=0 RENTED_DELETED_ALIAS=terminated RENTED_DIR="$TMP/state" RENTED_RECORD="$TMP/state/pod.json" RP_STATE="$TMP/state"
 }
 use_test_rental
 mkdir -p "$RP_STATE"
@@ -150,7 +150,7 @@ reset_rental() {
   touch "$RP_STATE/key" "$RP_STATE/key.pub"
 }
 reset_rental
-assert_ok 'deletes an owned CPU and confirms absence' runpod_down
+assert_ok 'deletes an owned CPU and confirms absence' rented_down
 assert_eq true "$(jq -r .terminated "$RP_STATE/pod.json")" 'records confirmed deletion'
 assert_eq true "$(jq -r .deleted "$RP_STATE/pod.json")" 'in the field the core reads and the one devbox status reads'
 assert_fail 'removes the private SSH key after confirmed deletion' test -e "$RP_STATE/key"
@@ -159,16 +159,16 @@ DELETE /pods/ours
 GET /pods/ours' "$(cat "$TMP/calls")" 'delete is surrounded by ownership and absence reads'
 OWNER="$FIRST_NAME"
 reset_rental
-assert_ok 'deletes a rental carrying the laptop identifier' runpod_down
+assert_ok 'deletes a rental carrying the laptop identifier' rented_down
 assert_eq true "$(jq -r .terminated "$RP_STATE/pod.json")" 'records confirmed deletion for laptop-named rentals'
 SCENARIO=terminated
 reset_rental
-assert_ok 'a pod that v2 still lists as TERMINATED counts as deleted' runpod_down
+assert_ok 'a pod that v2 still lists as TERMINATED counts as deleted' rented_down
 assert_eq true "$(jq -r .terminated "$RP_STATE/pod.json")" 'and the deletion is recorded'
 SCENARIO=normal
 for SCENARIO in wrong gpu unconfirmed; do
   reset_rental
-  assert_fail "refuses $SCENARIO cleanup" runpod_down
+  assert_fail "refuses $SCENARIO cleanup" rented_down
   assert_ok 'retains recovery material when cleanup is unconfirmed' test -f "$RP_STATE/key"
   assert_eq null "$(jq -r .terminated "$RP_STATE/pod.json")" 'does not claim termination'
 done
@@ -176,24 +176,28 @@ for SCENARIO in normal ambiguous uncertain; do
   reset_rental
   rented_save_record 'del(.id) | .createUncertain=true'
   if [ "$SCENARIO" = normal ]; then
-    assert_ok 'recovers a lost create response by exact owner name' runpod_down
+    assert_ok 'recovers a lost create response by exact owner name' rented_down
     assert_eq 'GET /pods
 GET /pods/ours
 DELETE /pods/ours
 GET /pods/ours' "$(cat "$TMP/calls")" 'the recovery skips the TERMINATED pod of the same name'
   else
-    assert_fail "refuses $SCENARIO recovery" runpod_down
+    assert_fail "refuses $SCENARIO recovery" rented_down
     assert_fail 'does not issue DELETE without one identified pod' grep -q DELETE "$TMP/calls"
   fi
 done
 printf 'broken JSON\n' > "$RP_STATE/pod.json"
-assert_fail 'does not claim cleanup for an unreadable rental record' runpod_down
+assert_fail 'does not claim cleanup for an unreadable rental record' rented_down
 # A record an older client wrote names a deleted pod `.terminated` alone.
 jq -n --arg name "$OWNER" '{name:$name,id:"ours",terminated:true}' > "$RP_STATE/pod.json"
 rm -f "$TMP/calls"
-assert_ok 'a pod an older client deleted needs no second delete' runpod_down
+assert_ok 'a pod an older client deleted needs no second delete' rented_down
 assert_fail 'and reaches no API call' test -e "$TMP/calls"
-assert_eq true "$(jq -r .deleted "$RP_STATE/pod.json")" 'and the core reads it as deleted'
+assert_fail 'and the core reads it as deleted' rented_live
+# A pod record the core marks deleted carries both names, for devbox status.
+reset_rental
+assert_ok 'a record with neither field' rented_down
+assert_eq 'true true' "$(jq -r '"\(.deleted) \(.terminated)"' "$RP_STATE/pod.json")" 'gets both from the core'
 mkdir -p "$TMP/client/client/libexec" "$TMP/client/client/bin" "$TMP/client/lib" "$TMP/checkout/.devbox"
 cp "$REPO/client/bin/devbox" "$TMP/client/client/bin/"
 cp "$REPO/client/libexec/devbox-verify" "$REPO/client/libexec/devbox-run" "$REPO/client/libexec/devbox-config" \
@@ -557,14 +561,19 @@ esac
 printf '%s' "$code"
 STUB
 # The pod's sshd: every command succeeds, and the runtime's status answers as
-# the pod the API created last.
+# the pod the API created last. $API/deleting-<id> plays a runtime that is
+# deleting its pod after its idle time, which answers 75; $API/bad-identity a
+# runtime that answers as another pod.
 cat >"$TMP/flowbin/ssh" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >>"$API/ssh"
 case "$*" in
   *"runpod-runtime status"*)
     id="$(cat "$API/current")"
-    jq -nc --arg id "$id" --arg name "$(cat "$API/name-$id")" '{id: $id, name: $name, watchdog: true, idleSeconds: 7200, idleSince: 1}' ;;
+    [ ! -e "$API/deleting-$id" ] || exit 75
+    shown="$id"
+    [ ! -e "$API/bad-identity" ] || shown=another-pod
+    jq -nc --arg id "$shown" --arg name "$(cat "$API/name-$id")" '{id: $id, name: $name, watchdog: true, idleSeconds: 7200, idleSince: 1}' ;;
 esac
 exit 0
 STUB
@@ -753,5 +762,65 @@ assert_eq 1 "$(grep -c 'sets DEVBOX_RUNPOD_IMAGE, which is deprecated and ignore
 assert_eq "$IMAGE" "$(jq -r .image "$API/request-pod1.json")" 'and the pod runs the release image, never the key'
 devbox runpod down
 cp "$TMP/flow-config.keep" "$CO/.devbox/config.env"
+
+# The reuse, the status and the down of a pod are the core's, as for a VM. A
+# copy of the reuse in devbox-runpod drifted: it read the runtime's 75, a pod
+# deleting itself after its idle time, as a failed check, and a gate that
+# reused the pod in that window failed.
+assert_ok 'devbox-runpod reuses a pod through the core' grep -q 'rented_ready runpod' "$REPO/client/libexec/devbox-runpod"
+# The quoted text is the source line to find.
+# shellcheck disable=SC2016
+assert_ok 'and hands status and down to it' grep -q 'rented_action runpod "$RUNPOD_ACTION"' "$REPO/client/libexec/devbox-runpod"
+assert_fail 'and deletes no pod by itself' grep -q 'rented_down\|runpod_delete' "$REPO/client/libexec/devbox-runpod"
+
+# A reused pod whose runtime answers 75 is waited out and replaced.
+reset_api
+devbox runpod up
+touch "$API/deleting-pod1"
+: >"$API/calls"
+devbox runpod up
+assert_eq 0 "$rc" 'a reused pod that is deleting itself after its idle time does not fail the run'
+assert_ok 'the run says so' contains '==> RunPod pod pod1 is deleting itself after its idle time; creating another' "$out"
+assert_eq 'GET /pods/pod1
+GET /pods/pod1
+GET /pods/pod1
+DELETE /pods/pod1
+GET /pods/pod1
+GET /pods
+POST /pods
+GET /pods/pod2' "$(api_calls)" 'the pod is read gone before one create of the next'
+assert_eq pod2 "$(jq -r .id "$FLOW_STATE/pod.json")" 'and the new pod is recorded'
+assert_ok 'and announced ready' contains '==> RunPod pod pod2: ready' "$out"
+
+# devbox runpod status: the pod's state and ssh endpoint, then the record.
+devbox runpod status
+assert_eq 0 "$rc" 'devbox runpod status answers'
+assert_eq '==> RunPod pod pod2 is running at 198.51.100.7 22007' "$(head -n 1 <<<"$out")" 'with the state and the endpoint of the pod'
+assert_eq pod2 "$(sed 1d <<<"$out" | jq -r .id)" 'then the record'
+touch "$API/deleted-pod2"
+devbox runpod status
+assert_eq 0 "$rc" 'devbox runpod status of a pod gone by itself answers'
+assert_ok 'and records the not-found read as the deletion' contains '==> RunPod pod deleted: pod2' "$out"
+assert_eq 'true true' "$(jq -r '"\(.deleted) \(.terminated)"' "$FLOW_STATE/pod.json")" 'in both fields'
+devbox runpod status
+assert_eq 0 "$rc" 'devbox runpod status of a deleted pod answers'
+assert_eq true "$(jq -r .deleted <<<"$out")" 'with the record alone'
+rm -rf "$FLOW_STATE"
+devbox runpod status
+assert_eq 'devbox runpod: no rental' "$out" 'devbox runpod status with no record says so'
+
+# A pod this run created that never answers as this rental is deleted by the
+# run's EXIT trap, through the core's cleanup.
+reset_api
+touch "$API/bad-identity"
+devbox runpod up
+assert_eq 1 "$rc" 'a pod whose runtime answers as another pod fails the rental with 1'
+assert_ok 'with the reason' contains 'devbox runpod: pod identity or idle watchdog check failed' "$out"
+assert_ok 'and the pod is deleted' test -e "$API/deleted-pod1"
+assert_eq 'DELETE /pods/pod1
+GET /pods/pod1' "$(api_calls | tail -n 2)" 'and its deletion confirmed by a not-found read'
+assert_eq 'true true' "$(jq -r '"\(.deleted) \(.terminated)"' "$FLOW_STATE/pod.json")" 'and recorded in both fields'
+assert_fail 'and the root key of the pod is gone' test -e "$FLOW_STATE/key"
+rm -f "$API/bad-identity"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

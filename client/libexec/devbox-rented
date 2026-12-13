@@ -17,8 +17,9 @@
 #   <p>_mode                     vm or pod
 #   <p>_settings                 checks the token and the keys, sets RENTED_TOKEN,
 #                                RENTED_TYPES, RENTED_WHERE, RENTED_IDLE,
-#                                RENTED_POLL, RENTED_READY, RENTED_LOCK_WAIT and
-#                                the words of the messages; returns 2 on a bad value
+#                                RENTED_POLL, RENTED_READY, RENTED_LOCK_WAIT,
+#                                RENTED_DELETED_ALIAS and the words of the
+#                                messages; returns 2 on a bad value
 #   <p>_name, <p>_owner_name     the rental name, and the test of this laptop's names
 #   <p>_api METHOD PATH [BODY]   one API call through rented_http
 #   <p>_request_body NAME TYPE USERDATA-FILE   the create JSON on stdout
@@ -34,9 +35,10 @@
 #   <p>_list_rentals             the provider's devbox rentals, for devbox status
 #   <p>_user_data_max            the user-data limit in bytes
 #
-# The create, rented_up, is one path for both run modes. The steps that differ
-# by mode are named rented_<step>_<mode>: the vm steps live in this file, and
-# the pod steps in devbox-runpod, which owns the run on a pod.
+# The create, rented_up, and the reuse, rented_ready, are one path for both run
+# modes. The steps that differ by mode are named rented_<step>_<mode>: the vm
+# steps live in this file, and the pod steps in devbox-runpod, which owns the
+# run on a pod.
 #
 #   rented_unfit_<mode> NEED REFUSED   the refusal when no type's disk holds the
 #                                      release image and the mode's margin
@@ -45,7 +47,16 @@
 #                                      and RENTED_FIELDS, the mode's record fields
 #                                      as one JSON object
 #   rented_made_<mode> ID TYPE HOURLY CURRENCY   the line that names the new rental
-#   rented_wait_<mode>                 the wait until the rental takes a gate
+#   rented_stale_<mode> ID STATE       the line that says why a recorded rental is
+#                                      replaced rather than reused, or nothing to
+#                                      reuse it; a refusal returns its code
+#   rented_attach_<mode> ID [JSON]     the client's way to reach the rental, before
+#                                      its wait; 74 when the API reads it gone
+#   rented_wait_<mode>                 the wait until the rental takes a gate; 74
+#                                      when the API reads it gone, 75 when it
+#                                      answers that it is deleting itself
+#   rented_lost_<mode> ID              the refusal when a rental this run created
+#                                      is gone before it became ready
 #
 # Every refusal returns a code that devbox-verify passes to devbox_die, which marks
 # it as devbox's own for the strict map: 1 an API call failed, 2 a setting, the
@@ -177,8 +188,15 @@ RENTED_TYPE_KEY=""
 # The highest hourly price a new rental may bill, or nothing for no limit. A
 # create whose answer names no price, or a higher one, is deleted again.
 RENTED_MAX_HOURLY=""
+# A second name of the record's `.deleted`, or nothing. An older RunPod client
+# wrote `.terminated` alone, and devbox-status still reads that name in a pod's
+# record. Both fields carry one value, so a pod an older client deleted is not
+# read as live, and a pod the core deleted is not listed by status as a rental.
+RENTED_DELETED_ALIAS=""
 # What the mode's rented_prepare_<mode> sets for the create.
 RENTED_PAYLOAD="" RENTED_FIELDS=""
+# The descriptor of the up.lock a VM's rented_ready holds, or nothing.
+RENTED_LOCK_FD=""
 # What rented_release reads from this client's own tree.
 RENTED_RELEASE=""
 RENTED_IMAGE_GB=""
@@ -205,6 +223,9 @@ rented_select() {
   # server.json is the name every older client wrote, so a rental it made is
   # still found by `down` and by devbox status.
   RENTED_RECORD="$RENTED_DIR/server.json"
+  # A process can select several providers, as devbox status does. Kept, the
+  # pod's alias would write `.terminated` into a VM's record.
+  RENTED_DELETED_ALIAS=""
 }
 
 # What every action needs: the tools, the adapter's settings and the state
@@ -240,10 +261,33 @@ rented_forget() {
     "$RENTED_DIR/key" "$RENTED_DIR/key.pub" "$RENTED_DIR/ssh_config"
 }
 
+# `true` or `false`: the record's `.deleted`, or its RENTED_DELETED_ALIAS while
+# `.deleted` is missing. Fails on a record that is no object, or whose field is
+# no boolean.
+rented_deleted() {
+  # jq owns $alias and $d.
+  # shellcheck disable=SC2016
+  jq -er --arg alias "$RENTED_DELETED_ALIAS" '
+    if type != "object" then error("invalid rental record") else . end
+    | (if .deleted == null and $alias != "" then .[$alias] else .deleted end) as $d
+    | if $d == null or ($d | type) == "boolean" then ($d // false | tostring) else error("invalid rental record") end' "$RENTED_RECORD"
+}
+
+# Write the record with the jq filter $1, with jq's arguments after it, then
+# mark it deleted in both names, in one rename.
+rented_mark_deleted() {
+  local filter="$1"
+  shift
+  # jq owns $alias.
+  # shellcheck disable=SC2016
+  rented_save_record "$@" --arg alias "$RENTED_DELETED_ALIAS" \
+    "$filter"' | .deleted = true | if $alias == "" then . else .[$alias] = true end'
+}
+
 # 0 while a record names a rental that is not known to be deleted.
 rented_live() {
   [ -f "$RENTED_RECORD" ] || return 1
-  [ "$(jq -r 'if type == "object" then (.deleted // false | tostring) else "invalid" end' "$RENTED_RECORD" 2>/dev/null)" = false ]
+  [ "$(rented_deleted 2>/dev/null)" = false ]
 }
 
 # 0 once the API answers not found for the rental. A DELETE the API accepted is
@@ -265,7 +309,7 @@ rented_down() (
   flock -w 60 8 || return 1
   [ -f "$RENTED_RECORD" ] || return 0
   local p="$RENTED_P" deleted name id rental
-  deleted=$(jq -er 'if type == "object" and (.deleted == null or (.deleted | type) == "boolean") then (.deleted // false | tostring) else error("invalid rental record") end' "$RENTED_RECORD") || return 1
+  deleted=$(rented_deleted) || return 1
   [ "$deleted" = false ] || return 0
   name=$(jq -r '.name' "$RENTED_RECORD")
   "${p}_owner_name" "$name" || { echo "$RENTED_WHO: invalid rental owner in the record" >&2; return 1; }
@@ -292,8 +336,8 @@ rented_down() (
   fi
   # jq owns $id; shell expansion would change the JSON program.
   # shellcheck disable=SC2016
-  rented_save_record --arg id "$id" \
-    '.id = (if $id == "" then null elif ($id | test("^[0-9]{1,15}$")) then ($id | tonumber) else $id end) | .deleted = true' || return 1
+  rented_mark_deleted \
+    '.id = (if $id == "" then null elif ($id | test("^[0-9]{1,15}$")) then ($id | tonumber) else $id end)' --arg id "$id" || return 1
   rented_scrub
   rented_forget
   echo "==> $RENTED_WHAT deleted: ${id:-no server created}"
@@ -510,7 +554,7 @@ rented_up() {
   if [ -z "$answer" ]; then
     # Every create was refused for capacity, so no rental exists, and the record
     # must not hold the next run on an uncertain create.
-    rented_save_record '.createUncertain = false | .deleted = true' || return 1
+    rented_mark_deleted '.createUncertain = false' || return 1
     rented_forget
     echo "$RENTED_WHO: no type of $RENTED_TYPE_KEY could be created in $RENTED_WHERE: $refused" >&2
     # A type with no capacity now may have some later, which is the API's answer.
@@ -570,6 +614,32 @@ rented_use() {
   TARGET_KNOWN_HOSTS["$RENTED_P"]="$kh"
   # shellcheck disable=SC2034  # read by devbox_target_use in devbox-targets, which declares it
   TARGET_SECRET["$RENTED_P"]="$pw"
+}
+
+# A VM that is neither running nor starting takes no gate, so it is replaced.
+rented_stale_vm() {
+  case "$2" in
+    running|starting) ;;
+    *) echo "$RENTED_WHAT $1 is neither running nor starting; deleting it and creating another" ;;
+  esac
+}
+
+# The VM's address into the record, from the rental JSON $2 of a reuse, or from
+# one read when a create answer named none, then the transport pointed at it
+# with the record's host-key pin.
+rented_attach_vm() {
+  local rental="${2:-}" ip
+  if [ -z "$rental" ] && [ -z "$(jq -r '.ip // empty' "$RENTED_RECORD")" ]; then
+    rental=$("${RENTED_P}_get" "$1") || return 1
+    [ "$rental" != null ] || return 74
+  fi
+  if [ -n "$rental" ]; then
+    ip=$("${RENTED_P}_endpoint" "$rental")
+    # jq owns $ip.
+    # shellcheck disable=SC2016
+    rented_save_record --arg ip "$ip" '.ip = (if $ip == "" then .ip else $ip end)' || return 1
+  fi
+  rented_use "$RENTED_DIR/known_hosts"
 }
 
 # Wait until the VM takes its gate password and its watchdog reports health.
@@ -636,34 +706,52 @@ rented_wait_vm() {
   done
 }
 
-# A rental this run created is gone before it became ready. The VM deletes
-# itself when a boot step fails, so the cause sits on the VM that no longer
-# exists, and the one way to read it is the same install on a VM the operator
-# keeps.
+# A rental this run created is gone before it became ready: a rental deletes
+# itself when a boot step fails, so the cause sits on a rental that no longer
+# exists. The mode's rented_lost_<mode> names that cause.
 rented_failed_boot() {
-  local id tag="${RENTED_RELEASE%% *}"
+  local id
   id=$(jq -r '.id | tostring' "$RENTED_RECORD")
-  echo "$RENTED_WHO: $RENTED_WHAT $id was deleted before it became ready: the install of devbox $tag failed on the server, which deletes itself when a boot step fails. './deploy <target>' of $tag on a VM reproduces the failure with its output; nothing ran" >&2
+  "rented_lost_$("${RENTED_P}_mode")" "$id"
   # The not-found read is the confirmation, so rented_down records it and
-  # deletes nothing; a VM still answering is deleted with the confirmation.
+  # deletes nothing; a rental still answering is deleted with the confirmation.
   rented_down >/dev/null || return 1
   RENTED_CLEANUP=0
 }
 
-# Make the rented VM a target: reuse this checkout's rental, or create one, and
-# wait until it takes a gate. devbox-verify then probes it and runs the gate on it
-# like a deployed target.
+# The VM's own cause, and the one way to read it: the same install on a VM the
+# operator keeps.
+rented_lost_vm() {
+  local tag="${RENTED_RELEASE%% *}"
+  echo "$RENTED_WHO: $RENTED_WHAT $1 was deleted before it became ready: the install of devbox $tag failed on the server, which deletes itself when a boot step fails. './deploy <target>' of $tag on a VM reproduces the failure with its output; nothing ran" >&2
+}
+
+# Close the up.lock of a VM's rented_ready, once its rental is ready.
+rented_unlock() {
+  [ -n "$RENTED_LOCK_FD" ] || return 0
+  exec {RENTED_LOCK_FD}>&-
+  RENTED_LOCK_FD=""
+}
+
+# Make the rental a target: reuse this checkout's rental, or create one, and
+# wait until it takes a gate. devbox-verify then probes a VM and runs the gate on
+# it like a deployed target; devbox-runpod runs the gate on a pod over its ssh.
 rented_ready() {
-  local p="$1" id name rental state ip rc attempt
+  local p="$1" mode id name rental state ip reason rc attempt
   rented_setup "$p" || return
   rented_release || return
-  # The wait below bounds each ssh with `timeout`. Asked before the creation, so
-  # a laptop without it rents nothing.
-  devbox_need_timeout || return 2
-  # Two runs of one checkout must not both create a rental. The lock covers the
-  # creation and the wait; the gate itself is serialized on the host.
-  exec {RENTED_LOCK_FD}>"$RENTED_DIR/up.lock"
-  flock -w "$RENTED_LOCK_WAIT" "$RENTED_LOCK_FD" || { echo "$RENTED_WHO: another run of this checkout held the creation for ${RENTED_LOCK_WAIT}s; nothing ran" >&2; return 4; }
+  mode=$("${p}_mode")
+  if [ "$mode" = vm ]; then
+    # A VM's wait bounds each ssh with `timeout`. Asked before the creation, so
+    # a laptop without it rents nothing.
+    devbox_need_timeout || return 2
+    # Two runs of one checkout must not both create a rental. The lock covers the
+    # creation and the wait; the gate itself is serialized on the host. A pod's
+    # run holds devbox-runpod's run.lock from before the creation to after its
+    # gate, because the pod is the workspace and takes one gate at a time.
+    exec {RENTED_LOCK_FD}>"$RENTED_DIR/up.lock"
+    flock -w "$RENTED_LOCK_WAIT" "$RENTED_LOCK_FD" || { echo "$RENTED_WHO: another run of this checkout held the creation for ${RENTED_LOCK_WAIT}s; nothing ran" >&2; return 4; }
+  fi
   for attempt in 1 2; do
     if rented_live; then
       name=$(jq -r .name "$RENTED_RECORD")
@@ -687,50 +775,43 @@ rented_ready() {
       else
         "${p}_owned" "$rental" "$name" || { echo "$RENTED_WHO: the recorded $RENTED_WHAT does not carry this rental name; nothing ran" >&2; return 2; }
         state=$("${p}_state" "$rental")
-        case "$state" in
-          running|starting)
-            ip=$("${p}_endpoint" "$rental")
-            # jq owns $ip.
-            # shellcheck disable=SC2016
-            rented_save_record --arg ip "$ip" '.ip = (if $ip == "" then .ip else $ip end)' || return 1
-            rented_use "$RENTED_DIR/known_hosts" || return
-            rc=0
-            "rented_wait_$("${p}_mode")" || rc=$?
-            case "$rc" in
-              0) echo "==> $RENTED_WHAT $id at $ip: reused"; exec {RENTED_LOCK_FD}>&-; return 0 ;;
-              74|75)
-                echo "==> $RENTED_WHAT $id is deleting itself after its idle time; creating another"
-                rented_down >/dev/null || return 1 ;;
-              *) return "$rc" ;;
-            esac ;;
-          *)
-            echo "==> $RENTED_WHAT $id is neither running nor starting; deleting it and creating another"
-            rented_down || return 1 ;;
-        esac
+        reason=$("rented_stale_$mode" "$id" "$state") || return
+        if [ -n "$reason" ]; then
+          echo "==> $reason"
+          rented_down || return 1
+        else
+          "rented_attach_$mode" "$id" "$rental" || return
+          rc=0
+          "rented_wait_$mode" || rc=$?
+          case "$rc" in
+            0)
+              ip=$(jq -r '.ip // empty' "$RENTED_RECORD")
+              echo "==> $RENTED_WHAT $id${ip:+ at $ip}: reused"
+              rented_unlock
+              return 0 ;;
+            74|75)
+              echo "==> $RENTED_WHAT $id is deleting itself after its idle time; creating another"
+              rented_down >/dev/null || return 1 ;;
+            *) return "$rc" ;;
+          esac
+        fi
       fi
     fi
     [ "$attempt" = 1 ] || break
     rented_up || return
     id=$(jq -r '.id | tostring' "$RENTED_RECORD")
-    if [ -z "$(jq -r '.ip // empty' "$RENTED_RECORD")" ]; then
-      rental=$("${p}_get" "$id") || return 1
-      if [ "$rental" = null ]; then rented_failed_boot; return 3; fi
-      ip=$("${p}_endpoint" "$rental")
-      # jq owns $ip.
-      # shellcheck disable=SC2016
-      rented_save_record --arg ip "$ip" '.ip = $ip' || return 1
-    fi
-    rented_use "$RENTED_DIR/known_hosts" || return
     rc=0
-    "rented_wait_$("${p}_mode")" || rc=$?
+    "rented_attach_$mode" "$id" || rc=$?
+    [ "$rc" -ne 0 ] || "rented_wait_$mode" || rc=$?
     case "$rc" in
       0) ;;
       74|75) rented_failed_boot; return 3 ;;
       *) return "$rc" ;;
     esac
     RENTED_CLEANUP=0
-    echo "==> $RENTED_WHAT $id at $(jq -r '.ip' "$RENTED_RECORD"): ready"
-    exec {RENTED_LOCK_FD}>&-
+    ip=$(jq -r '.ip // empty' "$RENTED_RECORD")
+    echo "==> $RENTED_WHAT $id${ip:+ at $ip}: ready"
+    rented_unlock
     return 0
   done
   echo "$RENTED_WHO: the recorded $RENTED_WHAT was being deleted, and the next one was too; nothing ran" >&2

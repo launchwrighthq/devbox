@@ -1076,7 +1076,7 @@ no_task_line() {
 # the provider's account, joined on the rental name.
 #
 # Status sends GET alone and writes no record. `devbox runpod status` clears the
-# record of a gone pod through runpod_down, which can DELETE. A read-only view
+# record of a gone pod through the core's rented_down, which can DELETE. A read-only view
 # that sometimes deletes would make every watch refresh a possible delete, so
 # the view names the repair and leaves it to the developer.
 #
