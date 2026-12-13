@@ -144,8 +144,9 @@ declare -A HOST_KEY_OPT=() HOST_KEY_VALUE=() HOST_KEY_CURRENT=() HOST_KEY_SOURCE
 host_key_of() { local k="${1#--}"; k="${k^^}"; printf 'DEVBOX_%s' "${k//-/_}"; }
 host_key_option() { local o="${1#DEVBOX_}"; o="${o,,}"; printf -- '--%s' "${o//_/-}"; }
 # One usage text. The two copies it replaces had to gain every option twice.
-USAGE="usage: install.sh [--workspace-image <name>] [--features \"<list>\"] [--workspace-memory <size>] [--max-grant-seconds <n>] [--total-tokens <n>] [--max-jobs <n>] [--pg-max-connections <n>] [--volume-gc-min-age-hours <n>] [--rescue-trigger-pct <n>] [--rescue-target-pct <n>] [--rescue-keep-recent <n>] [--hold-prep-seconds <n>] [--idle-cpus <n>] [--cpu-limit 0|1] [--memory-headroom <size>] [--workspace-memory-high <size>] [--health-swap-max-pct <n>] [--health-disk-max-pct <n>] [--swap-size <size>|0] [--admission pressure|tokens] [--admit-settle <seconds>] [--admit-busy-delay <seconds>|0] [--admit-cpu-idle <pct>] [--admit-memory-pressure <pct>] [--admit-io-pressure <pct>] [--seed-max-seconds <seconds>|0] [--dry-run] <ssh-host>"
+USAGE="usage: install.sh [--local] [--workspace-image <name>] [--features \"<list>\"] [--workspace-memory <size>] [--max-grant-seconds <n>] [--total-tokens <n>] [--max-jobs <n>] [--pg-max-connections <n>] [--volume-gc-min-age-hours <n>] [--rescue-trigger-pct <n>] [--rescue-target-pct <n>] [--rescue-keep-recent <n>] [--hold-prep-seconds <n>] [--idle-cpus <n>] [--cpu-limit 0|1] [--memory-headroom <size>] [--workspace-memory-high <size>] [--health-swap-max-pct <n>] [--health-disk-max-pct <n>] [--swap-size <size>|0] [--admission pressure|tokens] [--admit-settle <seconds>] [--admit-busy-delay <seconds>|0] [--admit-cpu-idle <pct>] [--admit-memory-pressure <pct>] [--admit-io-pressure <pct>] [--seed-max-seconds <seconds>|0] [--dry-run] <ssh-host>|--local"
 DRY_RUN=0
+LOCAL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --workspace-image)   WORKSPACE_IMAGE="${2:?--workspace-image needs an image name}"; shift 2 ;;
@@ -175,6 +176,7 @@ while [ $# -gt 0 ]; do
     --hold-prep-seconds=*|--idle-cpus=*|--cpu-limit=*|--memory-headroom=*|--workspace-memory-high=*|--health-swap-max-pct=*|--health-disk-max-pct=*|--swap-size=*|--admission=*|--admit-settle=*|--admit-busy-delay=*|--admit-cpu-idle=*|--admit-memory-pressure=*|--admit-io-pressure=*|--seed-max-seconds=*)
       HOST_KEY_OPT["$(host_key_of "${1%%=*}")"]="${1#*=}"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --local) LOCAL=1; shift ;;
     -h|--help) echo "$USAGE"; exit 0 ;;
     -*) echo "install.sh: unknown option $1" >&2; exit 2 ;;
     *)
@@ -182,7 +184,40 @@ while [ $# -gt 0 ]; do
       HOST="$1"; shift ;;
   esac
 done
+# --local installs on the machine this runs on: a rented VM installs its own
+# server half at boot, and no ssh from a laptop reaches it as root. A host
+# argument beside it is refused, because one of the two would be ignored, and a
+# run that provisions the wrong machine says nothing about it.
+if [ "$LOCAL" = 1 ]; then
+  [ -z "$HOST" ] || { echo "install.sh: --local installs on this machine, and a host ($HOST) was given too; give one or the other" >&2; exit 2; }
+  # Every step writes under /etc, /usr/local and /run. As another user the
+  # first write fails after apparmor and docker are already installed, and the
+  # host is left half provisioned.
+  [ "$(id -u)" = 0 ] || { echo "install.sh: --local runs every step on this machine and needs root; run it as root" >&2; exit 2; }
+  HOST="$(uname -n)"
+fi
 [ -n "$HOST" ] || { echo "$USAGE" >&2; exit 2; }
+
+# The name is interpolated into a shell command on the host, so it is checked
+# against the character set a Docker reference can actually use. Anything else
+# would be an argv this script builds out of its own arguments and hands to
+# another machine's shell.
+require_image_name() {
+  case "$1" in
+    ""|*[!A-Za-z0-9._:/@-]*) echo "install.sh: refusing image name '$1': allowed characters are A-Za-z0-9._:/@-" >&2; exit 2 ;;
+  esac
+}
+
+# A rental starts with no workspace image, and the presence check below refuses
+# a host without one. A reference by digest names exactly one image, so pulling
+# it cannot put another build in its place, which a tag could. Checked here,
+# before the first change, so a bad name stops the run while the host is untouched.
+PULL_IMAGE=""
+if [ "$LOCAL" = 1 ]; then
+  case "$WORKSPACE_IMAGE" in
+    *@sha256:*) require_image_name "$WORKSPACE_IMAGE"; PULL_IMAGE="$WORKSPACE_IMAGE" ;;
+  esac
+fi
 
 # This file sits one level below the repo root, so the payloads are addressed
 # from the root: lib/devbox-lib.sh and server/bin/. readlink -f resolves an
@@ -190,6 +225,20 @@ done
 # them, which dirname on its own does not.
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST")
+# The local form of that ssh: one shell that runs the same command string, so
+# every step below runs unchanged and no second copy of a step can drift from
+# the remote one. ssh joins its arguments with spaces and hands the string to
+# the login shell, and this does the same. env -i gives that shell the clean
+# environment an ssh session starts with: the caller exports the image's
+# DEVBOX_* build pins, and a step that sources /etc/devbox/config and reads a
+# key the file does not set would read the caller's value as the host's record.
+install_local_shell() {
+  local IFS=' '
+  env -i PATH="$PATH" HOME="${HOME:-/root}" LANG="${LANG:-C}" bash -c "$*"
+}
+if [ "$LOCAL" = 1 ]; then
+  SSH=(install_local_shell)
+fi
 
 # The gate account. A client reaches this host as GATE_USER with the
 # gate password, and that account can run gate-root and nothing else. This
@@ -354,14 +403,10 @@ REMOTE
         exit 2 ;;
     esac
   fi
-  # The name is interpolated into a remote shell command below, so it is checked
-  # against the character set a Docker reference can actually use. Anything else
-  # would be an argv this script builds out of its own arguments and hands to
-  # another machine's shell. Adopted names are checked too: they come off the
-  # host, which is no more trusted than this script's own arguments.
-  case "$image" in
-    ""|*[!A-Za-z0-9._:/@-]*) echo "install.sh: refusing image name '$image': allowed characters are A-Za-z0-9._:/@-" >&2; exit 2 ;;
-  esac
+  # The name is interpolated into a remote shell command below. Adopted names are
+  # checked too: they come off the host, which is no more trusted than this
+  # script's own arguments.
+  require_image_name "$image"
 }
 
 # Settles which feature list this host records, and sets `features`,
@@ -1694,6 +1739,9 @@ if [ "$DRY_RUN" = 1 ]; then
   memory_budget_note
   echo "    would install apparmor first when the kernel has AppArmor on and apparmor_parser is missing"
   echo "    would install docker, and flock and rsync, when either is missing"
+  if [ -n "$PULL_IMAGE" ]; then
+    echo "    would pull $PULL_IMAGE with docker pull when it is not present, and fail the install when the pull fails"
+  fi
   sysbox_plan
   echo "    would create the devbox docker network when it is missing"
   # Branches on whether devbox-postgres exists yet, because the two paths below
@@ -1839,8 +1887,14 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "    would deploy server/libexec/gate-root to $GATE_ROOT"
   echo "    would create the system user $GATE_USER, shell /usr/local/bin/devbox-gate, password locked until infra/deploy sets one"
   echo "    would write $GATE_SUDOERS allowing $GATE_USER exactly $GATE_ROOT, checked with visudo -cf first"
-  echo "    would write $ROOT_KEYS (root:root 0644, its directory root:root 0755): every key of /root/.ssh/authorized_keys merged into the keys the file already holds, never fewer, and refuse with nothing changed when neither file holds a key for root"
-  echo "    would write $GATE_SSHD_DROPIN (PasswordAuthentication no, PermitRootLogin prohibit-password, AuthorizedKeysFile ${ROOT_KEYS%/*}/%u .ssh/authorized_keys, ExposeAuthInfo for root, and password login for $GATE_USER through devbox-gate alone, with no key file, MaxAuthTries 3 and every forwarding off), check it with sshd -t, arm a rollback in ${SSHD_ROLLBACK_SECONDS}s, reload ssh, then disarm it with a fresh root login whose key $ROOT_KEYS holds"
+  sshd_dropin_plan="would write $GATE_SSHD_DROPIN (PasswordAuthentication no, PermitRootLogin prohibit-password, AuthorizedKeysFile ${ROOT_KEYS%/*}/%u .ssh/authorized_keys, ExposeAuthInfo for root, and password login for $GATE_USER through devbox-gate alone, with no key file, MaxAuthTries 3 and every forwarding off), check it with sshd -t"
+  if [ "$LOCAL" = 1 ]; then
+    echo "    would not write $ROOT_KEYS: --local installs on a machine that has no root key and that no root login over ssh reaches"
+    echo "    $sshd_dropin_plan, and reload ssh with no rollback armed, because no root login over ssh can prove the drop-in here"
+  else
+    echo "    would write $ROOT_KEYS (root:root 0644, its directory root:root 0755): every key of /root/.ssh/authorized_keys merged into the keys the file already holds, never fewer, and refuse with nothing changed when neither file holds a key for root"
+    echo "    $sshd_dropin_plan, arm a rollback in ${SSHD_ROLLBACK_SECONDS}s, reload ssh, then disarm it with a fresh root login whose key $ROOT_KEYS holds"
+  fi
   # Every timer is named in the plan, and named by WHAT IT DOES, because that is
   # the whole decision an operator reading this plan is being asked to accept.
   # One of these two changes nothing on a schedule and the other DELETES on a
@@ -1899,6 +1953,20 @@ echo "==> docker and the tools the runner shells out to"
 # tests/test-docker-cli.sh holds the two equal.
 DOCKER_REMOTE='command -v docker >/dev/null || (apt-get update -qq && apt-get install -y -qq docker.io && { command -v docker >/dev/null || apt-get install -y -qq docker-cli; })'
 "${SSH[@]}" "$DOCKER_REMOTE"
+# Right after docker, and before the presence check further down, which refuses
+# a host without the image. A failed pull is a failed install: a rental that
+# went on without its image would take no gate.
+if [ -n "$PULL_IMAGE" ]; then
+  echo "==> the workspace image, pulled by digest"
+  if "${SSH[@]}" "docker image inspect '$PULL_IMAGE' >/dev/null 2>&1"; then
+    echo "    $PULL_IMAGE is already present"
+  elif "${SSH[@]}" "docker pull '$PULL_IMAGE'"; then
+    echo "    pulled $PULL_IMAGE"
+  else
+    echo "install.sh: docker pull $PULL_IMAGE failed on $HOST, so no workspace there can start" >&2
+    exit 1
+  fi
+fi
 # sudo is how the gate account reaches gate-root, and a minimal Debian image
 # carries none. The gate's sync needs no host tool: gate-root runs the rsync
 # receiver inside the workspace container, whose image installs rsync.
@@ -2589,7 +2657,13 @@ deploy_file() {
   remote_sum="$("${SSH[@]}" "sha256sum '$remote_path' 2>/dev/null | cut -d' ' -f1" || true)"
   [ "$local_sum" = "$remote_sum" ] && return 0
   tmp="$remote_path.tmp.$$"
-  scp -q "$local_path" "$HOST:$tmp"
+  if [ "$LOCAL" = 1 ]; then
+    # Through the local shell, as every other step on this host runs, so the
+    # copy lands on the same temp path and the same rename puts it in place.
+    "${SSH[@]}" "cp -- $(printf '%q' "$local_path") '$tmp'"
+  else
+    scp -q "$local_path" "$HOST:$tmp"
+  fi
   "${SSH[@]}" "chmod '$mode' '$tmp' && mv -f '$tmp' '$remote_path'"
 }
 
@@ -2714,6 +2788,13 @@ REMOTE
 # Only the file `root` is written. devbox-gate logs in with its password and no
 # key: its home is root-owned and empty, and the drop-in gives it no key file at
 # all (AuthorizedKeysFile none), so no file in this directory can give it one.
+#
+# --local skips the step. A rented VM has no key for root in either file, so the
+# refusal above would stop every rental's install, and no root login over ssh
+# ever reaches one: its only login is the gate account's password.
+if [ "$LOCAL" = 1 ]; then
+  echo "    $ROOT_KEYS not written: --local installs on a machine that no root login over ssh reaches"
+else
 "${SSH[@]}" 'bash -s' <<'REMOTE'
 set -eu
 dir=/etc/ssh/authorized_keys.d
@@ -2758,6 +2839,7 @@ chmod 0644 "$tmp"
 mv -f "$tmp" "$keys"
 echo "    $keys holds $(grep -c '' "$keys") key(s) for root, root:root 0644: the keys it held, merged with $home"
 REMOTE
+fi
 
 # The sshd drop-in. sshd keeps the FIRST value it reads for each
 # keyword, and Debian and Ubuntu read sshd_config.d/*.conf in name order from an
@@ -2828,18 +2910,27 @@ REMOTE
 # first install) and reloads ssh after SSHD_ROLLBACK_SECONDS. The laptop then
 # opens a FRESH login, with no ControlMaster, and only that login disarms the
 # timer. A login that fails leaves the timer armed, and the host repairs itself.
-"${SSH[@]}" bash -s -- "$SSHD_ROLLBACK_SECONDS" <<'REMOTE'
+#
+# --local arms no rollback and opens no proof login: no root login over ssh
+# reaches a rented VM, so the timer would put the drop-in back on every rental
+# 120 s after the reload, and the gate account's password login would go with
+# it. sshd -t still runs, and the client's first accepted gate password is the
+# proof there.
+sshd_arm=1
+[ "$LOCAL" != 1 ] || sshd_arm=0
+"${SSH[@]}" bash -s -- "$SSHD_ROLLBACK_SECONDS" "$sshd_arm" <<'REMOTE'
 set -eu
 conf=/etc/ssh/sshd_config.d/10-devbox.conf
 # Not *.conf, so sshd never reads the copy. The rollback timer moves it back.
 prev=/etc/ssh/sshd_config.d/.10-devbox.conf.prev
 unit=devbox-sshd-rollback
 secs="$1"
+arm="${2:-1}"
 if ! grep -Eiq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
   echo "    /etc/ssh/sshd_config has no 'Include /etc/ssh/sshd_config.d/*.conf', so $conf would never be read. Add that line at the top of sshd_config, then run this install again." >&2
   exit 1
 fi
-if ! command -v systemd-run >/dev/null 2>&1; then
+if [ "$arm" = 1 ] && ! command -v systemd-run >/dev/null 2>&1; then
   echo "    this host has no systemd-run, so no rollback can be armed for $conf, and nothing was written" >&2
   exit 1
 fi
@@ -2878,11 +2969,18 @@ if ! "$sshd_bin" -t; then
   echo "    sshd -t refused the configuration with $conf, so it was put back and ssh was not reloaded" >&2
   exit 1
 fi
+if [ "$arm" != 1 ]; then
+  rm -f "$prev"
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd
+  echo "    $conf in place, sshd -t passed, ssh reloaded; no rollback armed, because no root login over ssh reaches this host"
+  exit 0
+fi
 if [ "$had" = 1 ]; then restore="mv -f $prev $conf"; else restore="rm -f $conf"; fi
 systemd-run --quiet --unit="$unit" --on-active="$secs" /bin/sh -c "$restore; systemctl reload ssh || systemctl reload sshd"
 systemctl reload ssh 2>/dev/null || systemctl reload sshd
 echo "    $conf in place, sshd -t passed, ssh reloaded; it is put back in ${secs}s unless a fresh login proves it"
 REMOTE
+if [ "$LOCAL" != 1 ]; then
 # The proof. ControlMaster=no and ControlPath=none, so an operator's own
 # multiplexed connection, which authenticated before the reload, cannot stand in
 # for a new login. The same login disarms the timer. A timer that is no longer
@@ -2940,6 +3038,7 @@ if [ "$proof_rc" != 0 ]; then
   exit 1
 fi
 echo "    a fresh root login works with the new drop-in and a key $ROOT_KEYS holds, so the rollback is disarmed"
+fi
 
 # No /usr/local/bin/lib symlink is created here any more. Each executable now
 # resolves the library itself, at /usr/local/lib/devbox on a provisioned host,

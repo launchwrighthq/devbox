@@ -11,7 +11,13 @@
 # sets no shell mode, because it inherits its caller's.
 
 # The tool's own keys of .env.production, in the blocks of the template's
-# .env.example: Gate, Alerts, Hetzner and CI.
+# .env.example: Gate, Alerts, Hetzner and CI. No infra command reads the
+# HCLOUD_TOKEN of .env.production since the Hetzner snapshot build left
+# infra/deploy: `secrets` pushes it as any other key, and the HCLOUD_TOKEN that
+# infra/devbox-env checks is the developer's own, in a consumer's .devbox.env.
+# It stays a key .env.production may hold: an
+# operator's file still sets it from that build, and infra_env_read refuses a
+# key it does not know, so removing it would refuse every command on that file.
 INFRA_ENV_TOOL_KEYS=" DEVBOX_GATE_PASSWORD DEVBOX_ALERT_URL HCLOUD_TOKEN DEVBOX_DEPLOY_SSH_KEY TAILSCALE_AUTHKEY "
 
 # ── the deployment directory ─────────────────────────────────────────────────
@@ -24,7 +30,6 @@ INFRA_DEPLOY_DIR=""
 INFRA_TARGETS_DIR=""
 INFRA_ENV_FILE=""
 INFRA_ENV_MASTER=""
-INFRA_SNAPSHOT_CONFIG=""
 infra_deploy_dir() {
   local dir="${DEVBOX_DEPLOY_DIR-}"
   local hint="run ./deploy in a deployment directory, or create one: infra/deploy init <dir>"
@@ -34,13 +39,11 @@ infra_deploy_dir() {
   INFRA_TARGETS_DIR="$INFRA_DEPLOY_DIR/targets"
   INFRA_ENV_FILE="$INFRA_DEPLOY_DIR/.env.production"
   INFRA_ENV_MASTER="$INFRA_DEPLOY_DIR/.env.example"
-  # shellcheck disable=SC2034  # read by infra/deploy hetzner-snapshot
-  INFRA_SNAPSHOT_CONFIG="$INFRA_DEPLOY_DIR/hetzner/snapshot.env"
 }
 
 # The words infra/deploy takes as a command. A target of one of these names
 # could never be deployed by name, so it is refused as a target.
-INFRA_COMMANDS=" init secrets client-env hetzner-snapshot drain undrain drain-status restart "
+INFRA_COMMANDS=" init secrets client-env drain undrain drain-status restart "
 
 # ── target names ─────────────────────────────────────────────────────────────
 
@@ -248,7 +251,7 @@ infra_deploy_host_check() {
 # directory's .env.example, the master, where an operator may add a block of
 # their own. Any other key is a typo and is refused by name.
 #
-# Sets GATE_PASSWORD, ALERT_URL and API_TOKEN, INFRA_ENV (every key the file
+# Sets GATE_PASSWORD and ALERT_URL, INFRA_ENV (every key the file
 # sets, to its value) and INFRA_ENV_ORDER (those keys in file order).
 declare -A INFRA_ENV=()
 INFRA_ENV_ORDER=()
@@ -282,7 +285,6 @@ infra_env_read() {
   done <<<"$out"
   GATE_PASSWORD="${INFRA_ENV[DEVBOX_GATE_PASSWORD]-}"
   ALERT_URL="${INFRA_ENV[DEVBOX_ALERT_URL]-}"
-  API_TOKEN="${INFRA_ENV[HCLOUD_TOKEN]-}"
   env_mode="$(stat -c %a "$INFRA_ENV_FILE" 2>/dev/null || stat -f %Lp "$INFRA_ENV_FILE")"
   [[ "$env_mode" =~ 00$ ]] || die 2 "$INFRA_ENV_FILE is mode $env_mode, so other users on this laptop can read the gate password. Run chmod 600 on it."
   # The watchdog's own rule for the file (devbox-runner, watchdog_alert_send). A

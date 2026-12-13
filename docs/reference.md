@@ -54,9 +54,10 @@ file is data, so a value is not shell: write no `export`, and no `$(...)`.
 | `DEVBOX_TARGET_<NAME>` | one per listed target: its address, or `address:port`. The user is always `devbox-gate` |
 | `DEVBOX_TARGET_<NAME>_HOSTKEY` | one per listed target: the pin, the SHA256 fingerprint of the host's ed25519 key as `ssh-keygen -lf` prints it, such as `SHA256:` and 43 characters. Copy the line `./deploy` prints |
 | `DEVBOX_GATE_PASSWORD` | the one password of every deployed target; required when `DEVBOX_TARGETS` is set |
-| `DEVBOX_RENT` | the rented targets, in order: `runpod`, `hetzner`, or both. Empty by default. Each one's key is then required |
+| `DEVBOX_RENT` | the rented targets, in order: `runpod`, `hetzner` and `digitalocean`, one or more, separated by commas. Empty by default. Each one's key is then required |
 | `RUNPOD_KEY`, `DEVBOX_RUNPOD_*` | the RunPod account key and the pod settings, under **Rented RunPod target** |
 | `HCLOUD_TOKEN`, `DEVBOX_HETZNER_*` | the Hetzner project token and the server settings, under **Rented Hetzner target** |
+| `DIGITALOCEAN_TOKEN`, `DEVBOX_DIGITALOCEAN_*` | the DigitalOcean team token and the droplet settings, under **Rented DigitalOcean target** |
 | `DEVBOX_MAX_QUEUE_WAIT` | the longest queue, in seconds, this developer accepts; 0 or unset is no ceiling |
 | `DEVBOX_QUEUE_FULL_ACTION` | `fail`, the default, or `local` |
 | `DEVBOX_AFFINITY_GRACE` | how long, in seconds, a run waits on the target that ran this worktree last before it joins the others; default 60, 0 turns it off |
@@ -64,7 +65,7 @@ file is data, so a value is not shell: write no `export`, and no `$(...)`.
 
 A target listed without its `DEVBOX_TARGET_<NAME>` or its `DEVBOX_TARGET_<NAME>_HOSTKEY`, a pin
 that is not `SHA256:` and 43 characters, and either key for a target the list does not name,
-are refused with exit 2. So are `runpod`, `hetzner` and `local` as deployed names,
+are refused with exit 2. So are `runpod`, `hetzner`, `digitalocean` and `local` as deployed names,
 because `--target` uses those words for the rented targets and the laptop. A value that names
 a user, such as `root@host`, is refused too. A file with neither
 `DEVBOX_TARGETS` nor `DEVBOX_RENT` runs the gate locally. A missing file runs it locally only as
@@ -224,12 +225,12 @@ answered and nothing else could take the gate. A pool too small for `DEVBOX_MIN_
 every target exits 8 whatever `DEVBOX_QUEUE_FULL_ACTION` says.
 
 **Forcing one target.** `devbox verify --target <name>` and `devbox run --target <name> --
-<command>` use that one target: a name from `DEVBOX_TARGETS`, `runpod` or `hetzner`. On a
-deployed target the probe still runs, so the handshake, the health and the queue still apply,
-and the unreachable cache is not read. No affinity, no grace and no rented target applies, and
-the run joins that one target. `runpod`
-rents or reuses this checkout's pod. `hetzner` creates or reuses this worktree's server, and
-then probes it like a deployed target. `devbox compare --target <name>` runs its remote gate
+<command>` use that one target: a name from `DEVBOX_TARGETS`, `runpod`, `hetzner` or
+`digitalocean`. On a deployed target the probe still runs, so the handshake, the health and the
+queue still apply, and the unreachable cache is not read. No affinity, no grace and no rented
+target applies, and the run joins that one target. `runpod` rents or reuses this checkout's pod.
+`hetzner` and `digitalocean` create or reuse this worktree's rented VM, and then probe it like a
+deployed target. `devbox compare --target <name>` runs its remote gate
 there.
 
 **gc and doctor.** `devbox gc` acts on every target in `DEVBOX_TARGETS`. A target that does not
@@ -350,7 +351,7 @@ guard per value and why doctor once read values that disagreed with `source`.
 | `DEVBOX_SERVICE_ENV` | no | `<name>=<VARIABLE>` pairs, separated by spaces: the variable a service's value is exported under, when the default name does not suit |
 | `DEVBOX_WORKER_MEMORY` | no | the memory one test worker needs, `1536M` by default, a whole number with `K`, `M` or `G`; it caps the worker count of a `runner=` step |
 | `DEVBOX_STEP_MEMORY` | no | the memory a step without a runner reserves while it runs, `2G` by default, in the same form; only the committed file sets it (see "Memory" under Workers) |
-| `DEVBOX_RUNPOD_IMAGE` | no | the RunPod image; a developer's `.devbox.env` value wins |
+| `DEVBOX_RUNPOD_IMAGE` | no | deprecated and ignored: a RunPod pod runs the release's workspace image. A file that sets it still parses, and the run prints one line that names the key and devbox 5.0.0, which removes it; see **Rented RunPod target** |
 | `DEVBOX_GATE_MAX_SECONDS` | no | the gate's wall-clock limit on a deployed target, 7200 by default and 14400 at most; see below |
 | `DEVBOX_LANES` | no | how many workspaces this worktree may hold on each target, 2 by default, 1 to 4; see below |
 | `DEVBOX_MAX_RESUMES` | no | how many times a stopped gate may resume from its ledger, 1 by default, 0 to 9, 0 turns resuming off; see "Resumable gates" below |
@@ -1131,8 +1132,8 @@ twice the source's size in free disk. The copy runs in a throwaway container of 
 image (`docker run --rm --network none`), with the source volume read-only and the target
 read-write and no host path, so a symlink that workspace code planted never resolves on the
 host. Every file, the git packs included, is copied with `cp -a --reflink=auto`: a filesystem
-that clones (btrfs, xfs) shares the blocks, and any other gets a full copy. The rented RunPod
-and Hetzner targets hold one workspace each and do not seed. MEASURED: an agent worktree gets a new, empty workspace on every
+that clones (btrfs, xfs) shares the blocks, and any other gets a full copy. The rented
+targets hold one workspace each and do not seed. MEASURED: an agent worktree gets a new, empty workspace on every
 target, and its first run sent the whole git common dir and ran the whole setup.
 `docs/specs/2026-11-15-prep-throughput-design.md` section 3 holds the design.
 
@@ -1258,7 +1259,7 @@ anyone noticing. `docs/workspace-image.md` says how the image and its probes are
 ## Rented RunPod target
 
 RunPod is a rented target: the client rents a CPU pod per checkout, and the pod deletes itself
-when it is idle. `docs/rented-targets.md` holds the design of both rented targets. The
+when it is idle. `docs/rented-targets.md` holds the design of the three rented targets. The
 deployed targets in `DEVBOX_TARGETS` come first. Name RunPod in the developer's ignored
 `.devbox.env` (mode 0600):
 
@@ -1277,23 +1278,42 @@ exported fallback. Worktrees use their own file when present and otherwise inher
 checkout's file. The client refuses the older `DEVBOX_BACKEND` and `devbox verify --runpod`
 by name.
 
-The client needs `bash`, `jq`, `curl`, `ssh`, `ssh-keygen`, `rsync`, `flock` and `timeout`. The account
+The client needs `bash`, `jq`, `curl`, `ssh`, `ssh-keygen`, `rsync`, `flock`, `gzip`,
+`base64` and `timeout`. The account
 key never enters command arguments, logs or the remote pod. RunPod injects a separate
 pod-scoped key for self-management; the runtime saves it in a root-only header file and
 removes it from the environment before starting SSH and test processes.
 
-The project declares `DEVBOX_RUNPOD_IMAGE` in `.devbox/config.env`, or the developer sets it
-in their `.devbox.env`, which wins. Use a Debian-family image with Bash, curl and apt: the
-provider installs SSH, rsync and jq and creates the unprivileged `dev`
-user. With `postgres` in `DEVBOX_SERVICES`, devbox then gives the pod what a deployed target gives a
+**The pod runs the release's workspace image.** The client creates the pod from the image
+that its own `release.image` names, by digest, with no registry credential. That image holds
+every feature in `server/workspace/features/`, in the order of
+`server/workspace/release.features`, and rsync, curl, jq, procps and the `dev` user with sudo. The create request replaces
+the image's start command: the pod installs `openssh-server`, which the image leaves out on
+purpose, writes this rental's root key and starts the runtime and its idle watcher. A client
+with no `DEVBOX_COMMIT` or `release.image` beside its `VERSION`, such as a client run from a
+devbox checkout, refuses with exit 2 before any API call. Install a released client.
+
+**`DEVBOX_RUNPOD_IMAGE` is deprecated.** The client ignores its value and prints one line that
+names the key and devbox 5.0.0, which removes it. A config that sets it still rents. Delete the
+line from `.devbox/config.env` or `.devbox.env`.
+
+With `postgres` in `DEVBOX_SERVICES`, devbox gives the pod what a deployed target gives a
 workspace: pgvector Postgres 16 on 127.0.0.1:5435, a role with CREATEDB and CREATEROLE that owns
 its database, and the URL exported under `DATABASE_URL`, or the `postgres=` name of
-`DEVBOX_SERVICE_ENV`. Optional `DEVBOX_PROVISION` then installs the project's other
-system packages and services as root; optional
-`DEVBOX_ENVIRONMENT` configures them as `dev`. After the provision, `devbox-requires-local`
-checks `DEVBOX_REQUIRES` on the pod as `dev`, and an unmet token exits 6 before setup, as on a
-deployed target. `DEVBOX_SETUP` and the steps then run as `dev`. RunPod does not require a Docker
-daemon, a shared pool, or a devbox server installation inside the pod.
+`DEVBOX_SERVICE_ENV`. No feature of the release image carries pgvector Postgres 16, so the pod
+installs it. A pod has no broker: a gate whose `DEVBOX_SERVICES` names `rabbitmq` is refused
+with exit 6 before any pod is rented. Run that gate on a deployed target, `hetzner` or
+`digitalocean`. Optional `DEVBOX_PROVISION` installs more system packages and services as
+root; optional `DEVBOX_ENVIRONMENT` configures them as `dev`. After the provision,
+`devbox-requires-local` checks `DEVBOX_REQUIRES` on the pod as `dev`, and an unmet token exits 6
+before setup, as on a deployed target. `DEVBOX_SETUP` and the steps then run as `dev`. A pod
+cannot run its own Docker daemon, so it has no pool and no workspace containers: the pod
+itself is the workspace.
+
+**The container disk** is the release image's size on disk plus 20 GB. When `release.image`
+names no size, the pod asks for the whole disk its vCPU count allows, 10 GB per vCPU. That
+bound is not measured on a real pod yet. A `DEVBOX_RUNPOD_CPUS` whose bound is too small is
+refused with exit 2, and the message names the vCPU count that fits.
 
 The shared sync helper copies edits, deletions and linked-worktree Git metadata, preserving
 the actual branch. It excludes real env files, private keys, rental state, the vendored
@@ -1306,8 +1326,13 @@ of `DEVBOX_WANT_TOKENS` and vCPUs minus one, or vCPUs minus one when the config 
 Successful and failed gates leave the rental available for reuse until its idle timeout.
 `devbox runpod up` prepares it without running a gate; `devbox runpod down` deletes it now.
 `devbox runpod status` reconciles its record against the provider. The next verify automatically
-replaces a pod that has self-terminated. One run holds a per-checkout lock; a second is
-refused. Different checkouts use distinct rentals and SSH keys. Global SSH config is untouched.
+replaces a pod that has self-terminated, a pod that has stopped, and a pod that runs the
+image of another release, such as one an older client made from `DEVBOX_RUNPOD_IMAGE`. A new
+pod has 1200 seconds to answer over ssh, because it pulls the release image before it starts;
+that time is not measured on RunPod yet. A pod that is gone before its ssh answers deleted
+itself, and the run exits 3. One run holds a per-checkout lock; a second is
+refused with exit 4. Different checkouts use distinct rentals and SSH keys. Global SSH config
+is untouched.
 
 Pod names are `devbox-cpu-<hostname>-<machine-hash>-<random>`: eight characters of the
 sanitized laptop hostname, ten hex characters of SHA-256 of its system machine ID, and a
@@ -1322,7 +1347,8 @@ price triggers deletion but the first seconds can bill. These settings apply to 
 use `down` before a run to replace an existing rental with changed settings. The former
 `DEVBOX_RUNPOD_SECONDS` lifetime setting is rejected so it cannot silently change meaning.
 
-`server/bin/devbox-runpod-runtime` is included in the deployment's entrypoint. It supervises
+The start command writes `server/bin/devbox-runpod-runtime` and
+`server/bin/devbox-rented-idle` into the pod and runs the runtime. It supervises
 the watcher on the pod itself, independently of the laptop. Source sync, provisioning, tests
 and report downloads hold shared activity locks; the watcher can terminate only when none
 is held. The idle interval starts after the last activity ends, including failed commands.
@@ -1348,7 +1374,8 @@ RunPod's [v2 API](https://docs.runpod.io/api-reference/overview), `https://api.r
 supplies CPU allocation. It places one CPU flavor per create, so the client tries `cpu5g`,
 `cpu3g`, `cpu5c`, `cpu3c`, `cpu5m` and `cpu3m` in that order, and the next one after HTTP 400
 or 403. It has no name filter, so the client reads every page of the pod list and matches the
-name itself.
+name itself. RunPod's create reference does not say whether it takes an image reference by
+digest. No real pod has measured that answer yet.
 [public SSH](https://docs.runpod.io/pods/configuration/use-ssh) supplies file transfer and execution.
 The [injected environment](https://docs.runpod.io/pods/templates/environment-variables)
 supplies the pod ID and scoped API key. The v2 API accepts that key for the pod's own read and
@@ -1357,11 +1384,13 @@ delete, and refuses it for the account's pod list. RunPod removed REST v1, and w
 
 ## Rented Hetzner target
 
-A Hetzner Cloud server is the second rented target. The client creates it from a snapshot of
-a deployed devbox, so the server runs the same gate account, pool, watchdog and workspace
-image as a deployed target. The client reaches it as `devbox-gate`, through the gate
-transport, and the gate runs there exactly as on a deployed target. Only the lifecycle
-differs: the client creates the server, and the server deletes itself when it is idle.
+A Hetzner Cloud server is the second rented target, and a rented VM. The client creates it
+from Hetzner's plain `debian-13` image, and the server installs the server half of the
+client's own release at its first boot. It then runs the same gate account, pool and watchdog
+as a deployed target, with the release's workspace image. The client reaches it as
+`devbox-gate`, through the gate transport, and the gate runs there exactly as on a deployed
+target. Only the lifecycle differs: the client creates the server, and the server deletes
+itself when it is idle.
 
 ```bash
 DEVBOX_RENT=hetzner
@@ -1374,8 +1403,8 @@ DEVBOX_HETZNER_IDLE_SECONDS=7200
 **Use a Hetzner project for devbox alone.** Hetzner has no token scoped to one server, so
 each rented server holds a project token to delete itself. Code that a gate runs can read
 everything a workspace can reach, and a project token can delete every server of its
-project. In a project that holds only devbox servers and snapshots, the worst that token can
-do is delete devbox. Give the token Read & Write access, because the client creates and
+project. In a project that holds only devbox servers, the worst that token can do is delete
+devbox. Give the token Read & Write access, because the client creates and
 deletes servers with it.
 
 With `DEVBOX_RENT=hetzner`, a run rents a server only when no deployed target can take the
@@ -1392,37 +1421,62 @@ devbox hetzner down     delete the server now, and confirm it is gone
 
 What the client does, in order:
 
-1. It reads the newest snapshot labelled `devbox=workspace` in the token's project. A project
-   with none is refused with exit 2: the operator builds one with
-   `./deploy hetzner-snapshot` in the deployment directory (**Deploying a devbox** in
-   `docs/operating.md`).
-2. It makes an ed25519 host key and a gate password of 32 or more characters for this server
+1. It reads its own release from its tree: `VERSION`, `DEVBOX_COMMIT` and `release.image`,
+   which `tools/export-client.sh` writes into every released client. A client without them,
+   such as one run from a devbox checkout, is refused with exit 2 before any API call: install
+   a released client.
+2. It reads the disk of each type of `DEVBOX_HETZNER_SERVER_TYPE` (`GET /server_types`), and
+   skips a type whose disk is smaller than the release image's size on disk plus 40 GB. When
+   `release.image` names no size, the 40 GB margin alone is checked. These reads also prove
+   the token before any create. No type that fits exits 2.
+3. It makes an ed25519 host key and a gate password of 32 or more characters for this server
    alone. The deployed targets' `DEVBOX_GATE_PASSWORD` never goes to Hetzner.
-3. It creates the server with cloud-init user data that holds the host key, the token, the
-   password, the idle time, `server/bin/devbox-hetzner-runtime` and
-   `server/bin/devbox-rented-idle`. The user data is JSON, which cloud-init reads as YAML.
-   `DEVBOX_HETZNER_SERVER_TYPE` is a comma-separated list, tried in order. A type whose disk
-   is smaller than the snapshot's is skipped before any create, because a server cannot boot
-   a snapshot larger than its disk. A type that Hetzner refuses with HTTP 412
+4. It creates the server with cloud-init user data that holds the host key, the token, the
+   password, the owner name, the idle time, the line `<tag> <sha> <image@digest>` of its
+   release, `server/bin/devbox-vm-runtime` and `server/bin/devbox-rented-idle`. The user data
+   is JSON, which cloud-init reads as YAML, and the client refuses user data over the 32 KiB
+   Hetzner accepts. The types are tried in order. A type that Hetzner refuses with HTTP 412
    `resource_unavailable`, no capacity in the location, passes to the next type, with one
    line that says so. Any other refusal stops the run. When every type is refused, the run
    fails and names each type and its reason.
-4. It waits, at most 10 minutes, until the server takes its password and its watchdog reports
-   `ok`. ssh accepts only the host key the client made, from the first contact on. Hetzner
-   gives a new server an address that another server held, and a key recorded on the first
-   contact would refuse the next rental at that address.
-5. It probes the server like a deployed target and runs the gate there. A rented target is
+5. It waits, at most `DEVBOX_HETZNER_READY_SECONDS` (1200 by default), until the server takes
+   its password and its watchdog reports `ok`. ssh accepts only the host key the client made,
+   from the first contact on. Hetzner gives a new server an address that another server held,
+   and a key recorded on the first contact would refuse the next rental at that address. The
+   1200 seconds cover the install at boot, and no real boot has measured it yet.
+6. It probes the server like a deployed target and runs the gate there. A rented target is
    never recorded for affinity.
 
-On the server, the runtime starts the idle watcher first, then blocks the workspace
-containers from the metadata service, then removes the copies of the user data that
-cloud-init keeps, and sets the gate password last. The client reads an accepted password as
-"ready", so no gate reaches a workspace before the block is in place. The block is one rule,
+On the server, `server/bin/devbox-vm-runtime boot` runs once:
+
+1. It reads the server id from the metadata service and writes the API header file.
+2. It starts the idle watcher, `devbox-rented-idle.service`, and enables the block unit.
+3. It blocks the workspace containers from the metadata service.
+4. It records the release line in `/etc/devbox/rented/release`.
+5. It removes the copies of the user data that cloud-init keeps.
+6. It clones the release tag from `https://github.com/launchwrighthq/devbox.git` into
+   `/opt/devbox`, and refuses a HEAD that is not the release's sha.
+7. It runs `infra/bootstrap.sh --firewall=1`.
+8. It installs docker.
+9. It pulls the release image by its digest, with no login.
+10. It runs `server/install.sh --local` with the release image and the features of
+    `release.features`, and the pins of `release.args` in its environment.
+11. It runs `devbox-image-check --local` on the image.
+12. It sets the gate password, LAST.
+
+Steps 4 to 12 hold the shared activity lock, so the idle watcher cannot delete the server
+while it installs. **A failed step deletes the server at once.** The client then reads the
+server gone before it became ready, and exits 3. The message names the release, and
+`./deploy <target>` of the same tag on a VM the operator keeps shows the failure with its
+output.
+
+The client reads an accepted password as "ready", so no gate reaches a workspace before the
+block and the install are in place. The block is one rule,
 `iptables -I DOCKER-USER -d 169.254.169.254/32 -j DROP`, and each watch pass puts it back if
 a firewall reload removed it. A reboot removes it too, and dockerd restarts the workspaces
-while it starts. So `devbox-hetzner-block.service` inserts the rule on every boot before
-`docker.service`, and `docker.service` does not start without it. The token stays in `/etc/devbox/hetzner/token`, mode 0600, which
-only the runtime reads.
+while it starts. So `devbox-rented-block.service` inserts the rule on every boot before
+`docker.service`, and `docker.service` does not start without it. The token stays in
+`/etc/devbox/rented/token`, mode 0600, which only the runtime reads.
 
 The idle rule is RunPod's, in `server/bin/devbox-rented-idle`. gate-root holds a shared lock
 on the activity file for each gate verb, and the run's `lock` verb holds it from the start of
@@ -1440,13 +1494,66 @@ never as an argument.
 
 The defaults, the types `cx43,ccx33,ccx43` in `nbg1` and 7200 seconds idle (at most 28800),
 are not measured against a real gate yet. The list runs from the cheapest type to `ccx43`, 16
-dedicated vCPU and 64 GB. The snapshot sets no `DEVBOX_TOTAL_TOKENS`, so the pool of each
+dedicated vCPU and 64 GB. The install sets no `DEVBOX_TOTAL_TOKENS`, so the pool of each
 server counts its own cores. Settings apply to new servers: run `devbox hetzner down` to
-replace a server with changed settings, or to move a worktree to a new snapshot at once.
+replace a server with changed settings. A server runs the server half of the client release
+that created it. When the handshake refuses that server, the message names
+`devbox hetzner down` as the repair, and the next run creates a server of this client's
+release.
 
-Exit codes follow **Exit codes**: 1 an API call failed, 2 a setting or the project is wrong
-(no snapshot, no token), 3 the server did not become ready, 4 another run of this worktree
-held the creation for 15 minutes. Under `DEVBOX_STRICT=1` these are 65, 66, 67 and 68.
+Exit codes follow **Exit codes**: 1 an API call failed, 2 a setting, the token or the
+client's tree is wrong, 3 the server did not become ready or was deleted before it did, 4
+another run of this worktree held the creation for 15 minutes. Under `DEVBOX_STRICT=1` these
+are 65, 66, 67 and 68.
+
+## Rented DigitalOcean target
+
+A DigitalOcean droplet is the third rented target, and a rented VM like the Hetzner server.
+Everything under **Rented Hetzner target** holds for it, with the provider's own names below.
+The client creates the droplet from DigitalOcean's plain `debian-13-x64` image, the droplet
+installs the server half of the client's release, and the gate reaches it as `devbox-gate`.
+
+```bash
+DEVBOX_RENT=digitalocean
+DIGITALOCEAN_TOKEN='a custom-scoped token of the DigitalOcean team for devbox'
+DEVBOX_DIGITALOCEAN_SIZE=c-8,c-16
+DEVBOX_DIGITALOCEAN_REGION=fra1
+DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
+```
+
+```bash
+devbox digitalocean up       create or reuse the droplet, wait until it takes a gate, run no gate
+devbox digitalocean status   compare the saved record with the API
+devbox digitalocean down     delete the droplet now, and confirm it is gone
+```
+
+**Use a DigitalOcean team for devbox alone.** A token cannot be scoped to one droplet, so the
+droplet's own token can delete every droplet of its team. Make a custom-scoped token with
+`droplet:create`, `droplet:read` and `droplet:delete`. The first real rental records any other
+scope the create needs.
+
+| Key | Default | Holds |
+|---|---|---|
+| `DIGITALOCEAN_TOKEN` | none, required | the API token. Only `.devbox.env` sets it, and it reaches curl as a header file |
+| `DEVBOX_DIGITALOCEAN_SIZE` | `c-8,c-16` | the size slugs, tried in order. `c-8` is 8 vCPU and 16 GiB at $0.25 per hour, `c-16` 16 vCPU and 32 GiB at $0.50 per hour. No gate is measured on either yet |
+| `DEVBOX_DIGITALOCEAN_REGION` | `fra1` | the region slug |
+| `DEVBOX_DIGITALOCEAN_IDLE_SECONDS` | 7200 | the idle time, at most 28800 |
+| `DEVBOX_DIGITALOCEAN_READY_SECONDS` | 1200 | the ready time, in the environment. No real boot has measured it yet |
+
+- **Tags replace labels.** The droplet carries `devbox:rented` and `devbox-owner:<owner>`, and
+  the client and the droplet's own watcher check its name and the `devbox:rented` tag before
+  a delete.
+- **No capacity** is a create refused with HTTP 422 `unprocessable_entity` whose message names
+  the size or the region as unavailable. That size passes to the next one. Every other refusal
+  stops the run. The exact answer is not measured on a real rental yet.
+- **The user data** may hold 64 KiB.
+- **A powered-off droplet is still billed.** Only a confirmed delete stops the bill, so the
+  watcher and `devbox digitalocean down` delete the droplet and never power it off.
+- **Unmeasured:** whether cloud-init on `debian-13-x64` takes the host key in the user data,
+  and whether it takes a cloud-config written as JSON. The first real rental settles both.
+
+The record lives in the worktree's private Git directory, `devbox-digitalocean/`. The exit
+codes are the Hetzner target's: 1, 2, 3 and 4, or 65 to 68 under `DEVBOX_STRICT=1`.
 
 ## CI with the shared workflow
 
@@ -1581,7 +1688,7 @@ creates a `.devbox.env`, so the client takes the local path before it reaches ss
 | Command | What it does | When you reach for it |
 |---|---|---|
 | `devbox verify` | Plans the steps of `.devbox/steps` (**The steps of a gate**), and cancels this checkout's older gate. Then it waits in the queue of every eligible target (**Choosing a target**), holding a free lane of this worktree on each, and on the first that grants syncs the tree, runs `DEVBOX_SETUP` and every step that does not carry there, writes the record, and exits with the code of the first failed step. A gate whose every step carries asks no host. | Every gate run. This is the default path. |
-| `devbox verify --target <name>` | The same, on one target: a name from `DEVBOX_TARGETS`, `runpod` or `hetzner`. | You want one target, to compare two or to warm a workspace. |
+| `devbox verify --target <name>` | The same, on one target: a name from `DEVBOX_TARGETS`, `runpod`, `hetzner` or `digitalocean`. | You want one target, to compare two or to warm a workspace. |
 | `devbox verify --full`, `--changed`, `--fresh` | Sets `DEVBOX_RERUN` for this run: `--full` carries, narrows and selects nothing and traces every step again, `--changed` does whatever the config says. `--fresh` is `--full`, and discards the ledger of a stopped gate instead of resuming it. | A landing that wants every test file from one run, or a check after a host redeploy. |
 | `devbox verify --step <name>` | Runs only the named steps; repeat it for more. The record is partial and never makes the gate green. | A CI shard. |
 | `devbox verify --step <name> --shard <i>/<n>` | Runs shard `<i>` of `<n>` of one runner step's test files, split by the seconds the records give each file. The record is partial. | A CI job of `devbox ci matrix`. |
@@ -1597,7 +1704,8 @@ creates a `.devbox.env`, so the client takes the local path before it reaches ss
 | `devbox verify --local [--setup \| --no-setup]` | Runs the same steps on this machine, with the same runner and the same record, and never touches the network. It runs `DEVBOX_SETUP` first under `CI` or with `--setup`, and never with `--no-setup` (**The setup of a local gate**). | The host is down, you are offline, or you want to bisect a difference. Each CI step job. |
 | `devbox compare [--target <name>]` | Runs both gates and diffs the outcome, not the clock. The remote gate runs as `verify` runs it, on the first target that grants, or on `--target`. | After you change the profile, the filter, or the workspace image. |
 | `devbox runpod up\|status\|down` | Rents or reuses this checkout's pod and runs no gate, compares the saved record with RunPod, or deletes the pod now and confirms it is gone. | Before a batch of runs on a pod, or to replace a pod whose settings changed. |
-| `devbox hetzner up\|status\|down` | Creates or reuses this worktree's Hetzner server and waits until it takes a gate, compares the saved record with the API, or deletes the server now and confirms it is gone. | Before a batch of runs on a rented server, or to move a worktree to a new snapshot. |
+| `devbox hetzner up\|status\|down` | Creates or reuses this worktree's Hetzner server and waits until it takes a gate, compares the saved record with the API, or deletes the server now and confirms it is gone. | Before a batch of runs on a rented server, or to move a worktree to the release of a new client. |
+| `devbox digitalocean up\|status\|down` | Creates or reuses this worktree's DigitalOcean droplet and waits until it takes a gate, compares the saved record with the API, or deletes the droplet now and confirms it is gone. | Before a batch of runs on a rented droplet, or to move a worktree to the release of a new client. |
 | `devbox gc [--dry-run] [--yes] <root>...` | Removes workspaces whose local worktree is gone, on every target in `DEVBOX_TARGETS`. Takes the live worktree roots as a keep-list. It asks each target what that keep-list would remove and prints the answer. `--dry-run` stops there. `--yes` is required before it removes anything. A target that does not answer is "not collected", and the run exits non-zero. | After you delete worktrees, or on a schedule. Run `--dry-run` first. |
 | `devbox doctor` | Proves each prerequisite and names the one that fails, with one block per target. | First, whenever anything is wrong. |
 | `devbox status [--watch [--interval <s>]] [--target <name>]` | Prints the runs this laptop started and the phase each is in, then one block per target in `DEVBOX_TARGETS`: its health and pool, every gate it runs and every gate that waits, which of them are this laptop's, and how long each has run and has left, then one block per rental provider: each pod and server of this laptop, its idle countdown and about what it has cost. `--watch` redraws it every 3 seconds until you press `q`. Read-only. | A gate waits or runs long, and you want to know where it is and what stands ahead of it. |
@@ -1660,7 +1768,8 @@ prints one line per target in list order, then one table of every gate on every 
 every run that this laptop started, then one block per rental provider. It reads
 `.devbox.env` with the loader `devbox verify` uses, so a linked worktree borrows the main
 checkout's file, and `DEVBOX_STRICT=1` lets the environment win. `--target <name>` reads one
-deployed target, and `--target runpod` or `--target hetzner` reads one provider.
+deployed target, and `--target runpod`, `--target hetzner` or `--target digitalocean` reads one
+provider.
 
 ```
 lan1      ok        hints ████████ 30/32    cpu ███░░░░░ 12.0/32  mem █████░░░ 40G/64G    jobs 2/3    queued 1
@@ -1771,8 +1880,8 @@ targets and waits for a free lane, and a RunPod pod has no pool at all. So `devb
   path. A run whose file cannot be written says so once on stderr and goes on: the file never
   fails a gate.
 - A run that falls back to a gate on this laptop removes its file. That gate prints its own
-  output in your terminal. `devbox runpod up|status|down` and `devbox hetzner up|status|down`
-  run no gate and keep no file.
+  output in your terminal. `devbox runpod up|status|down`, `devbox hetzner up|status|down`
+  and `devbox digitalocean up|status|down` run no gate and keep no file.
 - With `--target <name>`, the table shows only the runs on that target.
 
 Colour shows only on a terminal, and never with `NO_COLOR` set or `TERM=dumb`. Every state is
@@ -1804,7 +1913,7 @@ lan1      ok        hints ████████ 30/32    cpu ███░░�
   never cut.
 
 A provider has a block when `DEVBOX_RENT` names it or when `.devbox.env` sets its key
-(`RUNPOD_KEY`, `HCLOUD_TOKEN`). A provider that `DEVBOX_RENT` names with no key prints
+(`RUNPOD_KEY`, `HCLOUD_TOKEN`, `DIGITALOCEAN_TOKEN`). A provider that `DEVBOX_RENT` names with no key prints
 `no key in .devbox.env, not checked`. A rental costs money, so a provider the file knows is
 never left out of the view.
 
@@ -1817,6 +1926,9 @@ runpod    feat-login     pod a1b2c3  16 vCPU  $0.50/h  up 1h12m  about $0.60 so 
 
 hetzner   feat-login     server 701  ccx43  EUR 0.0988/h  up 10m00s  about EUR 0.02 so far
           1 server  EUR 0.0988/h  about EUR 0.02 so far
+
+digitalocean  feat-login    droplet 3004  c-16  $0.50/h  up 2h00m  about $1.00 so far
+              1 droplet  $0.50/h  about $1.00 so far
 ```
 
 - The RunPod block joins two sources on the pod name: the record of every worktree of this
@@ -1836,18 +1948,20 @@ hetzner   feat-login     server 701  ccx43  EUR 0.0988/h  up 10m00s  about EUR 0
   runs, so a minute is the shortest idle time the view can tell from work. A pod that does
   not answer says `idle state unknown (no answer in 10s)`. A pod of another laptop has no
   key here, so it has no idle line.
-- The rented Hetzner server of this worktree runs the full server half, so while the API
-  says it runs, it has a target line after the deployed targets, and its gates are in the
-  table. The rows of its block come from `<git-dir>/devbox-hetzner/server.json` of every worktree and one
-  `GET /servers` filtered to the `devbox=rented` label. `devbox hetzner up` records the
-  server type's gross hourly price for the server's location from the create answer, as
-  `hourly` with `currency` EUR, so the Hetzner block prices in EUR and the RunPod block in
-  USD. A record without a price (one made before the client recorded it, or a server no
-  record knows) says `price not recorded`, never a price looked up later at a rate that may
-  have changed.
+- The rented VM of this worktree, a Hetzner server or a DigitalOcean droplet, runs the full
+  server half. While the API says it runs, it has a target line after the deployed targets,
+  and its gates are in the table. The rows of the Hetzner block come from
+  `<git-dir>/devbox-hetzner/server.json` of every worktree and one `GET /servers` filtered to
+  the `devbox=rented` label. The rows of the DigitalOcean block come from
+  `<git-dir>/devbox-digitalocean/server.json` and one `GET /droplets` filtered to the
+  `devbox:rented` tag. `devbox hetzner up` and `devbox digitalocean up` record the type's
+  hourly price from the create answer, as `hourly` with its `currency`. The Hetzner block
+  prices in EUR, and the RunPod and DigitalOcean blocks in USD. A record without a price (one
+  made before the client recorded it, or a VM no record knows) says `price not recorded`,
+  never a price looked up later at a rate that may have changed.
 - In watch mode the provider APIs and the pods are asked at most every 30 seconds, whatever
-  the interval: a price does not change during a rental, and both APIs have a rate limit.
-  The rented server's gate is asked at every refresh, like any target.
+  the interval: a price does not change during a rental, and every provider API has a rate
+  limit. The gate of a rented VM is asked at every refresh, like any target.
 
 `status` is a gate verb of protocol 7. A host on an older protocol answers it with nothing,
 and the view says `deploy is due` for it. Deploy every target first (`./deploy --all --yes`
@@ -1929,7 +2043,7 @@ gate of its checkout cancelled.
 | 3 | No target answered and nothing else could take the gate, the gate password was refused by every target, or the host key of every target is not its pin (`DEVBOX_TARGET_<NAME>_HOSTKEY`). Also a service of `DEVBOX_SERVICES` that did not answer in 60 s before the first step, `devbox verify: service <name> did not answer in 60 s`. The message names which. |
 | 4 | No lane of this worktree was free on any eligible target within `DEVBOX_LOCK_WAIT`. Other runs of this worktree hold all `DEVBOX_LANES` of them. |
 | 5 | The handshake refused, on every deployed target. The protocol integers differ (another release major), or one of the three cases beside that table: no answer, an answer that is not a version, or a client library with no version. |
-| 6 | The workspace image of every deployed target, or the RunPod pod, does not satisfy this project's `DEVBOX_REQUIRES`. |
+| 6 | The workspace image of every deployed target, or the RunPod pod, does not satisfy this project's `DEVBOX_REQUIRES`. Also a gate on RunPod whose `DEVBOX_SERVICES` names `rabbitmq`: a pod has no broker, and the run is refused before any pod is rented. |
 | 7 | The workspace's memory limit killed the gate. The gate was stopped, not failed. |
 | 8 | No target can take this gate, also after the wait for an unhealthy target to clear, or the ceiling ran out with no grant. The gate did not run, here or there. One line per target says why. |
 | 9 | A file a `.gitattributes` routes through Git LFS is a pointer, not its content, so the sync would ship the pointer. Nothing reached the host. Run `git lfs pull`. |
@@ -2009,7 +2123,7 @@ it.
 | Code | Meaning |
 |---|---|
 | 0 | Every target answered. In watch mode: you pressed `q` or Ctrl-C. |
-| 1 | A provider API call failed: the RunPod or Hetzner API refused the key or gave no answer. |
+| 1 | A provider API call failed: the RunPod, Hetzner or DigitalOcean API refused the key or gave no answer. |
 | 2 | A usage or configuration error: an unknown option, `--interval` without `--watch`, an `--interval` below 2, `--watch` without a terminal or on a terminal that cannot move its cursor (`TERM=dumb`), a `--target` the file does not list, or no target to show. Nothing was contacted. |
 | 3 | At least one target did not answer, refused the gate password, showed a host key off its pin, or sent an incomplete answer. |
 | 5 | At least one target runs another protocol (another release major) than this client, or it refused the `status` verb. Deploy the target, or move the consumer's pin to its major. |
@@ -2066,7 +2180,8 @@ With `DEVBOX_STRICT=1`, `devbox verify` changes three things:
    file's line. The loader checks the result as it checks the file. A target list from the
    environment replaces the file's list, and the file's address for a target that list does
    not name is then unused. A key that only the file sets still comes from the file.
-   `RUNPOD_KEY` and `HCLOUD_TOKEN` come only from the file, in both modes.
+   `RUNPOD_KEY`, `HCLOUD_TOKEN` and `DIGITALOCEAN_TOKEN` come only from the file, in both
+   modes.
 3. **devbox's own codes move to 64 to 79**, and the gate's code is never replaced while the gate
    runs to its end.
 
@@ -2143,10 +2258,18 @@ paths on the shared host. verify exits 1 when it finds no `devbox-lib.sh`, and w
 `ensure-workspace` returns something that is not a DSN. The project's gate never starts on
 either path, so neither code can be read as a gate result.
 
-A rented Hetzner target uses 1 to 4 for its own failures before the gate: 1 an API call
-failed, 2 a setting or the project is wrong (no snapshot, no token), 3 the server did not
-become ready in 10 minutes, 4 another run of this worktree held the creation for 15 minutes.
-Strict mode maps them as it maps every other code, to 65, 66, 67 and 68.
+A rented target, RunPod, Hetzner or DigitalOcean, uses 1 to 4 for its own failures before the
+gate:
+
+| Code | Strict | Meaning |
+|---|---|---|
+| 1 | 65 | An API call failed, or every type of the list had no capacity. |
+| 2 | 66 | A setting, the token or the client's tree is wrong: no token, a bad type list, no type whose disk holds the release image, or a client with no `DEVBOX_COMMIT` or `release.image` (a client run from a devbox checkout). Nothing was rented. |
+| 3 | 67 | The rental did not become ready within its ready time (1200 s by default), or it was deleted before it became ready. A rented VM deletes itself when a step of its install fails, and the message names the release to install on a VM with `./deploy <target>` to see the failure. A pod deletes itself when its start command cannot install sshd. |
+| 4 | 68 | Another run of this worktree held the creation for 15 minutes (on RunPod, another run of this checkout held the run lock). |
+
+Strict mode maps them as it maps every other code. A RunPod gate whose `DEVBOX_SERVICES`
+names `rabbitmq` exits 6 (70 strict) before any API call.
 
 No other subcommand runs a project gate, so every code it returns is its own.
 
@@ -2297,8 +2420,9 @@ and `infra/README.md`), after which every old copy gets exit 3.
 contact: it sends the gate password only to a host whose ed25519 key has the fingerprint in
 `DEVBOX_TARGET_<NAME>_HOSTKEY`. That line comes from `./deploy`, which reads it over the
 operator's root ssh. A pin that reaches a developer through a channel an attacker controls
-defeats it, so the operator hands it over with the gate password. A rented Hetzner server needs
-no line: the client makes its host key, and its pin is the fingerprint of that key.
+defeats it, so the operator hands it over with the gate password. A rented Hetzner server or
+DigitalOcean droplet needs no line: the client makes its host key, and its pin is the
+fingerprint of that key.
 
 **The stall rule can stop a gate that waits on the network for 20 minutes.** The watchdog
 stops a gate whose workspace used under 5% of one core for `DEVBOX_GATE_STALL_SECONDS`. No

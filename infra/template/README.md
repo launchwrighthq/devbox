@@ -24,7 +24,6 @@ Run each one in this directory.
 | `./deploy <target> --dry-run`, `./deploy --all --yes` | deploy one target, several or every `targets/*.env` |
 | `./deploy secrets` | push every key of `.env.production` that has a value to the `production` environment secrets of this directory's GitHub repository |
 | `./deploy client-env <consumer checkout>` | write a developer's `.devbox.env` from the targets and the gate password |
-| `./deploy hetzner-snapshot` | build the snapshot rented Hetzner servers start from, with `hetzner/snapshot.env` |
 | `./deploy drain <target> [--reason <text>]` | take one host out of service: running gates finish, no new gate starts, and a reboot keeps the drain |
 | `./deploy undrain <target>` | put the host back into service |
 | `./deploy drain-status <target>` | whether the host is drained, its health line, and the gates that run and wait there |

@@ -130,7 +130,7 @@ before() { local a b; a="$(at "$1")"; b="$(at "$2")"; [ -n "$a" ] && [ -n "$b" ]
 # devbox holds no target and no secret, so every command but init reads the
 # directory DEVBOX_DEPLOY_DIR names, and refuses to guess one.
 HINT="run ./deploy in a deployment directory, or create one: infra/deploy init <dir>"
-for cmd in lan1 --all secrets client-env hetzner-snapshot; do
+for cmd in lan1 --all secrets client-env; do
   : >"$EVENTS"
   out="$(env -u DEVBOX_DEPLOY_DIR PATH="$TMP/bin:$PATH" bash "$T/infra/deploy" "$cmd" 2>"$TMP/err")"; rc=$?
   err="$(cat "$TMP/err")"
@@ -149,6 +149,8 @@ assert_ok "and no refusal above reached a host or deploy.sh" nothing_ran
 out="$(env -u DEVBOX_DEPLOY_DIR bash "$T/infra/deploy" --help 2>&1)"; rc=$?
 assert_eq "0" "$rc" "--help needs no deployment directory"
 assert_ok "and names every command" contains "infra/deploy secrets [--dry-run]" "$out"
+assert_fail "and no longer names the Hetzner snapshot build, which a rented server replaced" \
+  contains "snapshot" "$out"
 
 # ── usage refusals, before any host ──────────────────────────────────────────
 run
@@ -174,6 +176,15 @@ run --all
 assert_eq "2" "$rc" "a target named like a command exits 2"
 assert_ok "and the refusal says why" contains "refusing the target 'init': it is a command of infra/deploy" "$err"
 rm -f "$D/targets/init.env"
+# The snapshot build is gone, so its old command word is a target name like any
+# other, and the name rule refuses it before anything reads .env.production.
+for args in "hetzner-snapshot" "hetzner-snapshot --dry-run"; do
+  # shellcheck disable=SC2086  # the words of $args are separate arguments
+  run $args
+  assert_eq "2" "$rc" "infra/deploy $args exits 2, as an unknown target"
+  assert_ok "and the refusal is the target name rule" \
+    contains "refusing the target 'hetzner-snapshot': a target name is [a-z0-9]+" "$err"
+done
 assert_ok "and no refusal above reached a host or deploy.sh" nothing_ran
 
 # ── .env.production refusals ─────────────────────────────────────────────────
@@ -429,10 +440,10 @@ rm -f "$D/targets/blank1.env"
 run --all
 assert_eq "0" "$rc" "--all with every target healthy exits 0"
 assert_ok "and it ran every target" contains "done: cloud1 lan1" "$out"
-assert_ok "and it names the Hetzner snapshot refresh, which a target deploy does not run" \
-  contains "run './deploy hetzner-snapshot', or every new rental starts from the older snapshot" "$out"
-run --all --dry-run
-assert_fail "a dry run does not name it, because nothing changed" contains "deploy hetzner-snapshot" "$out"
+assert_eq "==> done: cloud1 lan1" "$(tail -n 1 <<<"$out")" \
+  "and its last line is the done line, with no snapshot refresh after it"
+assert_fail "no line of the deploy names a snapshot, because a rented server installs its own server half" \
+  contains "snapshot" "$out$err"
 
 # Hosts one after another took the sum of their deploys, so the targets deploy at once.
 FAKE_DEPLOY_SLEEP=1 run --all

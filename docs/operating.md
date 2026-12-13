@@ -7,7 +7,7 @@ shared broker and the disk rescue. `docs/reference.md` is the project user's man
 
 devbox holds code, docs and the operator tools. It holds no secret and no target. One
 operator's state lives in a deployment directory: the secrets file, one config per target,
-the Hetzner snapshot settings and the CI workflow. The operator may push that directory as a
+and the CI workflow. The operator may push that directory as a
 private repository, and its CI then deploys from it.
 
 ### Create a deployment directory
@@ -31,8 +31,6 @@ infra/deploy init <dir>
   .env.production                 a fresh gate password, every other key empty, mode 0600
   targets/
     example.env.example           every key of a target file, commented
-  hetzner/
-    snapshot.env                  the build server type, location and image features of the Hetzner snapshot
   .github/workflows/deploy.yml    the CI deploy
 ```
 
@@ -43,8 +41,8 @@ Then fill it in:
    it. `./deploy secrets` also requires `DEVBOX_DEPLOY_SSH_KEY`, and refuses without it.
 2. Copy `targets/example.env.example` to `targets/<name>.env` for each host, and set at least
    `DEVBOX_DEPLOY_HOST`. **The deployment config** below explains every key. A name is
-   lowercase letters and digits, such as `lan1` or `vps1`. Eight names are reserved: a client
-   refuses `runpod`, `hetzner` and `local` as deployed targets, and `./deploy` refuses `init`,
+   lowercase letters and digits, such as `lan1` or `vps1`. Nine names are reserved: a client
+   refuses `runpod`, `hetzner`, `digitalocean` and `local` as deployed targets, and `./deploy` refuses `init`,
    `secrets`, `drain`, `undrain` and `restart` as target names.
 3. Put the operator's root ssh key on each host. A client never uses it. Only a deploy does.
 
@@ -54,7 +52,7 @@ Then fill it in:
 |---|---|---|
 | Gate | `DEVBOX_GATE_PASSWORD` | every deploy, and every developer's `.devbox.env` |
 | Alerts | `DEVBOX_ALERT_URL` | the watchdog's alerts, optional |
-| Hetzner | `HCLOUD_TOKEN` | rented Hetzner servers and `hetzner-snapshot`, optional |
+| Hetzner | `HCLOUD_TOKEN` | no `./deploy` command, optional. A file from an older release may still set it, and `./deploy secrets` pushes it like any other key |
 | CI | `DEVBOX_DEPLOY_SSH_KEY`, and a network join key | the CI deploy only: the root key, and a key to join a private network when a runner reaches a target only through one, optional |
 
 After `init`, the directory's `.env.example` is its own master, and an operator may add a block
@@ -72,7 +70,6 @@ Run every command in the deployment directory.
 | `./deploy <target>... --yes`, `./deploy --all --yes` | deploy one target, several, or every `targets/*.env` |
 | `./deploy secrets` | push every key of `.env.production` to the `production` environment secrets of this directory's GitHub repository, the one its `origin` names |
 | `./deploy client-env <checkout>` | write a developer's `.devbox.env` in that checkout: the target lines, their pins and the gate password |
-| `./deploy hetzner-snapshot` | build the snapshot rented Hetzner servers start from, with `hetzner/snapshot.env` (**Rented Hetzner target** in `docs/reference.md`) |
 | `./deploy drain <target> [--reason <text>]`, `./deploy undrain <target>`, `./deploy drain-status <target>` | take one host out of service and put it back (**Draining a host**) |
 | `./deploy restart <target> [--timeout <s>] [--yes]` | drain, wait until no gate runs, reboot, wait for the host and its watchdog, undrain (**Draining a host**) |
 
@@ -816,12 +813,14 @@ name stops the entire pass rather than risking the scratch of a gate it could no
 `DROP DATABASE` never uses `WITH FORCE`, so a database still holding a connection refuses to
 drop: that refusal is the guard on the window between reading the grants and issuing the drop.
 
-Adding a feature is two files and one name.
+Adding a feature is two files and two names.
 
 1. Write `server/workspace/features/<name>.Dockerfile`, the fragment.
 2. Write `server/workspace/features/<name>.probe`, one probe per line, in the
    `DEVBOX_REQUIRES` token format above.
-3. Add `<name>` to `DEVBOX_FEATURES` in the deployment config, and deploy again.
+3. Add `<name>` to `server/workspace/release.features`, so the release image carries it, and
+   give each `ARG` it declares without a default a pin in `server/workspace/release.args`.
+4. Add `<name>` to `DEVBOX_FEATURES` in the deployment config, and deploy again.
 
 `devbox-image-check` reads those probes, so a new feature is checked from the day it lands
 rather than the day somebody remembers to add it to a list. That list used to be hardcoded in
@@ -836,6 +835,64 @@ server/workspace/render.sh server/workspace/features server/workspace/Dockerfile
 
 It writes one complete Dockerfile to stdout and exits non-zero naming any feature it has no
 fragment for.
+
+### The release image
+
+Every rental, a RunPod pod, a Hetzner server or a DigitalOcean droplet, runs one prebuilt
+workspace image: `ghcr.io/launchwrighthq/devbox-workspace:<version>`, pulled by digest.
+`docs/rented-targets.md` section 3 holds the design. A deployed host still builds its own image
+with `./deploy`, from its own `DEVBOX_FEATURES`.
+
+| File | Holds |
+|---|---|
+| `server/workspace/release.features` | every feature of `features/`, in build order, separated by spaces |
+| `server/workspace/release.args` | one `NAME=value` line per build argument a fragment declares without a default, such as `DEVBOX_FFMPEG_VERSION`. Public pins only |
+| `server/workspace/image-key.sh` | the one computation of the image key, the `devbox.dockerfile` label: `deploy.sh`, the workflow below and `tools/export-client.sh` all call it |
+| `server/workspace/release.image` | one line, `ghcr.io/launchwrighthq/devbox-workspace@sha256:<64 hex> <image key> <GB>`, committed by the release; `<GB>` is the image's size on disk in whole GB, rounded up |
+| `.github/workflows/workspace-image.yml` | the build: render, build with the pins, label with the key, push with the job's own `GITHUB_TOKEN` |
+
+**The build is a manual workflow.** It runs on `workflow_dispatch` with the version as its
+input, on a ref that exists on `origin`:
+
+```
+gh workflow run workspace-image.yml --repo launchwrighthq/devbox --ref <branch> -f version=X.Y.Z
+```
+
+It needs no secret: `permissions: packages: write` lets `GITHUB_TOKEN` push to GHCR, and every
+action is pinned to a SHA. A cold build of every feature took 1725 s on a 24-core laptop, most
+of it downloads, so the job limit is 120 minutes. The image is 2.20 GB on the registry. The
+last line of the "Build and push" step is
+`release.image: <image>@sha256:<digest> <image key> <GB>`, and the three words after the colon
+are the line of `server/workspace/release.image`. `<GB>` is the built image's size on disk from
+`docker image inspect`, rounded up to whole GB of 10^9 bytes. A client sizes a rented VM's disk
+and a pod's container disk from it.
+`.claude/skills/release/SKILL.md` step 3 holds the release procedure.
+
+**The export refuses a stale image.** `tools/export-client.sh` exits 2 when
+`server/workspace/release.image` is missing, when its line is not those three words with a
+size of 1 to 9999 GB, and when its image key differs from the key that `release.features` and
+`release.args` give now. A fragment, the feature list or a pin that
+changed after the build therefore cannot ship beside an old digest. Run the workflow again
+and commit the new line. The export writes `release.image` and `DEVBOX_COMMIT`, the devbox
+commit, into the client tree beside `VERSION`. A rented VM clones that commit and pulls that
+digest, so its server half and its image are the client's own release.
+
+**Make the package public once, by hand.** A rental pulls the image with no login, so a private
+package refuses every rental. After the first build, open the package `devbox-workspace` in the
+packages of the `launchwrighthq` organization on GitHub, and set its visibility to public in
+its settings. GitHub cannot make a public package private again. Check it from a machine with
+no `ghcr.io` login:
+
+```
+docker pull ghcr.io/launchwrighthq/devbox-workspace@sha256:<digest>
+```
+
+The `.env.production` of a deployment directory holds no provider token for a rental, and no
+`./deploy` command builds or refreshes anything for one. The snapshot that rented Hetzner
+servers started from before is gone, with `./deploy hetzner-snapshot` and
+`hetzner/snapshot.env`. A client older than this release still asks for that snapshot, and
+refuses with exit 2 once the operator deletes it. Moving its pin to this release is the
+repair.
 
 ## Standing up a host
 
@@ -929,6 +986,15 @@ devbox server install <host>
 - `devbox-broker-check.service` and `devbox-broker-check.timer`, enabled and started. The timer
   runs `devbox-runner broker-check` every 2 minutes, which can restart `devbox-rabbitmq`.
   **The shared broker** below says when
+
+**A rented VM installs itself with `--local`.** `server/install.sh --local` runs every step on
+the machine it runs on, as root, through a local shell in place of ssh, and refuses a host
+argument beside it with exit 2. It skips two steps: the merge of root's authorized keys,
+because a rental has no root key, and the sshd rollback with its root login proof, because no
+root ssh reaches a rental. With `--workspace-image <image>@sha256:<digest>` it pulls that image
+when it is missing, and a failed pull fails the install. `devbox-image-check --local` then
+runs each probe with a local `docker run`. A deployed host never uses either form, and
+`deploy.sh` is not on the rental path. `docs/rented-targets.md` section 5 holds the boot.
 
 **Installing the server is an explicit operator action and never a side effect of
 `devbox verify`.** Clients are pinned per project. A `verify` that silently upgraded a shared

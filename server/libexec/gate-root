@@ -78,7 +78,7 @@ if [ "${1:-}" != "status" ] && [ -r "$RENTED_IDLE" ] && [ -d "$RENTED_DIR" ]; th
   # shellcheck disable=SC2034  # read by rented_enter in the sourced file
   RENTED_STATE="$RENTED_DIR"
   # shellcheck disable=SC2034  # read by rented_enter in the sourced file
-  RENTED_WHAT="rented Hetzner server"
+  RENTED_WHAT="rented server"
   exec 7>>"$RENTED_DIR/activity.lock"
   rented_enter 7 || exit 75
 fi
