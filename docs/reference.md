@@ -958,12 +958,15 @@ listed the failed files of every module.
 `devbox result` prints the newest record of this branch, else the newest of any branch: one
 line per step with its outcome, seconds and code, then the verdict. `--failed-steps` prints its
 failed steps, one per line. `--failed-files [<step>]` prints its failed test files, one per
-line. `--log <step>` prints the saved log of one step, from the runner's header
+line, then its unfinished test files, those that still ran when the gate ended, each with the
+suffix ` (unfinished)`. A failed file line is the path alone, as before, and the unfinished lines
+come for a complete and an incomplete record alike. `--log <step>` prints the saved log of one step, from the runner's header
 `== <step>: <log path>` of that run to the next one. The runner's `devbox-steps: trace`,
 `result` and `untraced` lines are left out. `--json` prints the whole record as one
 JSON object on one line: `run`, `at`, `client`, `branch`, `commit`, `target`, `scope`,
-`complete`, and `steps`, each with `name`, `key`, `outcome`, `seconds`, `code`, `mode` and
-`failed_files`. A landing script reads these and parses no text.
+`complete`, `steps`, each with `name`, `key`, `outcome`, `seconds`, `code`, `mode` and
+`failed_files`, and `unfinished_files`, each with `step` and `path`. The unfinished files are a
+key of their own, because a stopped gate has no step line for the step that still ran. A landing script reads these and parses no text.
 
 **Probing another revision.** `devbox probe <rev>` checks `<rev>` out in a worktree at
 `<git common dir>/devbox/probe`, runs each failed test file of the newest record with that
@@ -1078,7 +1081,8 @@ drifts from the config.
 worktree: it signals the older client on this machine and sends the `cancel` verb to the older
 gate's target. The cancelled gate exits 14 and prints `devbox verify: cancelled by a newer gate
 of this checkout (pid <n>)`. A gate that a SIGTERM from anything else stops exits 143 and prints
-`devbox verify: stopped by SIGTERM`. It never claims a newer gate. `devbox cancel` cancels this
+`devbox verify: stopped by SIGTERM`. It never claims a newer gate, and the next `devbox verify`
+on the same synced files resumes it (see "Resumable gates"). `devbox cancel` cancels this
 checkout's running gate the same way. A `devbox run` is never cancelled so, because lanes exist
 so that runs of one worktree run at once. A host older than the `cancel` verb gets one line, and
 the older gate there runs to its end.
@@ -1180,12 +1184,19 @@ run, so its vitest config needs no `passedFiles()`. The same directory holds
 itself and a project never names.
 
 **When a gate resumes.** Only a gate that did not return its own exit code: the watchdog
-stopped it (exit 10), the memory cap killed it (exit 7), or the client died before it returned.
-A gate that returned a failure is a result, and the next run is a full one. After a stop,
+stopped it (exit 10), the memory cap killed it (exit 7), a SIGTERM that is not a cancel by a
+newer gate stopped it (exit 143), or the client died before it returned. A gate that returned a
+failure is a result, and the next run is a full one. A cancel by a newer gate (exit 14) leaves
+its ledger to that newer gate. After a stop,
 `devbox verify` fetches the ledger with the `ledger` verb and resumes at once, on any target and
 any lane, up to `DEVBOX_MAX_RESUMES` times; each resume has its own `DEVBOX_GATE_MAX_SECONDS`. A
 client that died leaves a marker in its private directory, and the next `devbox verify` of that
-worktree resumes. A file that was running at two stops in a row is named as a possible hang.
+worktree resumes. A SIGTERM asks the client to end, so after exit 143 no resume starts in the
+same run. The client sends the `cancel` verb for its own gate, fetches the ledger, writes the
+record of the stop with the failed and the unfinished test files, and exits. The marker stays,
+and the next `devbox verify` on the same synced files resumes. MEASURED: a landing that wrapped
+the gate in its own time limit stopped it with SIGTERM, each record of those stops named no test
+file, and the agent ran the whole gate again to read what had failed. A file that was running at two stops in a row is named as a possible hang.
 `devbox verify --fresh` ignores every ledger.
 
 **A ledger belongs to one set of inputs.** Its key is a sha256 of the client version, every
@@ -1575,7 +1586,7 @@ creates a `.devbox.env`, so the client takes the local path before it reaches ss
 | `devbox verify --step <name>` | Runs only the named steps; repeat it for more. The record is partial and never makes the gate green. | A CI shard. |
 | `devbox verify --step <name> --shard <i>/<n>` | Runs shard `<i>` of `<n>` of one runner step's test files, split by the seconds the records give each file. The record is partial. | A CI job of `devbox ci matrix`. |
 | `devbox verify --plan` | Prints what each step would do, `carry`, `narrow <n> files`, `select <n> files` or `run`, and why, with one line per test file and its reason under a step that narrows or selects. Nothing runs and no host is asked. | Before a run, to see why a step runs or carries. |
-| `devbox result [--failed-steps \| --failed-files [<step>] \| --log <step> \| --json]` | Prints this checkout's newest record, one line per step with its outcome, seconds and code, then the verdict; or its failed steps or failed test files, one per line; or the saved log of one step; or the whole record as one JSON object. Exit 1 when there is no record. | A landing script that needs the failed steps and files, or the log of a step that failed. |
+| `devbox result [--failed-steps \| --failed-files [<step>] \| --log <step> \| --json]` | Prints this checkout's newest record, one line per step with its outcome, seconds and code, then the verdict; or its failed steps or failed test files, one per line, the unfinished test files after the failed ones with the suffix ` (unfinished)`; or the saved log of one step; or the whole record as one JSON object. Exit 1 when there is no record. | A landing script that needs the failed steps and files, or the log of a step that failed. |
 | `devbox probe [--local] <rev>` | Runs each failed test file of the newest record at `<rev>`, in a temporary worktree, through `devbox run` or here with `--local`, and prints `probe <step> <path> pass\|fail` per file. | A landing script that must tell a failure the branch made from one `<rev>` already had. |
 | `devbox probe --record [--local] [--from <worktree>] [--wait <s>] <files...>` | Runs the named failed test files in the current checkout, with no worktree, through `devbox run` or here with `--local`. Prints `probe <step> <path> pass\|fail` per file, then the `verify: failures {json}` line when a file fails. `--from` names the checkout whose newest record and steps file give each file its step. `--wait` waits that many seconds for the lock of another probe. | A landing script that runs the failed files of a gate again in a detached worktree of the merged base. |
 | `devbox ci matrix` | Prints the GitHub Actions matrix of `.devbox/steps`: one entry per step, and one per shard of a step with `shards=`. | The CI workflow's first job. |
@@ -1938,7 +1949,8 @@ of its own prints no watchdog line, so its 79 passes through as the gate's code,
 own 78 with no ticket line and its own 80 with no prep line do the same.
 
 A SIGTERM from anything but a newer gate of the same checkout stops `devbox verify` with 143,
-as a shell gives, and the line `devbox verify: stopped by SIGTERM`. A SIGINT on a gate that runs
+as a shell gives, and the line `devbox verify: stopped by SIGTERM`. The gate keeps its ledger,
+and the next `devbox verify` on the same synced files resumes it. A SIGINT on a gate that runs
 on this machine gives 130. Neither claims a newer gate, and strict mode passes both through.
 
 13 is off by default. `DEVBOX_STRICT_TREE` is 0 when the environment does not set it, and

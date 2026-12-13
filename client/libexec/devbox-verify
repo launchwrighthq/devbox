@@ -471,6 +471,9 @@ steps_on_term() {
   devbox_cancel_on_term "$HISTORY_SLUG" || rc=$?
   stop="stopped by SIGTERM"
   [ "$rc" != 14 ] || stop="$DEVBOX_CANCEL_REASON"
+  # Guarded, because a TERM can come before ledger_after_term is defined. A
+  # cancel (14) fetches nothing: the newer gate that sent it reads the marker.
+  [ "$rc" = 14 ] || ! declare -F ledger_after_term >/dev/null || ledger_after_term
   [ -z "$STEPS_RAW" ] || steps_record_finish "$STEPS_RAW" 0 0 "$stop"
   [ "$rc" != 14 ] || devbox_die 14
   GATE_OWNS_EXIT=1
@@ -2355,7 +2358,9 @@ fi
 # workspace. This client keeps a marker per worktree, <private dir>/ledgers/
 # <lane-1 slug>.open, from `go` until the gate returns its own exit code. A
 # marker that remains names a gate that never returned: a watchdog stop (10),
-# a memory kill (7), or a client that died or lost its session. Each line of
+# a memory kill (7), a SIGTERM that was not a cancel (143), or a client that
+# died or lost its session. A cancel by a newer gate (14) leaves it to that
+# newer gate. Each line of
 # the marker is a name, a tab and a value:
 #
 #   target <name>      the target that ran the gate
@@ -2653,6 +2658,24 @@ ledger_after_stop() {
   devbox_runfile_remove
   steps_before_exec
   exec bash "$_here/devbox-verify" ${again[@]+"${again[@]}"}
+}
+
+# After a SIGTERM that is not a cancel by a newer gate (exit 143), from the TERM
+# trap: the gate did not return its own code, so the marker stays and the next
+# `devbox verify` on the same files resumes it, as after exit 10 or 7. No resume
+# starts here: the signal asked this process to end. The ledger is fetched now,
+# so the record of the stop names the failed and the unfinished test files.
+# MEASURED: a landing that wrapped the gate in its own time limit stopped it
+# with SIGTERM, each record named no file, and the agent ran the whole gate
+# again to read its output. A fetch that fails keeps the marker unfetched, and
+# the next run fetches the ledger itself.
+# shellcheck disable=SC2317  # reached through the TERM trap, never by name
+ledger_after_term() {
+  [ "$LEDGER_MARKED" = 1 ] || return 0
+  devbox_target_use "$TARGET" >/dev/null 2>&1 || return 0
+  ledger_fetch "$TARGET" "$SLUG" "the record of this stop names no test file" || return 0
+  STEPS_LEDGER="$LEDGER_COPY"
+  printf 'fetched\n' >>"$LEDGER_MARK"
 }
 
 # After the gate returned its own code: fetch the ledger once and warn when it
