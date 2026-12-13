@@ -10,8 +10,10 @@
 # and triggers and its VPN condition, every secret it reads being a key of
 # the template's .env.example, which ./deploy secrets pushes, its env-file step
 # run with a filled, an empty and an absent alert URL and an empty gate
-# password, and the shellcheck line of verify being the AGENTS.md command word
-# for word. Parsed with grep and awk, so the suite needs no YAML reader.
+# password, the shellcheck line of verify being the AGENTS.md command word
+# for word, and the workspace image workflow's one write grant, its one secret
+# and its two steps run against a fake docker. Parsed with grep and awk, so the
+# suite needs no YAML reader.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit
 # shellcheck source=tests/lib.sh
@@ -69,7 +71,14 @@ for wf in "$W"/*.yml "$DEPLOY" "$GATE"; do
   unpinned="$(grep -vE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9]' <<<"$uses" || true)"
   assert_eq "" "$unpinned" "$n pins every action to a 40-character commit, with its tag in a comment"
   assert_ok "$n sets top-level permissions to contents: read" has_lines "$wf" "permissions:" "  contents: read" ""
-  assert_fail "$n grants no write permission" grep -qE '^[[:space:]]+[a-z-]+: write' "$wf"
+  # The workspace image workflow pushes to GHCR, and its one job holds the one
+  # write grant, checked with that workflow below.
+  if [ "$wf" = "$W/workspace-image.yml" ]; then
+    assert_eq "      packages: write" "$(grep -E '^[[:space:]]+[a-z-]+: write' "$wf")" \
+      "$n grants one write permission, packages, to its job"
+  else
+    assert_fail "$n grants no write permission" grep -qE '^[[:space:]]+[a-z-]+: write' "$wf"
+  fi
   text="$(run_text "$wf")"
   assert_ok "$n has run steps, so the checks below read something" test -n "$text"
   # An expression in a run line is pasted into the script before the shell
@@ -207,6 +216,16 @@ assert_eq "$(seq -s, 1 "${shard_count:-0}")" "$matrix" "the shard matrix lists e
 assert_ok "each shard job reads its shard from the matrix" grep -qxF '          SHARD: ${{ matrix.shard }}' "$VERIFY"
 # shellcheck disable=SC2016  # the run line's own text, which the runner's shell expands
 assert_ok "verify runs the export check" contains 'bash tools/export-client.sh "$(mktemp -d)"' "$text"
+# The escape lets the export check pass before the first release image exists.
+# Once release.image is committed, a release.image that went missing must fail
+# CI, so the escape goes in the same commit.
+if [ -e "$REPO/server/workspace/release.image" ]; then
+  assert_fail "with release.image committed, the export check sets no DEVBOX_EXPORT_ALLOW_NO_IMAGE" \
+    grep -q 'DEVBOX_EXPORT_ALLOW_NO_IMAGE' "$VERIFY"
+else
+  assert_ok "with no release.image yet, the export check sets DEVBOX_EXPORT_ALLOW_NO_IMAGE" \
+    has_lines "$VERIFY" "      - name: Export check" "        env:" '          DEVBOX_EXPORT_ALLOW_NO_IMAGE: "1"'
+fi
 assert_ok "verify installs the pinned shellcheck 0.9.0 release" contains "shellcheck-v0.9.0.linux.x86_64.tar.xz" "$text"
 assert_ok "checked against its sha256" contains "700324c6dd0ebea0117591c6cc9d7350d9c7c5c287acbad7630fa17b1d4d9e2f" "$text"
 # shellcheck disable=SC2016  # the literal text of a workflow expression
@@ -223,6 +242,124 @@ while IFS= read -r f; do
     assert_ok "$rel is named in the shellcheck command" contains " $rel " "$words"
   fi
 done < <(find "$REPO/infra" -type f | sort)
+# server/workspace/ has no glob either: its Dockerfiles and probes are not shell.
+while IFS= read -r f; do
+  rel="${f#"$REPO"/}"
+  assert_ok "$rel is named in the shellcheck command" contains " $rel " "$words"
+done < <(find "$REPO/server/workspace" -maxdepth 1 -name '*.sh' -type f | sort)
+
+# ── the workspace image workflow ─────────────────────────────────────────────
+#
+# It holds the only write grant in this repository, packages: write, to push
+# the release image every rental pulls. The image key it labels the image with
+# is the one tools/export-client.sh compares, so the workflow computes it with
+# server/workspace/image-key.sh and nothing else. Its two steps then run here
+# against a fake docker, as the runner would run them.
+IMAGE_WF="$W/workspace-image.yml"
+assert_ok "the workspace image workflow exists" test -f "$IMAGE_WF"
+iw="$(cat "$IMAGE_WF" 2>/dev/null)"
+itext="$(run_text "$IMAGE_WF" 2>/dev/null)"
+assert_ok "it runs on workflow_dispatch" has_line "  workflow_dispatch:" "$iw"
+assert_ok "with a required string input, version" \
+  has_lines "$IMAGE_WF" "      version:" "*" "        required: true" "        type: string"
+assert_fail "and on no push, schedule or pull request, so only a release builds it" \
+  grep -qE '^  (push|schedule|pull_request|pull_request_target|workflow_run):' "$IMAGE_WF"
+assert_ok "its job has a 120-minute limit" has_line "    timeout-minutes: 120" "$iw"
+assert_ok "its job reads contents and writes packages, and nothing more" \
+  has_lines "$IMAGE_WF" "    permissions:" "      contents: read" "      packages: write" ""
+assert_eq "GITHUB_TOKEN" "$(grep -oE 'secrets\.[A-Za-z_]+' "$IMAGE_WF" | sort -u | sed 's/^secrets\.//')" \
+  "the one secret it reads is the job's own GITHUB_TOKEN"
+# shellcheck disable=SC2016  # the literal text of a workflow expression
+assert_ok "the version input reaches the script through env" \
+  has_line '          VERSION: ${{ inputs.version }}' "$iw"
+# shellcheck disable=SC2016  # the run line's own text, which the runner's shell expands
+assert_ok "it renders and keys the image with image-key.sh" \
+  contains 'bash server/workspace/image-key.sh release "$RUNNER_TEMP/image"' "$itext"
+assert_fail "and hashes nothing itself, so no second copy of the key exists" contains 'sha256sum' "$itext"
+assert_ok "the token reaches docker login on stdin, never in an argv" contains '--password-stdin' "$itext"
+
+# The text of one named step's run block, into a file of its own.
+step_script() {
+  awk -v want="      - name: $2" '
+    $0 == want { on = 1; next }
+    on && /^      - (name|uses):/ { exit }
+    on { print }
+  ' "$1" >"$3.yml"
+  run_text "$3.yml" >"$3"
+}
+IW_TMP="$(mktemp -d)" || { echo "mktemp -d failed" >&2; exit 1; }
+mkdir -p "$IW_TMP/bin" "$IW_TMP/runner"
+cat >"$IW_TMP/bin/docker" <<'STUB'
+#!/bin/bash
+printf 'docker %s\n' "$*" >>"$DOCKER_LOG"
+case "$1" in
+  login) printf 'stdin %s\n' "$(cat)" >>"$DOCKER_LOG" ;;
+  image) [ "$2 $3 $4" = "inspect --format {{.Size}}" ] || exit 1
+         printf '%s\n' "${IMAGE_BYTES-2200000001}" ;;
+  push)  printf 'The push refers to repository [ghcr.io/launchwrighthq/devbox-workspace]\n'
+         [ -z "${NO_DIGEST-}" ] || exit 0
+         printf '%s: digest: sha256:%s size: 4321\n' "${2##*:}" "$(printf 'ab%.0s' $(seq 32))" ;;
+esac
+exit 0
+STUB
+chmod +x "$IW_TMP/bin/docker"
+step_script "$IMAGE_WF" "Render and key" "$IW_TMP/key.sh"
+step_script "$IMAGE_WF" "Build and push" "$IW_TMP/push.sh"
+assert_ok "the Render and key step has a script" test -s "$IW_TMP/key.sh"
+assert_ok "the Build and push step has a script" test -s "$IW_TMP/push.sh"
+iw_env=(RUNNER_TEMP="$IW_TMP/runner" GITHUB_OUTPUT="$IW_TMP/output" GITHUB_STEP_SUMMARY="$IW_TMP/summary"
+  GITHUB_ACTOR=fixture-actor DOCKER_LOG="$IW_TMP/docker.log" PATH="$IW_TMP/bin:$PATH")
+: >"$IW_TMP/output"; : >"$IW_TMP/docker.log"
+iw_rc=0
+(cd "$REPO" && env "${iw_env[@]}" bash "$IW_TMP/key.sh") >/dev/null 2>"$IW_TMP/err" || iw_rc=$?
+assert_eq "0" "$iw_rc" "the Render and key step exits 0 on this checkout's release files"
+[ "$iw_rc" = 0 ] || cat "$IW_TMP/err"
+iw_key="$(sed -n 's/^key=//p' "$IW_TMP/output")"
+assert_eq "$(bash "$REPO/server/workspace/image-key.sh" release "$IW_TMP/again" 2>/dev/null)" "$iw_key" \
+  "and its key output is image-key.sh's release key"
+iw_rc=0
+iw_out="$(cd "$REPO" && env "${iw_env[@]}" VERSION=4.11.0 IMAGE_KEY="$iw_key" GITHUB_TOKEN=fixture-token \
+  bash "$IW_TMP/push.sh" 2>"$IW_TMP/err")" || iw_rc=$?
+assert_eq "0" "$iw_rc" "the Build and push step exits 0 against a fake docker"
+[ "$iw_rc" = 0 ] || cat "$IW_TMP/err"
+iw_ref="ghcr.io/launchwrighthq/devbox-workspace@sha256:$(printf 'ab%.0s' $(seq 32))"
+assert_eq "release.image: $iw_ref $iw_key 3" "$(tail -n 1 <<<"$iw_out")" \
+  "it prints the line release.image takes, the digest, the key and 2200000001 bytes rounded up to 3 GB"
+assert_ok "and writes it into the job summary" grep -qxF "$iw_ref $iw_key 3" "$IW_TMP/summary"
+assert_ok "it reads the size of the image it built" \
+  grep -qxF "docker image inspect --format {{.Size}} ghcr.io/launchwrighthq/devbox-workspace:4.11.0" "$IW_TMP/docker.log"
+assert_ok "it builds with the key as the devbox.dockerfile label" \
+  grep -qF -- "--label devbox.dockerfile=$iw_key" "$IW_TMP/docker.log"
+assert_ok "and with each pin of release.args as a build argument" \
+  grep -qF -- "--build-arg $(head -n 1 "$REPO/server/workspace/release.args")" "$IW_TMP/docker.log"
+assert_ok "it pushes the version tag" grep -qxF "docker push ghcr.io/launchwrighthq/devbox-workspace:4.11.0" "$IW_TMP/docker.log"
+assert_ok "the token went to docker login on stdin" grep -qxF "stdin fixture-token" "$IW_TMP/docker.log"
+assert_eq "1" "$(grep -c 'fixture-token' "$IW_TMP/docker.log")" "and into no docker argv"
+iw_rc=0
+iw_out="$(cd "$REPO" && env "${iw_env[@]}" VERSION=4.11.0 IMAGE_KEY="$iw_key" GITHUB_TOKEN=fixture-token \
+  IMAGE_BYTES=2000000000 bash "$IW_TMP/push.sh" 2>"$IW_TMP/err")" || iw_rc=$?
+assert_eq "0" "$iw_rc" "an image of exactly 2000000000 bytes passes the step"
+assert_eq "release.image: $iw_ref $iw_key 2" "$(tail -n 1 <<<"$iw_out")" \
+  "a size of exactly 2 GB stays 2, with no rounding up"
+for bad in '' '0' '2.2GB'; do
+  iw_rc=0
+  (cd "$REPO" && env "${iw_env[@]}" VERSION=4.11.0 IMAGE_KEY="$iw_key" GITHUB_TOKEN=fixture-token IMAGE_BYTES="$bad" \
+    bash "$IW_TMP/push.sh") >/dev/null 2>"$IW_TMP/err" || iw_rc=$?
+  assert_eq "1" "$iw_rc" "a size '$bad' that is no byte count fails the step"
+  assert_ok "and says so" grep -q 'which is no byte count' "$IW_TMP/err"
+done
+iw_rc=0
+(cd "$REPO" && env "${iw_env[@]}" VERSION=4.11.0 IMAGE_KEY="$iw_key" GITHUB_TOKEN=fixture-token NO_DIGEST=1 \
+  bash "$IW_TMP/push.sh") >/dev/null 2>"$IW_TMP/err" || iw_rc=$?
+assert_eq "1" "$iw_rc" "a push that prints no digest fails the step"
+assert_ok "and says so" grep -q 'printed no digest' "$IW_TMP/err"
+for bad in '4.11' '4.11.0;id' ''; do
+  iw_rc=0
+  (cd "$REPO" && env "${iw_env[@]}" VERSION="$bad" IMAGE_KEY="$iw_key" GITHUB_TOKEN=fixture-token \
+    bash "$IW_TMP/push.sh") >/dev/null 2>&1 || iw_rc=$?
+  assert_eq "2" "$iw_rc" "a version '$bad' that is not X.Y.Z exits 2 before any docker call"
+done
+rm -rf "$IW_TMP"
 
 # ── the shared gate workflow ─────────────────────────────────────────────────
 #
@@ -416,9 +553,11 @@ assert_eq "1" "$gate_rc" "a client with no devbox ci cache fails"
 assert_ok "and the error names the release that added it" contains "arrived in 4.1.0" "$gate_out"
 
 # The export places the workflow where GitHub serves it, with the major of
-# VERSION, and keeps no copy of the placeholder in the client tree.
+# VERSION, and keeps no copy of the placeholder in the client tree. The escape
+# is the CI export check's: before the first release image exists, the export
+# refuses a checkout with no release.image, and this check is about gate.yml.
 if command -v jq >/dev/null 2>&1; then
-  bash "$REPO/tools/export-client.sh" "$GATE_TMP/export" >/dev/null 2>&1
+  DEVBOX_EXPORT_ALLOW_NO_IMAGE=1 bash "$REPO/tools/export-client.sh" "$GATE_TMP/export" >/dev/null 2>&1
   assert_ok "the export writes .github/workflows/gate.yml" test -f "$GATE_TMP/export/.github/workflows/gate.yml"
   read -r release <"$REPO/VERSION"
   assert_eq "$(sed "s/@MAJOR@/${release%%.*}/g" "$GATE")" "$(cat "$GATE_TMP/export/.github/workflows/gate.yml")" \

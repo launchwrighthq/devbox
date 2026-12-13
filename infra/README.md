@@ -1,13 +1,13 @@
 # infra
 
 The operator tools of devbox. They create a deployment directory, deploy its targets, push its
-CI secrets, write a developer's `.devbox.env`, and build the Hetzner snapshot. devbox holds no
-state: the secrets, the targets and the CI workflow of one operator live in a deployment
-directory, which the operator may push as a private repository.
+CI secrets, write a developer's `.devbox.env`, and take a host out of service and back. devbox
+holds no state: the secrets, the targets and the CI workflow of one operator live in a
+deployment directory, which the operator may push as a private repository.
 
 | Path | Job |
 |---|---|
-| `deploy` | the operator CLI: `init`, a deploy of one target, several or `--all`, `secrets`, `client-env`, `hetzner-snapshot`, `drain`, `undrain`, `drain-status`, `restart` |
+| `deploy` | the operator CLI: `init`, a deploy of one target, several or `--all`, `secrets`, `client-env`, `drain`, `undrain`, `drain-status`, `restart` |
 | `read.sh` | sourced: the one reader of a deployment directory, its target files and its `.env.production` |
 | `bootstrap.sh` | the host part `server/install.sh` does not own: fail2ban, and the firewall |
 | `ci-ssh` | run by the deploy workflow: the deploy key, an ssh config and a known_hosts on the runner |
@@ -40,7 +40,6 @@ The directory then holds:
 | `.gitignore` | `.env.production` and `.devbox/` |
 | `.env.example` | the master of `.env.production`: every key name, no value |
 | `targets/example.env.example` | every key of a target file, with a comment on each |
-| `hetzner/snapshot.env` | the `deploy.sh --config` file of the Hetzner snapshot, and its build server's type and location |
 | `.github/workflows/deploy.yml` | the CI deploy |
 
 `infra/deploy` run with no `DEVBOX_DEPLOY_DIR`, for any command but `init`, exits 2 with:
@@ -275,37 +274,6 @@ refused", never a silent skip. Under `DEVBOX_STRICT=1` that exit is 75. The fail
 not count a refused gate password, so a client that retries with the old value is not banned,
 and the exit stays "refused". A ban would reject the connection, and the client would report
 the target unreachable (3, or 67 under strict mode) instead.
-
-## The Hetzner snapshot
-
-A rented Hetzner server starts from a snapshot labelled `devbox=workspace` (README "Rented
-Hetzner target"). Build it, and build it again after each deploy that changes the image or the
-server half. A target deploy does not build it, and its last line names this step:
-
-```sh
-./deploy hetzner-snapshot --dry-run
-./deploy hetzner-snapshot
-```
-
-It reads `HCLOUD_TOKEN` from `.env.production`. Use a Hetzner project that holds devbox alone,
-because every rented server carries a token of that project. The build:
-
-1. registers an ssh key made for this build through the API, and makes a host key that the
-   server receives in its user data, so the first ssh trusts nothing on first use;
-2. creates a server from `debian-13`, the release `server/install.sh` is proven on, with the type and
-   location in `hetzner/snapshot.env`;
-3. runs `bootstrap.sh` and then `deploy.sh --config hetzner/snapshot.env --yes` on it. `--yes`
-   is always given, because the server is new and holds no workspace;
-4. locks `devbox-gate`, removes root's authorized keys, the cloud-init state and the machine
-   id, so each rented server boots as a new machine, and powers the server off;
-5. creates the snapshot, labelled `devbox=workspace`, and prints its id;
-6. deletes the build server and the ssh key, and then every older `devbox=workspace`
-   snapshot. Each delete is confirmed by a not-found read.
-
-A build that fails deletes its server and its ssh key, takes no snapshot and keeps every older
-one. `--dry-run` reads the snapshot list and prints the plan; it creates and deletes nothing.
-A running rented server keeps its image until it deletes itself; `devbox hetzner down` in its
-checkout moves that worktree to the new snapshot at once.
 
 ## Take a host out of service
 

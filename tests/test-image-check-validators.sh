@@ -133,7 +133,7 @@ assert_eq "2" "$rc" "an image name holding a newline is refused, because a newli
 assert_ok "and it never reached a remote shell" nothing_was_sent
 
 # The EMPTY image name, which is the first arm of that same case statement. No
-# argument can reach it: `IMAGE="${2:-...}"` reads an empty second argument as an
+# argument can reach it: `IMAGE="${1:-...}"` reads an empty image argument as an
 # absent one, so an empty value resolves to the default instead of being refused.
 # What is asserted is therefore the property that arm exists for, which is that
 # no empty word is ever interpolated into `docker run --rm $IMAGE sh -c ...`. An

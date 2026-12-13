@@ -29,9 +29,20 @@ done
 [ -n "$DEVBOX_LIB" ] || { echo "devbox-image-check: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; exit 2; }
 # shellcheck source=/dev/null
 source "$DEVBOX_LIB"
-HOST="${1:?usage: devbox-image-check <ssh-host> [image] [feature...]}"
+USAGE="usage: devbox-image-check <ssh-host>|--local [image] [feature...]"
+# --local checks the image on the machine this runs on. A rented VM checks its
+# own pulled image at boot, and no ssh from a laptop reaches it as root, so an
+# ssh to itself would need a root key the rental does not have.
+LOCAL=0
+if [ "${1:-}" = --local ]; then
+  LOCAL=1
+  HOST="$(uname -n)"
+else
+  HOST="${1:?$USAGE}"
+fi
+shift
 
-# Image precedence, highest first: the second argument, the environment,
+# Image precedence, highest first: the image argument, the environment,
 # /etc/devbox/config, then the default. The config file is read in a SUBSHELL
 # and only the image name comes back, because that file assigns
 # DEVBOX_WORKSPACE_IMAGE unconditionally and would otherwise overwrite what the
@@ -44,7 +55,7 @@ HOST="${1:?usage: devbox-image-check <ssh-host> [image] [feature...]}"
 # LAPTOP's and not the remote host's. A laptop usually has no
 # /etc/devbox/config, which is why the argument comes first: it is the form a
 # laptop actually has, and it lets one laptop check two hosts running two
-# different images.
+# different images. Under --local the file read is the checked host's own.
 #
 # The default names no machine. An image named after one host is wrong on every
 # other host, and this repository is published; a deployed host keeps its own
@@ -54,7 +65,7 @@ config_image="$(
   [ -r /etc/devbox/config ] && . /etc/devbox/config
   printf '%s' "${DEVBOX_WORKSPACE_IMAGE:-devbox-workspace-base:latest}"
 )"
-IMAGE="${2:-${DEVBOX_WORKSPACE_IMAGE:-$config_image}}"
+IMAGE="${1:-${DEVBOX_WORKSPACE_IMAGE:-$config_image}}"
 
 # The name is interpolated into a remote shell command below, so it is checked
 # against the character set a Docker reference can actually use. Anything else
@@ -109,8 +120,8 @@ fi
 # deployment never built.
 FEATURES=""
 features_origin=""
-if [ "$#" -gt 2 ]; then
-  shift 2
+if [ "$#" -gt 1 ]; then
+  shift
   FEATURES="$*"
   features_origin="the arguments after the image"
 elif [ -n "${DEVBOX_FEATURES+x}" ]; then
@@ -226,7 +237,16 @@ printf 'features %s (from %s)\n' "${FEATURES:-none, so the base alone}" "$featur
 # ever reach that remote root shell, and each is checked against a character set
 # first. A version string is never sent at all: the binary reports its version,
 # the output comes back here, and the comparison happens on this machine.
-in_image() { ssh -o BatchMode=yes "$HOST" "docker run --rm $IMAGE $*"; }
+#
+# --local hands the same command string to a local bash, so the words are
+# parsed by one shell in both modes and a probe that passes here passes over ssh.
+in_image() {
+  if [ "$LOCAL" = 1 ]; then
+    bash -c "docker run --rm $IMAGE $*"
+  else
+    ssh -o BatchMode=yes "$HOST" "docker run --rm $IMAGE $*"
+  fi
+}
 
 fail=0
 run_probe() {

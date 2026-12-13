@@ -30,6 +30,9 @@ for f in "$T/server/install.sh" "$T/server/bin/devbox-image-check" "$T/server/wo
   printf '#!/bin/bash\nexit 99\n' >"$f"
   chmod +x "$f"
 done
+# The real key tool: deploy.sh builds its build-arg string with it before the
+# first connection, and a stub there would refuse every case for that reason.
+cp "$REPO/server/workspace/image-key.sh" "$T/server/workspace/image-key.sh"
 printf 'FROM debian:trixie-slim\n' >"$T/server/workspace/Dockerfile.base"
 printf '# a fragment with no build argument\nRUN true\n' >"$T/server/workspace/features/alpha.Dockerfile"
 printf '# a fragment with no build argument\nRUN true\n' >"$T/server/workspace/features/beta.Dockerfile"

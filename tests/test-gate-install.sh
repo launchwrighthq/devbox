@@ -305,6 +305,32 @@ assert_ok "and the refusal names the missing line" contains "has no 'Include /et
   "${out//$ROOTFS/}"
 assert_fail "and sshd is never touched" grep -q '^sshd\|^systemctl' "$STUB_LOG"
 
+# --local sends the same script with a second argument 0. No root login over
+# ssh reaches a rented VM, so an armed timer would put the drop-in back 120 s
+# after the reload and take the gate account's password login with it.
+fresh_etc "$INCLUDE"
+mkdir -p "$(dirname "$DROPIN")"
+printf '# the drop-in of an earlier install\n' >"$DROPIN"
+out="$(replay "$SSHD" 120 0)"; rc=$?
+assert_eq "0" "$rc" "the unarmed sshd script succeeds when sshd -t passes"
+assert_ok "and writes the new drop-in" grep -qxF "    ForceCommand /usr/local/bin/devbox-gate" "$DROPIN"
+assert_ok "sshd -t ran" grep -q '^sshd -t' "$STUB_LOG"
+assert_ok "and ssh was reloaded" grep -q '^systemctl reload ssh' "$STUB_LOG"
+assert_fail "but no rollback timer was armed" grep -q '^systemd-run' "$STUB_LOG"
+assert_fail "and no copy is left for a rollback that never comes" \
+  test -e "$ROOTFS/etc/ssh/sshd_config.d/.10-devbox.conf.prev"
+assert_ok "and it says so" contains "no rollback armed" "$out"
+
+fresh_etc "$INCLUDE"
+out="$(replay "${SSHD//systemd-run/systemd-run-absent-fixture}" 120 0)"; rc=$?
+assert_eq "0" "$rc" "the unarmed script needs no systemd-run"
+
+fresh_etc "$INCLUDE"
+out="$(FAKE_SSHD_RC=255 replay "$SSHD" 120 0)"; rc=$?
+assert_eq "1" "$rc" "the unarmed script still stops on a drop-in that fails sshd -t"
+assert_fail "and removes it" test -e "$DROPIN"
+assert_fail "and never reloads ssh" grep -q '^systemctl reload' "$STUB_LOG"
+
 # ── root's keys, outside root's home ─────────────────────────────────────────
 #
 # The incident: `rsync -a --delete <checkout>/ <host>:/root/<dir>/../`, a target

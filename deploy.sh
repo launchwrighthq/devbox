@@ -80,11 +80,12 @@ IMAGE_CHECK="$ROOT/server/bin/devbox-image-check"
 FEATURES_DIR="$ROOT/server/workspace/features"
 BASE_DOCKERFILE="$ROOT/server/workspace/Dockerfile.base"
 RENDER="$ROOT/server/workspace/render.sh"
+IMAGE_KEY_TOOL="$ROOT/server/workspace/image-key.sh"
 
 # Named one at a time. A checkout missing one of these is a partial clone or a
 # half-applied update, and "no such file or directory" three steps into a
 # provision is a worse message than this one.
-for p in "$INSTALL" "$IMAGE_CHECK" "$RENDER" "$BASE_DOCKERFILE" "$FEATURES_DIR"; do
+for p in "$INSTALL" "$IMAGE_CHECK" "$RENDER" "$IMAGE_KEY_TOOL" "$BASE_DOCKERFILE" "$FEATURES_DIR"; do
   [ -e "$p" ] || { echo "deploy.sh: this checkout has no $p, so it cannot deploy a devbox" >&2; exit 2; }
 done
 
@@ -672,13 +673,19 @@ fi
 # in it passed require_value above: no space, quote or shell metacharacter can be
 # in either half of a NAME=VALUE here. server/install.sh quotes the image name
 # into a remote command the same way, for the same reason.
-BUILD_ARG_STR=""
-if [ "${#ARG_NAME[@]}" -gt 0 ]; then
+#
+# server/workspace/image-key.sh builds the string, because the image key below
+# hashes it, and the release export computes that key for the release image: a
+# second copy of the format here would give a key no host's label matches.
+build_arg_pairs() {
+  local i
+  [ "${#ARG_NAME[@]}" -gt 0 ] || return 0
   for i in "${!ARG_NAME[@]}"; do
-    [ -n "${ARG_VALUE[$i]}" ] || continue
-    BUILD_ARG_STR="$BUILD_ARG_STR --build-arg '${ARG_NAME[$i]}=${ARG_VALUE[$i]}'"
+    printf '%s=%s\n' "${ARG_NAME[$i]}" "${ARG_VALUE[$i]}"
   done
-fi
+}
+BUILD_ARG_STR="$(build_arg_pairs | bash "$IMAGE_KEY_TOOL" build-args)" \
+  || { echo "deploy.sh: server/workspace/image-key.sh refused the build arguments (its message is above)" >&2; exit 2; }
 
 # The pool's two capacity settings, read, checked, PASSED to server/install.sh
 # and recorded on the host. They were read, checked, printed and applied NOWHERE
@@ -1322,7 +1329,10 @@ step "building $IMAGE on $HOST"
 # the image every time: single steps of a build took minutes each, because the
 # host's disk rescue had pruned the build cache, and the build was most of the
 # deploy's wall clock. The image proof below still runs.
-IMAGE_KEY="$({ cat "$TMP/Dockerfile"; printf '%s\n' "$BUILD_ARG_STR"; } | sha256sum | cut -d' ' -f1)"
+# server/workspace/image-key.sh computes it, the one copy the release image's
+# key is computed with too.
+IMAGE_KEY="$(build_arg_pairs | bash "$IMAGE_KEY_TOOL" key "$TMP/Dockerfile")" \
+  || { echo "deploy.sh: server/workspace/image-key.sh could not compute the image key (its message is above)" >&2; exit 1; }
 # An image that does not exist yet, or a host that cannot answer, reads as no
 # label, and the build below runs, as it did before this check.
 image_key_now="$("${SSH[@]}" "docker image inspect -f '{{index .Config.Labels \"devbox.dockerfile\"}}' '$IMAGE'" 2>/dev/null)" \

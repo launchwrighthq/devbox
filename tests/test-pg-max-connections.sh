@@ -291,6 +291,8 @@ T="$TMP/checkout"
 mkdir -p "$T/server/bin" "$T/server/workspace/features"
 cp "$REPO/deploy.sh" "$T/deploy.sh"
 cp "$REPO/server/workspace/render.sh" "$T/server/workspace/render.sh"
+# The real key tool too: deploy.sh builds its build-arg string and the image key with it.
+cp "$REPO/server/workspace/image-key.sh" "$T/server/workspace/image-key.sh"
 printf 'FROM debian:trixie-slim\nRUN true\n' >"$T/server/workspace/Dockerfile.base"
 printf '# a fragment with no build argument\nRUN true\n' >"$T/server/workspace/features/alpha.Dockerfile"
 printf 'alpha\n' >"$T/server/workspace/features/alpha.probe"

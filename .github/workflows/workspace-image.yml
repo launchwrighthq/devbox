@@ -1,0 +1,97 @@
+# The release's workspace image: every feature of server/workspace/release.features, built
+# with the pins of server/workspace/release.args, labelled with its image key and pushed to
+# ghcr.io/launchwrighthq/devbox-workspace:<version>. Every rental pulls it by digest.
+# A cold build of every feature took 1725 s on a laptop, most of it downloads, so the job
+# limit is 120 minutes. The last line of the "Build and push" step is the line
+# server/workspace/release.image takes, the digest, the image key and the size on disk in GB;
+# tools/export-client.sh refuses a release without it.
+# Actions are pinned to a SHA, and the only secret is the job's own GITHUB_TOKEN.
+name: workspace-image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The release version the image is tagged with, such as 4.11.0
+        required: true
+        type: string
+
+concurrency:
+  group: workspace-image
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    # packages: write is the push to GHCR, granted to this job alone.
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The image holds a JDK, the Android SDK and a browser's dependencies, 2.2 GB
+      # compressed on the registry, and the build keeps its layers beside it. The runner's
+      # own SDKs under these paths are not used by this job, and removing them gives the
+      # build room before it starts rather than a "no space left on device" after an hour.
+      - name: Free disk
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The key, the Dockerfile and the build arguments come from image-key.sh, the one copy
+      # deploy.sh and the export check compute the key with. A key computed here by a second
+      # copy would label an image the export check then refuses.
+      - name: Render and key
+        id: key
+        run: |
+          set -euo pipefail
+          key="$(bash server/workspace/image-key.sh release "$RUNNER_TEMP/image")"
+          printf 'key=%s\n' "$key" >>"$GITHUB_OUTPUT"
+
+      # The input arrives through env, never pasted into the script: a version that held shell
+      # text would otherwise run as code with a token that can push packages.
+      - name: Build and push
+        env:
+          VERSION: ${{ inputs.version }}
+          IMAGE_KEY: ${{ steps.key.outputs.key }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/launchwrighthq/devbox-workspace
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "workspace-image: version '$VERSION' is not X.Y.Z" >&2; exit 2; }
+          [[ "$IMAGE_KEY" =~ ^[0-9a-f]{64}$ ]] || { echo "workspace-image: the image key '$IMAGE_KEY' is not a sha256" >&2; exit 2; }
+          args=()
+          while IFS= read -r kv; do args+=(--build-arg "$kv"); done <"$RUNNER_TEMP/image/build-args"
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$image:$VERSION" \
+            --label "devbox.dockerfile=$IMAGE_KEY" \
+            --label "org.opencontainers.image.source=https://github.com/launchwrighthq/devbox" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            "${args[@]}" -f "$RUNNER_TEMP/image/Dockerfile" "$RUNNER_TEMP/image"
+          # The size on disk, in whole GB of 10^9 bytes rounded up, is the third word of the
+          # line. A client checks a VM type's disk against it and sizes a RunPod container disk
+          # from it; without it, the VM check knows only the 40 GB margin, and a type too small
+          # for the unpacked image fails its pull after the boot is billed. 10^9 bytes, not
+          # 2^30, so the rounding never gives a count below the image's real size.
+          bytes="$(docker image inspect --format '{{.Size}}' "$image:$VERSION")"
+          [[ "$bytes" =~ ^[1-9][0-9]*$ ]] || { echo "workspace-image: docker image inspect gave the size '$bytes' for $image:$VERSION, which is no byte count" >&2; exit 1; }
+          size_gb=$(( (bytes + 999999999) / 1000000000 ))
+          # The digest comes from the push's own "digest: sha256:..." line, the manifest the
+          # registry stored. A local image store keeps no registry digest under every storage
+          # driver, and a rental pulls exactly what this line names.
+          push_out="$(docker push "$image:$VERSION")"
+          printf '%s\n' "$push_out"
+          digest="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' <<<"$push_out" | tail -n 1)"
+          ref="$image@$digest"
+          [[ "$ref" =~ ^ghcr\.io/launchwrighthq/devbox-workspace@sha256:[0-9a-f]{64}$ ]] || { echo "workspace-image: the push of $image:$VERSION printed no digest" >&2; exit 1; }
+          docker logout ghcr.io
+          printf '### server/workspace/release.image\n\n```\n%s %s %s\n```\n' "$ref" "$IMAGE_KEY" "$size_gb" >>"$GITHUB_STEP_SUMMARY"
+          printf 'release.image: %s %s %s\n' "$ref" "$IMAGE_KEY" "$size_gb"

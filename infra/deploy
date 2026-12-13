@@ -1,12 +1,12 @@
 #!/bin/bash
 # The operator CLI of devbox: create a deployment directory, deploy its targets,
-# push its CI secrets, write a consumer's .devbox.env, build the Hetzner
-# snapshot, and take one host out of service and back.
+# push its CI secrets, write a consumer's .devbox.env, and take one host
+# out of service and back.
 #
 # devbox holds code and no state. Every command but init reads the deployment
-# directory DEVBOX_DEPLOY_DIR names: targets/<name>.env, .env.production and
-# hetzner/snapshot.env. The ./deploy wrapper that init writes there sets it, and
-# runs this file from the devbox commit the directory pins.
+# directory DEVBOX_DEPLOY_DIR names: targets/<name>.env and .env.production.
+# The ./deploy wrapper that init writes there sets it, and runs this file from
+# the devbox commit the directory pins.
 #
 # A deploy runs every target at once, and these steps for each one, in this
 # order, and every step is idempotent:
@@ -43,7 +43,6 @@ usage: infra/deploy init <dir>
        infra/deploy <target>... | --all  [--dry-run] [--yes]
        infra/deploy secrets [--dry-run]
        infra/deploy client-env <consumer checkout> [--targets a,b] [--rent runpod,hetzner]
-       infra/deploy hetzner-snapshot [--dry-run]
        infra/deploy drain <target> [--reason <text>]
        infra/deploy undrain <target>
        infra/deploy drain-status <target>
@@ -52,10 +51,9 @@ usage: infra/deploy init <dir>
   init <dir>   write a new deployment directory from infra/template/: the
                ./deploy wrapper, DEVBOX_VERSION (the tag of VERSION and the
                sha of this checkout), .env.example, .env.production
-               with a new gate password at mode 0600, an example target, the
-               Hetzner snapshot config and the CI workflow. Refuses a
-               directory that exists and is not empty, and a checkout with
-               uncommitted changes to tracked files.
+               with a new gate password at mode 0600, an example target and
+               the CI workflow. Refuses a directory that exists and is not
+               empty, and a checkout with uncommitted changes to tracked files.
   <target>     a name in targets/, such as lan1 for targets/lan1.env
   --all        every targets/*.env, one after another
   --dry-run    change nothing on a host: passed to deploy.sh, and the steps of
@@ -66,11 +64,6 @@ usage: infra/deploy init <dir>
                the deployment directory's git origin names
   client-env   write or update a consumer checkout's .devbox.env from the
                targets and the gate password
-  hetzner-snapshot
-               build the snapshot that rented Hetzner servers start from:
-               a throwaway server, bootstrap.sh and deploy.sh on it, a
-               snapshot labelled devbox=workspace, and the older ones deleted.
-               --dry-run lists what it would do and changes nothing.
   drain        take the target's host out of service: running gates go on,
                no new gate starts there, and a reboot keeps the drain.
                --reason is words of letters, digits and . _ : / + -
@@ -465,20 +458,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 ENV_FILE="$INFRA_ENV_FILE"
-SNAPSHOT_CONFIG="$INFRA_SNAPSHOT_CONFIG"
 
 # ── which targets ────────────────────────────────────────────────────────────
-#
-# hetzner-snapshot holds a dash, which no target name may hold, so it never names
-# a file in targets/.
-SNAPSHOT=0
-if [ "${#NAMES[@]}" -gt 0 ] && [[ " ${NAMES[*]} " == *" hetzner-snapshot "* ]]; then
-  if [ "${#NAMES[@]}" -ne 1 ] || [ "$ALL" = 1 ]; then
-    die 2 "hetzner-snapshot takes no target name and no --all; run it on its own"
-  fi
-  [ "$ASSUME_YES" = 0 ] || die 2 "hetzner-snapshot takes no --yes: its build server is new and holds no workspace, so deploy.sh always runs with --yes there"
-  SNAPSHOT=1
-fi
 if [ "$ALL" = 1 ]; then
   [ "${#NAMES[@]}" -eq 0 ] || die 2 "--all takes no target name; name targets, or use --all"
   mapfile -t NAMES < <(infra_target_names)
@@ -486,7 +467,7 @@ if [ "$ALL" = 1 ]; then
 fi
 [ "${#NAMES[@]}" -gt 0 ] || { usage >&2; exit 2; }
 
-[ "$SNAPSHOT" = 1 ] || infra_targets_check "${NAMES[@]}"
+infra_targets_check "${NAMES[@]}"
 [ -r "$DEPLOY" ] || die 2 "this checkout has no $DEPLOY"
 [ -r "$BOOTSTRAP" ] || die 2 "this checkout has no $BOOTSTRAP"
 
@@ -498,10 +479,7 @@ fi
 # shellcheck source=client/libexec/devbox-config
 source "$ROOT/client/libexec/devbox-config"
 infra_env_read
-
-# The snapshot sets no gate password: each rented server gets its own from the
-# client that creates it.
-[ "$SNAPSHOT" = 1 ] || infra_env_require_gate_password
+infra_env_require_gate_password
 
 # ── the remote scripts ───────────────────────────────────────────────────────
 #
@@ -569,8 +547,7 @@ devbox_env_line() {
   printf 'DEVBOX_TARGET_%s=%s' "${name^^}" "$addr"
 }
 
-# Step 3, bootstrap.sh on the host, on stdin. A target and the Hetzner snapshot's
-# build server run the same step. resolve_host has set RESOLVED_PORT.
+# Step 3, bootstrap.sh on the host, on stdin. resolve_host has set RESOLVED_PORT.
 run_bootstrap() {
   local name="$1" host="$2" firewall="$3"
   step "$name: infra/bootstrap.sh --firewall=$firewall --ssh-port=$RESOLVED_PORT"
@@ -692,261 +669,6 @@ deploy_target() {
   say "./deploy client-env <checkout> writes them into a consumer's .devbox.env"
 }
 
-# ── the Hetzner snapshot ─────────────────────────────────────────────────────
-#
-# A rented Hetzner server starts from a snapshot of a deployed devbox, so it runs
-# the same server half, pool, watchdog and workspace image as every deployed
-# target. This builds that snapshot: a throwaway server from debian-13, the same
-# bootstrap.sh and deploy.sh a target gets, a snapshot labelled devbox=workspace,
-# and then the server, its ssh key and every older devbox snapshot are deleted.
-# Clients take the newest snapshot with that label, so its id is printed and
-# never written into a file of this checkout.
-#
-# HCLOUD_TOKEN reaches curl as a header file and never an argv
-# (client/libexec/devbox-rented). The build server gets an ssh key made for this
-# one build, registered through the API, and a host key made here, in its user
-# data, so the first ssh needs no trust on first use, and an address that an
-# earlier server held does not refuse the key. ssh and scp run through two
-# wrappers in a private directory that add `-F <config>`, because deploy.sh,
-# server/install.sh and devbox-image-check call plain ssh and scp.
-SNAP_STATE=""
-SNAP_SERVER=""
-SNAP_KEY=""
-SNAP_NAME=""
-SNAP_POLL=5
-snap_api() {
-  RENTED_HTTP_WHO="infra/deploy" RENTED_HTTP_DIR="$SNAP_STATE" \
-    rented_http "$API_TOKEN" "$1" "https://api.hetzner.cloud/v1$2" "$2" "${3:-}"
-}
-# 0 once the API answers 404 for $1: a DELETE that returned 200 is a request, and
-# only a later not-found read proves the resource is gone.
-snap_gone() {
-  local i=0
-  while [ "$(snap_api GET "$1")" != null ]; do
-    i=$((i + 1))
-    [ "$i" -lt 60 ] || return 1
-    sleep "$SNAP_POLL"
-  done
-}
-# Wait until $2, a jq test on the answer of GET $1, holds, for at most $3 seconds.
-snap_wait() {
-  local path="$1" test="$2" limit="$3" deadline answer
-  deadline=$((SECONDS + limit))
-  while :; do
-    answer="$(snap_api GET "$path")" || answer=""
-    if [ -n "$answer" ] && jq -e "$test" <<<"$answer" >/dev/null 2>&1; then return 0; fi
-    [ "$SECONDS" -lt "$deadline" ] || return 1
-    sleep "$SNAP_POLL"
-  done
-}
-# The EXIT trap. A build that stopped part way leaves no billed server and no
-# stray key behind, and says so when a delete is not confirmed.
-# shellcheck disable=SC2317  # reached through the EXIT trap, never by name
-snap_cleanup() {
-  local rc=$? server
-  trap - EXIT
-  if [ -n "$SNAP_SERVER" ]; then
-    server="$(snap_api GET "/servers/$SNAP_SERVER" || true)"
-    if [ "$server" = null ]; then
-      :
-    elif jq -e --arg name "$SNAP_NAME" '.server.name == $name and .server.labels.devbox == "snapshot-build"' <<<"$server" >/dev/null 2>&1 \
-       && snap_api DELETE "/servers/$SNAP_SERVER" >/dev/null && snap_gone "/servers/$SNAP_SERVER"; then
-      say "deleted the build server $SNAP_SERVER"
-    else
-      echo "infra/deploy: the build server $SNAP_SERVER ($SNAP_NAME) is not confirmed deleted; delete it in the Hetzner console" >&2
-      [ "$rc" -ne 0 ] || rc=1
-    fi
-  fi
-  if [ -n "$SNAP_KEY" ]; then
-    if snap_api DELETE "/ssh_keys/$SNAP_KEY" >/dev/null && snap_gone "/ssh_keys/$SNAP_KEY"; then
-      say "deleted the build ssh key $SNAP_KEY"
-    else
-      echo "infra/deploy: the ssh key $SNAP_KEY ($SNAP_NAME) is not confirmed deleted; delete it in the Hetzner console" >&2
-      [ "$rc" -ne 0 ] || rc=1
-    fi
-  fi
-  [ -z "$SNAP_STATE" ] || rm -rf "$SNAP_STATE"
-  exit "$rc"
-}
-
-# The constant the build server runs before it is imaged. Each rented server must
-# boot as a new machine: cloud-init runs its user data again only when its state is
-# gone, and every server from one image would otherwise share one machine id. The
-# build key leaves root's authorized_keys, and the gate account stays locked until
-# a rental's runtime sets a password of its own.
-read -r -d '' SNAPSHOT_PREPARE <<'REMOTE' || true
-set -eu
-passwd -l devbox-gate >/dev/null
-rm -f /etc/devbox/alert-url /root/.ssh/authorized_keys
-cloud-init clean --logs
-: >/etc/machine-id
-sync
-REMOTE
-
-hetzner_snapshot() {
-  local out build_type build_location firewall images new_id answer action ip i real_ssh real_scp
-  local -a kv=() old_ids=()
-  [ -r "$SNAPSHOT_CONFIG" ] || die 2 "the deployment directory has no $SNAPSHOT_CONFIG"
-  # A Hetzner Cloud token is letters and digits. The check also keeps a quote or a
-  # newline out of the header file that carries it.
-  [[ "$API_TOKEN" =~ ^[A-Za-z0-9]{1,256}$ ]] \
-    || die 2 "$ENV_FILE sets no HCLOUD_TOKEN of letters and digits. Write the API token of the Hetzner Cloud project for devbox there."
-  for i in jq curl ssh-keygen; do
-    command -v "$i" >/dev/null 2>&1 || die 2 "hetzner-snapshot needs $i on this laptop"
-  done
-  # Sourced in a subshell with every DEVBOX_ and HCLOUD_ name unset first, as
-  # deploy_target reads a target file.
-  out="$(
-    set -euo pipefail
-    while IFS= read -r _n; do unset -v "$_n" || true; done < <(compgen -v DEVBOX_ || true; compgen -v HCLOUD_ || true)
-    # shellcheck source=infra/template/hetzner/snapshot.env
-    . "$SNAPSHOT_CONFIG" >/dev/null
-    printf '%s\n%s\n%s\n.' "${HCLOUD_BUILD_SERVER_TYPE:-}" "${HCLOUD_BUILD_LOCATION:-}" "${DEVBOX_FIREWALL:-}"
-  )" || die 2 "reading $SNAPSHOT_CONFIG failed; it is plain KEY=value shell and must not exit non-zero"
-  mapfile -t kv <<<"${out%$'\n.'}"
-  [ "${#kv[@]}" -eq 3 ] || die 2 "$SNAPSHOT_CONFIG sets a value that holds a newline"
-  build_type="${kv[0]}"; build_location="${kv[1]}"; firewall="${kv[2]}"
-  [[ "$build_type" =~ ^[a-z0-9-]{1,32}$ ]] || die 2 "$SNAPSHOT_CONFIG sets no HCLOUD_BUILD_SERVER_TYPE. Set it to a Hetzner server type whose disk holds the image"
-  [[ "$build_location" =~ ^[a-z0-9-]{1,16}$ ]] || die 2 "$SNAPSHOT_CONFIG sets no HCLOUD_BUILD_LOCATION. Set it to a Hetzner location that offers the build server type"
-  case "$firewall" in 0|1) ;; *) die 2 "$SNAPSHOT_CONFIG sets no DEVBOX_FIREWALL of 0 or 1" ;; esac
-  SNAP_POLL="${DEVBOX_HETZNER_POLL_SECONDS:-5}"
-  [[ "$SNAP_POLL" =~ ^[0-9]{1,3}$ ]] || die 2 "DEVBOX_HETZNER_POLL_SECONDS is a whole number of seconds"
-  # shellcheck source=client/libexec/devbox-rented
-  source "$ROOT/client/libexec/devbox-rented"
-  SNAP_STATE="$(mktemp -d)" || die 1 "mktemp -d failed"
-  chmod 0700 "$SNAP_STATE"
-  trap snap_cleanup EXIT
-  SNAP_NAME="devbox-snapshot-$(date -u +%Y%m%d%H%M%S)"
-
-  step "hetzner-snapshot: the snapshots labelled devbox=workspace now"
-  images="$(snap_api GET '/images?type=snapshot&label_selector=devbox%3Dworkspace&per_page=50')" \
-    || die 1 "the Hetzner API refused the image list (the reason is above)"
-  mapfile -t old_ids < <(jq -r '.images[]? | select(.type == "snapshot" and .labels.devbox == "workspace") | .id' <<<"$images")
-  if [ "${#old_ids[@]}" -eq 0 ]; then say "none"; else say "${old_ids[*]}"; fi
-
-  if [ "$DRY_RUN" = 1 ]; then
-    step "hetzner-snapshot: the plan"
-    say "would register a throwaway ssh key and create $SNAP_NAME, $build_type in $build_location, from debian-13"
-    say "would run infra/bootstrap.sh --firewall=$firewall, then deploy.sh --config $SNAPSHOT_CONFIG --yes with the build server as DEVBOX_DEPLOY_HOST"
-    say "would lock devbox-gate, clear root's authorized_keys, the cloud-init state and the machine id, and power off"
-    say "would create a snapshot labelled devbox=workspace, then delete the build server and its ssh key"
-    say "would delete the older snapshots: ${old_ids[*]:-none}"
-    step "dry run: nothing was created and nothing was deleted"
-    return 0
-  fi
-
-  step "hetzner-snapshot: the build server $SNAP_NAME, $build_type in $build_location"
-  ssh-keygen -q -t ed25519 -N '' -C "$SNAP_NAME" -f "$SNAP_STATE/id" || die 1 "ssh-keygen failed"
-  ssh-keygen -q -t ed25519 -N '' -C "$SNAP_NAME" -f "$SNAP_STATE/hostkey" || die 1 "ssh-keygen failed"
-  # The jq programs name their own variables.
-  # shellcheck disable=SC2016
-  jq -n --arg name "$SNAP_NAME" --rawfile key "$SNAP_STATE/id.pub" \
-    '{name: $name, public_key: ($key | rtrimstr("\n")), labels: {devbox: "snapshot-build"}}' >"$SNAP_STATE/key.json" || die 1 "jq failed"
-  answer="$(snap_api POST /ssh_keys "$SNAP_STATE/key.json")" || die 1 "the Hetzner API refused the ssh key (the reason is above)"
-  SNAP_KEY="$(jq -er '.ssh_key.id | numbers' <<<"$answer")" || die 1 "the ssh key answer named no id"
-  # debian-13, the release server/install.sh is proven on. On a debian-12 build
-  # server, deploy.sh's `docker build` failed at its first RUN: "AppArmor enabled
-  # on system but the docker-default profile could not be loaded", because
-  # apparmor_parser was not installed. MEASURED.
-  # The jq program names its own variables.
-  # shellcheck disable=SC2016
-  jq -n --arg name "$SNAP_NAME" --arg type "$build_type" --arg location "$build_location" --argjson key "$SNAP_KEY" \
-    --rawfile hostkey "$SNAP_STATE/hostkey" --rawfile hostpub "$SNAP_STATE/hostkey.pub" '
-    {name: $name, server_type: $type, location: $location, image: "debian-13", ssh_keys: [$key],
-     start_after_create: true, labels: {devbox: "snapshot-build"}, public_net: {enable_ipv4: true, enable_ipv6: false},
-     user_data: ("#cloud-config\n" + ({ssh_deletekeys: true, ssh_genkeytypes: [],
-       ssh_keys: {ed25519_private: $hostkey, ed25519_public: $hostpub}} | tojson))}' >"$SNAP_STATE/server.json" || die 1 "jq failed"
-  answer="$(snap_api POST /servers "$SNAP_STATE/server.json")" || die 1 "the Hetzner API refused the build server (the reason is above)"
-  rm -f "$SNAP_STATE/hostkey" "$SNAP_STATE/server.json"
-  SNAP_SERVER="$(jq -er '.server.id | numbers' <<<"$answer")" || die 1 "the server answer named no id"
-  ip="$(jq -r '.server.public_net.ipv4.ip // empty' <<<"$answer")"
-  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die 1 "the server answer named no IPv4 address"
-  say "server $SNAP_SERVER at $ip"
-  printf '%s %s\n' "$ip" "$(cut -d' ' -f1,2 "$SNAP_STATE/hostkey.pub")" >"$SNAP_STATE/known_hosts"
-  printf '%s\n' 'Host *' '  User root' "  IdentityFile \"$SNAP_STATE/id\"" '  IdentitiesOnly yes' \
-    "  UserKnownHostsFile \"$SNAP_STATE/known_hosts\"" '  GlobalKnownHostsFile /dev/null' \
-    '  StrictHostKeyChecking yes' >"$SNAP_STATE/ssh_config"
-  real_ssh="$(command -v ssh)" || die 2 "ssh is not installed"
-  real_scp="$(command -v scp || true)"
-  mkdir -p "$SNAP_STATE/bin"
-  # shellcheck disable=SC2016  # "$@" belongs to the wrapper
-  printf '#!/bin/bash\nexec %q -F %q "$@"\n' "$real_ssh" "$SNAP_STATE/ssh_config" >"$SNAP_STATE/bin/ssh"
-  # shellcheck disable=SC2016  # "$@" belongs to the wrapper
-  [ -z "$real_scp" ] || printf '#!/bin/bash\nexec %q -F %q "$@"\n' "$real_scp" "$SNAP_STATE/ssh_config" >"$SNAP_STATE/bin/scp"
-  chmod 0700 "$SNAP_STATE/bin/ssh"
-  [ -z "$real_scp" ] || chmod 0700 "$SNAP_STATE/bin/scp"
-  export PATH="$SNAP_STATE/bin:$PATH"
-
-  step "hetzner-snapshot: ssh root@$ip"
-  # A server that is still booting refuses the connection, and one whose cloud-init
-  # has not yet put the host key in place shows another key, which ssh refuses
-  # before it authenticates. Both pass within a few minutes.
-  i=$((SECONDS + 600))
-  until ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$ip" true 2>/dev/null; do
-    [ "$SECONDS" -lt "$i" ] || die 3 "the build server $SNAP_SERVER at $ip did not answer ssh in 600s"
-    sleep "$SNAP_POLL"
-  done
-  # apt in bootstrap.sh would wait on the lock that cloud-init's own package step holds.
-  ssh -o BatchMode=yes "root@$ip" 'cloud-init status --wait >/dev/null 2>&1 || true' || true
-  resolve_host "root@$ip" || die 2 "ssh -G root@$ip gave the port '$RESOLVED_PORT'"
-  run_bootstrap hetzner-snapshot "root@$ip" "$firewall"
-
-  step "hetzner-snapshot: deploy.sh --config $SNAPSHOT_CONFIG --yes"
-  { cat "$SNAPSHOT_CONFIG"; printf '\nDEVBOX_DEPLOY_HOST=root@%s\n' "$ip"; } >"$SNAP_STATE/snapshot.env"
-  i=0
-  bash "$DEPLOY" --config "$SNAP_STATE/snapshot.env" --yes || i=$?
-  [ "$i" -eq 0 ] || die "$i" "deploy.sh exited $i on the build server, so no snapshot was taken"
-
-  step "hetzner-snapshot: prepare the build server for imaging, and power it off"
-  ssh -o BatchMode=yes "root@$ip" "$SNAPSHOT_PREPARE" || die 1 "preparing the build server failed (the reason is above)"
-  # ACPI first, so the disk is clean, and the hard power off only when that does
-  # not stop the server in 5 minutes.
-  snap_api POST "/servers/$SNAP_SERVER/actions/shutdown" >/dev/null || die 1 "the Hetzner API refused the shutdown"
-  if ! snap_wait "/servers/$SNAP_SERVER" '.server.status == "off"' 300; then
-    snap_api POST "/servers/$SNAP_SERVER/actions/poweroff" >/dev/null || die 1 "the Hetzner API refused the power off"
-    snap_wait "/servers/$SNAP_SERVER" '.server.status == "off"' 300 || die 1 "the build server did not power off"
-  fi
-
-  step "hetzner-snapshot: the snapshot"
-  # jq owns $description.
-  # shellcheck disable=SC2016
-  jq -n --arg description "devbox workspace $(date -u +%Y-%m-%dT%H:%MZ) $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
-    '{type: "snapshot", description: $description, labels: {devbox: "workspace"}}' >"$SNAP_STATE/image.json" || die 1 "jq failed"
-  answer="$(snap_api POST "/servers/$SNAP_SERVER/actions/create_image" "$SNAP_STATE/image.json")" \
-    || die 1 "the Hetzner API refused the snapshot (the reason is above)"
-  new_id="$(jq -er '.image.id | numbers' <<<"$answer")" || die 1 "the snapshot answer named no image id"
-  action="$(jq -er '.action.id | numbers' <<<"$answer")" || die 1 "the snapshot answer named no action id"
-  snap_wait "/actions/$action" '.action.status != "running"' 3600 || die 1 "the snapshot $new_id did not finish in an hour"
-  [ "$(snap_api GET "/actions/$action" | jq -r '.action.status')" = success ] || die 1 "the snapshot $new_id failed"
-  say "snapshot $new_id, labelled devbox=workspace"
-
-  step "hetzner-snapshot: delete the build server and its ssh key"
-  snap_api DELETE "/servers/$SNAP_SERVER" >/dev/null || die 1 "the Hetzner API refused to delete the build server"
-  snap_gone "/servers/$SNAP_SERVER" || die 1 "the build server $SNAP_SERVER is not confirmed deleted"
-  say "server $SNAP_SERVER deleted"
-  SNAP_SERVER=""
-  snap_api DELETE "/ssh_keys/$SNAP_KEY" >/dev/null || die 1 "the Hetzner API refused to delete the ssh key"
-  snap_gone "/ssh_keys/$SNAP_KEY" || die 1 "the ssh key $SNAP_KEY is not confirmed deleted"
-  say "ssh key $SNAP_KEY deleted"
-  SNAP_KEY=""
-
-  # Only now, with the new snapshot available: a build that failed above leaves
-  # the old one for every client.
-  step "hetzner-snapshot: delete the older snapshots"
-  for i in ${old_ids[@]+"${old_ids[@]}"}; do
-    [ "$i" != "$new_id" ] || continue
-    snap_api DELETE "/images/$i" >/dev/null || die 1 "the Hetzner API refused to delete the snapshot $i"
-    snap_gone "/images/$i" || die 1 "the snapshot $i is not confirmed deleted"
-    say "snapshot $i deleted"
-  done
-  step "done: snapshot $new_id. Every new rental starts from it. A rented server that runs now keeps its image until it deletes itself, or until 'devbox hetzner down' in its checkout."
-}
-
-if [ "$SNAPSHOT" = 1 ]; then
-  hetzner_snapshot
-  exit $?
-fi
-
 # Every target deploys at once, each in its own subshell. One after another, a
 # deploy of several hosts took the sum of their deploys, nearly all of it the
 # image build, install.sh and the image proof on one host, while the others
@@ -980,11 +702,3 @@ if [ "${#failed[@]}" -gt 0 ]; then
   exit "$first_rc"
 fi
 step "done: ${NAMES[*]}"
-# A deploy that changes the image would ideally refresh the snapshot. A target
-# deploy does not build it: the build rents a server for most of an hour,
-# and a deploy that changed only a pool value needs none. Without this line, a
-# deploy that bumped DEVBOX_PROTOCOL_VERSION left every new rental on the old
-# snapshot, and nothing named the cause until a rental's handshake failed.
-if [ "$DRY_RUN" = 0 ]; then
-  step "the Hetzner snapshot is not part of a target deploy. When this deploy changed the image or the server half, run './deploy hetzner-snapshot', or every new rental starts from the older snapshot."
-fi

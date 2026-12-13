@@ -4,7 +4,7 @@
 # devbox holds code and no state. init writes one operator's deployment
 # directory from infra/template/: the wrapper, DEVBOX_VERSION, the master
 # .env.example and a .env.production with a new gate password at mode 0600, an
-# example target, the Hetzner snapshot config and the CI workflow.
+# example target and the CI workflow.
 # DEVBOX_VERSION pins the tag and the sha of the checkout init ran from. The
 # wrapper clones devbox at that tag into .devbox/, refuses any commit but the
 # pinned one, and runs its infra/deploy with DEVBOX_DEPLOY_DIR set. One scratch
@@ -60,8 +60,13 @@ N="$TMP/deployment"
 run init "$N"
 assert_eq "0" "$rc" "init <dir> exits 0, with DEVBOX_DEPLOY_DIR unset"
 template_files="$(files_of "$TEMPLATE")"
-assert_ok "the template holds the wrapper, the master, the example target, the snapshot config and the workflow" \
-  test "$(grep -cxE 'deploy|README\.md|\.gitignore|\.env\.example|targets/example\.env\.example|hetzner/snapshot\.env|\.github/workflows/deploy\.yml' <<<"$template_files")" -eq 7
+assert_eq "$(printf '%s\n' deploy README.md .gitignore .env.example targets/example.env.example .github/workflows/deploy.yml | LC_ALL=C sort)" \
+  "$template_files" "the template holds the wrapper, the README, the master, the example target and the workflow, and nothing else"
+# A rented server installs the server half itself now, so a template that still
+# held the snapshot config would hand a new operator a file no command reads.
+assert_fail "the template holds no Hetzner snapshot config" test -e "$TEMPLATE/hetzner"
+assert_fail "and init wrote none" test -e "$N/hetzner"
+assert_fail "infra/read.sh no longer reads hetzner/snapshot.env" grep -qE 'snapshot\.env|SNAPSHOT' "$REPO/infra/read.sh"
 while IFS= read -r f; do
   assert_ok "init wrote $f as the template holds it" cmp -s "$TEMPLATE/$f" "$N/$f"
 done <<<"$template_files"

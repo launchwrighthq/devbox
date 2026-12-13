@@ -83,9 +83,14 @@ jobs:
       # differ: the documented list once kept checking an older file set while new executables
       # went unchecked.
       - name: shellcheck
-        run: shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .agents/devbox/githooks/* .claude/hooks/*.sh
+        run: shellcheck -x client/bin/* client/libexec/* server/bin/* server/libexec/* server/install.sh lib/*.sh tests/*.sh deploy.sh server/workspace/render.sh server/workspace/image-key.sh client/share/ledger/devbox-ledger client/share/steps/devbox-steps tools/export-client.sh infra/deploy infra/bootstrap.sh infra/read.sh infra/ci-ssh infra/github-secrets.sh infra/devbox-env infra/template/deploy .agents/devbox/githooks/* .claude/hooks/*.sh
 
       # The client distribution, written into a scratch directory, with its lib/devbox-lib.sh
-      # compared to this checkout's.
+      # compared to this checkout's. DEVBOX_EXPORT_ALLOW_NO_IMAGE=1 lets it pass while
+      # server/workspace/release.image does not exist, before the first release image is
+      # built; a release.image that exists is still checked against the release files. Remove
+      # the line once the first release commits release.image.
       - name: Export check
+        env:
+          DEVBOX_EXPORT_ALLOW_NO_IMAGE: "1"
         run: bash tools/export-client.sh "$(mktemp -d)"
