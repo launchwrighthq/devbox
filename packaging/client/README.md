@@ -209,7 +209,7 @@ before ` -- ` are the name and its attributes, and the words after it are the co
 ```
 <name> [each=<dir>/] [after=<step>,<step>] [runner=vitest|pytest] [narrow=failed]
        [dir=<dir>/] [shards=<n>] [requires=<token>,<token>] [inputs=<path>,<path>]
-       [memory=<size>] [rerun=always] -- <command>
+       [memory=<size>] [workers=<n>] [rerun=always] -- <command>
 ```
 
 | Attribute | Meaning |
@@ -223,6 +223,7 @@ before ` -- ` are the name and its attributes, and the words after it are the co
 | `requires=tok,tok` | `DEVBOX_REQUIRES` tokens that only this step needs; a run asks the targets for the tokens of the steps it runs |
 | `inputs=src/,tests/` | an override of what the step reads; a step without a runner that sets it is never traced |
 | `memory=4G` | the memory of one worker of a runner step, or what a step without a runner reserves while it runs |
+| `workers=4` | the least number of workers a runner step starts with; it waits until they fit, and no runner step after it starts meanwhile |
 | `rerun=always` | always run in full |
 
 `select=related` exits 2 since release 4.0, by its line: every runner step selects its test
@@ -295,7 +296,20 @@ while its reservation fits, the ready runner steps start before the steps withou
 runner step first shrinks its workers to fit, and one line says
 `<n> steps wait for memory` the first time a step waits. When no step runs, the next one starts
 whatever its size. A runner step that starts below its fair share runs its files in waves, each
-with the workers that fit when it starts, so it grows once the memory frees. The client never passes `--exclude`: a resumed or selected step gets the files it must
+with the workers that fit when it starts, so it grows once the memory frees.
+
+A runner step with `workers=<n>` starts only when `<n>` workers fit: in the grant tokens that
+the running runner steps' workers leave, and `<n>` times its worker memory in the budget. Until
+then it waits, and one line says
+`<name> waits for <n> workers: <free> of <grant> tokens free, <free> of <budget> memory free`.
+While it waits, no runner step after it starts, so the tokens and the memory that free collect
+for it. A step without a runner still starts when its memory fits beside what the waiting step
+needs, and a running step keeps running. It starts with its fair share or `<n>`, whichever is
+more. `<n>` is capped by the grant and by
+the step's file count. Use it for a long step that would otherwise start on 1 worker beside
+many other runner steps, and so set the length of the whole gate.
+
+The client never passes `--exclude`: a resumed or selected step gets the files it must
 run, each under its `dir=` and a test file of its runner.
 
 Every gate writes a record under `<git common dir>/devbox/records/`. It gives each test file to

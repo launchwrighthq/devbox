@@ -554,7 +554,7 @@ its attributes. The words after it are the command, which the workspace bash run
 ```
 <name> [each=<dir>/] [after=<step>,<step>] [runner=vitest|pytest] [narrow=failed]
        [dir=<dir>/] [shards=<n>] [requires=<token>,<token>] [inputs=<path>,<path>]
-       [memory=<size>] [cgroup=nested] [rerun=always] -- <command>
+       [memory=<size>] [workers=<n>] [cgroup=nested] [rerun=always] -- <command>
 ```
 
 | Attribute | Default | Meaning |
@@ -568,6 +568,7 @@ its attributes. The words after it are the command, which the workspace bash run
 | `requires` | none | `DEVBOX_REQUIRES` tokens that only this step needs, in the same token rule. A run asks the targets for the tokens of the steps it runs, and a carried step asks for nothing |
 | `inputs` | learned | an override of what the step reads. A path that ends in `/` is that directory and everything under it. Any other path is a bash pattern in which `*` also matches `/`. A step without a runner that sets it is never traced. A runner step is traced either way, and `inputs=` sets only its key |
 | `memory` | `DEVBOX_WORKER_MEMORY` or `DEVBOX_STEP_MEMORY` | a whole number with `K`, `M` or `G`. On a runner step, the memory of one of its workers. On a step without a runner, what it reserves while it runs. It is not part of the step's key |
+| `workers` | none | the least number of workers the step starts with, 1 to 9999. Needs `runner`. See "workers=" under Workers. It is not part of the step's key |
 | `cgroup` | none | `nested`: the step's processes run in a cgroup at depth 2 or more. See "cgroup=nested" below. It is part of the step's key |
 | `rerun` | none | `always`: the step runs in full whatever `DEVBOX_RERUN` says |
 
@@ -813,6 +814,25 @@ project states, never a limit: the kernel enforces only the workspace limit. MEA
 whose grant matched the host's cores started one runner step per token beside the steps without
 a runner, in one workspace, and about a quarter of its steps timed out on memory reclaim while
 most of the host's cores stood idle (`docs/specs/2026-11-16-step-memory-budget-design.md`).
+
+**workers=.** A runner step with `workers=<n>` starts only when `<n>` workers fit. The grant
+tokens less the workers of the running runner steps must hold `<n>`, and the memory budget less
+the running reservations must hold `<n>` times its worker memory. Until then it waits, and the
+first time it waits one line says
+`<name> waits for <n> workers: <free> of <grant> tokens free, <free> of <budget> memory free`.
+While it waits, no ready runner step after it starts, so the tokens and the memory that free
+collect for it. A step without a runner still starts when its reservation fits in the budget less
+the running reservations and less the `<n>` workers' memory of the waiting step. A runner step
+that already runs keeps running, its next wave included. It then starts with its fair share or `<n>`, whichever is more, and a later wave never gets fewer
+than `<n>` either. `<n>` is capped by the grant and by the number of files the step runs, so a
+grant of fewer than `<n>` tokens gives the step the whole grant. The ready runner steps with
+`workers=` start before the other runner steps, in plan order. When no step runs, the step starts
+at once, and the memory budget never takes it below `<n>` workers. A step without `workers=`
+keeps the rules above. MEASURED: on a 6-token grant the longest runner step of a gate became ready
+while five other runner steps ran, got 6 / 6 = 1 worker, reserved 2.0G, and ran 699 s on that
+one worker, the critical path of the gate. The same step took 467 s on 6 workers. 70 runner
+steps waited in that gate, so without the hold each token that freed would go to the next
+short step, and the step with `workers=` would start only near the end of the queue.
 
 **Files, never excludes.** The client never passes `--exclude`. A selected or narrowed step runs
 its list of files. A resumed step runs its test files less those whose last ledger record is
@@ -2055,7 +2075,7 @@ gate of its checkout cancelled.
 | 75 | The pool on the host gave up waiting for tokens and ran nothing. Passed through from `devbox-pool`. |
 
 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 and 75 are devbox's own: 75 from the pool on the host, the
-rest from this client. A steps file that breaks a rule of `dir=`, `shards=`, `requires=`, `memory=` or `cgroup=`, a
+rest from this client. A steps file that breaks a rule of `dir=`, `shards=`, `requires=`, `memory=`, `workers=` or `cgroup=`, a
 `--shard` that is not `<i>/<n>` with one `--step` of a runner step (or `1/1` of any step), a refused `DEVBOX_SERVICES`,
 `DEVBOX_SERVICE_ENV`, `DEVBOX_WORKER_MEMORY` or `DEVBOX_STEP_MEMORY`, a `--setup` or `--no-setup` without `--local`, and a `--local` gate that declares services on a
 machine with no docker each exit 2 before any target is asked. Every other non-zero code belongs to the project's gate. A gate that exits 79
