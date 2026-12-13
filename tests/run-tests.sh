@@ -21,7 +21,7 @@ set -uo pipefail
 # fixture assertions into real provisioning. The client reads its targets from .devbox.env
 # alone and unsets every key of that file first, so these are unset for the suite's own
 # scripts and stubs, which read the environment.
-unset DEVBOX_BACKEND DEVBOX_TARGET DEVBOX_TARGETS DEVBOX_RENT DEVBOX_GATE_PASSWORD RUNPOD_KEY HCLOUD_TOKEN
+unset DEVBOX_BACKEND DEVBOX_TARGET DEVBOX_TARGETS DEVBOX_RENT DEVBOX_GATE_PASSWORD RUNPOD_KEY HCLOUD_TOKEN DIGITALOCEAN_TOKEN
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit
 
 # A hung test file used to block the gate forever, because the runner waited on
