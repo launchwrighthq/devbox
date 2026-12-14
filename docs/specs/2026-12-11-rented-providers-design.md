@@ -158,13 +158,13 @@ The current behaviour, less the snapshot:
 DEVBOX_RENT=digitalocean
 DIGITALOCEAN_TOKEN=
 DEVBOX_DIGITALOCEAN_SIZE=c-8,c-16
-DEVBOX_DIGITALOCEAN_REGION=fra1
+DEVBOX_DIGITALOCEAN_REGION=lon1
 DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
 ```
 
 - **The token is a custom-scoped token** with `droplet:create`, `droplet:read` and
-  `droplet:delete` (https://docs.digitalocean.com/reference/api/scopes/). The first real
-  rental records any other scope the create needs, `tag:create` for example.
+  `droplet:delete` (https://docs.digitalocean.com/reference/api/scopes/). The real rentals of
+  2026-12-14 ran on a full-access token, so the scopes a create needs are not measured yet.
 - **Use a team for devbox alone.** A token cannot be scoped to one droplet, so the droplet's
   own token can delete every droplet of its team. Hetzner has the same rule, for the same
   reason.
@@ -176,22 +176,26 @@ DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
   It serves the user data, so the workspace block of section 5.2 applies unchanged.
 - **A powered-off droplet is still billed.** Only a confirmed delete stops the bill.
 - **Defaults:** `c-8` ($0.25 per hour, 8 vCPU, 16 GiB) then `c-16` ($0.50 per hour, 16 vCPU,
-  32 GiB), in `fra1`. No gate is measured on them yet.
-- **Unconfirmed on 2026-12-11:**
-  - the HTTP status and error id of a create refused for lack of capacity;
-  - whether cloud-init on the `debian-13-x64` image honours the host key in the user data;
-  - whether it honours a JSON cloud-config.
+  32 GiB), in `lon1`. The first draft named `fra1`. On 2026-12-14 the sizes API offered both
+  sizes in `blr1`, `lon1`, `nyc1` and `sfo2` alone, and a create of either in `fra1` was
+  refused, so `fra1` rented nothing. A `c-8` in `lon1` ran a green gate.
+- **Measured on 2026-12-14 (R8):**
+  - a size the region does not offer answers 422 `unprocessable_entity`, with a message that
+    names the size as not available; the adapter reads it as "no capacity" (return 3) and
+    tries the next size;
+  - cloud-init on `debian-13-x64` honours the host key in the user data: ssh accepted the
+    pinned key from the first contact;
+  - it honours the JSON cloud-config: the runtime ran from it.
 
-  The first real rental settles all three (R8). Until then, the adapter treats only a 422
-  whose message names the size as unavailable as "no capacity" (return 3). Every other
-  refusal stops the rental.
+  The adapter still treats only a 422 whose message names the size or the region as
+  unavailable as "no capacity". Every other refusal stops the rental.
 
 ### 4.3 RunPod
 
 - **The pod is created from the release image by digest**, with no registry credential.
   RunPod's create reference does not say whether a digest reference is
-  accepted. If RunPod refuses one, the adapter uses the version tag and records that it did
-  (R9).
+  accepted. On 2026-12-14 a 16-vCPU `cpu5g` pod took the digest reference and was ready 117 s
+  after the create (R9), so the adapter keeps the digest.
 - **The create request overrides the start command.** The image's `CMD`, and the `docker`
   feature's `ENTRYPOINT`, do not run. The start command:
   1. installs `openssh-server`, which the base image removes on purpose;
@@ -202,7 +206,9 @@ DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
 - **Container disk:** at least the release image's size on disk plus 20 GB. A shape whose
   vCPU limit gives less is skipped.
 - **Kept:** `client/libexec/devbox-runpod-postgres` stays, because no feature carries
-  pgvector Postgres 16. `DEVBOX_PROVISION` and `DEVBOX_ENVIRONMENT` still run on top of the
+  pgvector Postgres 16. The release image's `postgres-server-18` feature replaces Debian's
+  `createcluster.conf`, so a new cluster has no `conf.d`: the script writes its listen address
+  at the end of `postgresql.conf`, and pins the PGDG source below the image's own packages. `DEVBOX_PROVISION` and `DEVBOX_ENVIRONMENT` still run on top of the
   image.
 - **rabbitmq.** No broker exists on a pod. A gate whose `DEVBOX_SERVICES` names `rabbitmq`
   is refused before the pod is rented, with exit 6 and the reason. That is the exit code of
@@ -265,8 +271,19 @@ and that `./deploy <target>` of the same tag on a VM reproduces it.
 
 The readiness test does not change: a password the client sees accepted means the server is
 ready. `DEVBOX_HETZNER_READY_SECONDS` and the new `DEVBOX_DIGITALOCEAN_READY_SECONDS` default
-to 1200 until the first real rental measures the boot (R10). Then the default becomes twice
-the measured time.
+to twice the measured boot, rounded up to a minute (R10). On 2026-12-14 a Hetzner `ccx33` in
+`nbg1` was ready 304 s after the create, so the Hetzner default is 660 s. A DigitalOcean `c-8`
+in `lon1` was ready 630 s after it, its image check included, so the DigitalOcean default is
+1260 s. Each figure is one boot.
+
+The same rentals exercised the version handshake (D6). A cold and a warm `devbox verify`
+on each VM passed the protocol check against the server half the VM installed from the
+`v4.11.0` tag, and ran a green gate. They found three defects, each fixed after `v4.11.0`:
+- the image check ran without the pins of `release.args`, so every VM failed its last install
+  step and deleted itself;
+- the sshd jail counted the readiness tries made before the gate account existed, and banned
+  the client's address for an hour;
+- the pod's Postgres setup wrote into a `conf.d` the release image's cluster does not have.
 
 ## 6. What this does not change
 
