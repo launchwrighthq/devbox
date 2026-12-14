@@ -1,7 +1,7 @@
 # One rented-target core for RunPod, Hetzner and DigitalOcean
 
 Date: 2026-12-11
-Status: design (approved by the operator on 2026-12-13)
+Status: in-progress - open: the DigitalOcean token scopes (R8), a release that carries the rental fixes (A1)
 Subject: every rental runs the release's prebuilt workspace image; a rented VM installs the server half itself from the public release tag; DigitalOcean joins as a second VM provider
 
 `docs/rented-targets.md` is the current design: a RunPod pod that runs a project's own image
