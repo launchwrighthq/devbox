@@ -193,7 +193,10 @@ assert_ok 'install.sh runs in local mode with the image digest and the release f
 assert_ok 'with the pins of release.args in its environment' grep -q '^install.sh .* pin=7.1$' "$EVENTS"
 assert_ok 'devbox-image-check runs locally on the digest and the features' \
   grep -q "^devbox-image-check --local $IMAGE node python docker " "$EVENTS"
-assert_fail 'the pins reach no step after the install' grep -q '^devbox-image-check .* pin=7.1$' "$EVENTS"
+# A probe compares the image with its pin, and a real VM's image check failed on the
+# first pinned feature while the pins reached the install alone.
+assert_ok 'and with the same pins, which its probes compare against' grep -q '^devbox-image-check .* pin=7.1$' "$EVENTS"
+assert_fail 'the pins stay out of the boot shell itself' test -n "${DEVBOX_FFMPEG_VERSION:-}"
 assert_eq 0 "$(grep -c 'lock=free' "$EVENTS")" 'bootstrap, the install and the image check each run under the shared activity lock'
 assert_eq 3 "$(grep -c 'lock=held' "$EVENTS")" 'all three of them'
 assert_fail 'docker is not installed again on a host that has it' grep -q '^apt-get' "$EVENTS"
