@@ -1,7 +1,7 @@
 # One rented-target core for RunPod, Hetzner and DigitalOcean
 
 Date: 2026-12-11
-Status: in-progress - open: the DigitalOcean token scopes (R8), a release that carries the rental fixes (A1)
+Status: in-progress - open: a release that carries the rental fixes (A1); the DigitalOcean token scopes (R8) deferred by the operator on 2026-12-14
 Subject: every rental runs the release's prebuilt workspace image; a rented VM installs the server half itself from the public release tag; DigitalOcean joins as a second VM provider
 
 `docs/rented-targets.md` is the current design: a RunPod pod that runs a project's own image
@@ -165,6 +165,7 @@ DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
 - **The token is a custom-scoped token** with `droplet:create`, `droplet:read` and
   `droplet:delete` (https://docs.digitalocean.com/reference/api/scopes/). The real rentals of
   2026-12-14 ran on a full-access token, so the scopes a create needs are not measured yet.
+  The operator deferred that measurement of R8 on 2026-12-14, in the word "defer".
 - **Use a team for devbox alone.** A token cannot be scoped to one droplet, so the droplet's
   own token can delete every droplet of its team. Hetzner has the same rule, for the same
   reason.
