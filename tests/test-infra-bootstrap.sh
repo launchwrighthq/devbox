@@ -110,9 +110,12 @@ assert_ok "on the ssh port bootstrap.sh was given" has_line "port = 22" "$jail"
 # A refused gate password is not counted: five runs with the old password
 # during a rotation banned the laptop, and the client reported the target
 # unreachable instead of the refused password. Anchored at the start of the
-# message, so a crafted user name that holds the text is still counted.
-assert_ok "a refused gate password is not counted toward a ban" \
-  has_line 'ignoreregex = ^Failed \S+ for devbox-gate from <HOST>' "$jail"
+# message, so a crafted user name that holds the text is still counted. A rented VM
+# runs this before the gate account exists, and the client's readiness tries then log
+# as an invalid user devbox-gate: those banned the client for an hour. The pattern ends
+# at the port, so a user name that holds " from <address> port" is still counted.
+assert_ok "a refused gate password, or a try before the gate account exists, is not counted" \
+  has_line 'ignoreregex = ^(?:Failed \S+ for (?:invalid user )?devbox-gate|[iI]nvalid user devbox-gate) from <HOST> port \d+(?: ssh2)?\s*$' "$jail"
 at() { grep -nxF -- "$1" "$LOG" | head -1 | cut -d: -f1 || true; }
 before() { local a b; a="$(at "$1")"; b="$(at "$2")"; [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }
 assert_ok "fail2ban's configuration is tested before the restart" \

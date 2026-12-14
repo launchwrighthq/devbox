@@ -121,6 +121,14 @@ fi
 # devbox-gate from ...") is still counted. fail2ban-regex, with the
 # distribution's sshd filter, ignores the gate line and still counts root,
 # invalid users and that crafted name.
+#
+# A rented VM runs this before server/install.sh creates the gate account, and the
+# client's readiness wait tries the gate password every few seconds meanwhile. sshd logs
+# each try as "Invalid user devbox-gate" and "Failed password for invalid user
+# devbox-gate", which the first pattern did not ignore, and the VM banned the client's
+# address for an hour, MEASURED. Those two lines of the exact user devbox-gate are ignored
+# too. The pattern ends at the port, so a user name that carries " from <address> port"
+# still counts, and fail2ban-regex with the distribution's filter shows it.
 JAIL_TEXT="# Written by infra/bootstrap.sh. A local edit is replaced on the next deploy.
 [sshd]
 enabled = true
@@ -130,7 +138,7 @@ port = $SSH_PORT
 maxretry = 5
 findtime = 10m
 bantime = 1h
-ignoreregex = ^Failed \\S+ for devbox-gate from <HOST>"
+ignoreregex = ^(?:Failed \\S+ for (?:invalid user )?devbox-gate|[iI]nvalid user devbox-gate) from <HOST> port \\d+(?: ssh2)?\\s*\$"
 step "fail2ban sshd jail on port $SSH_PORT: 5 failures in 10 minutes, ban 1 hour, refused gate passwords not counted"
 jail_changed=0
 write_if_changed "$JAIL" "$JAIL_TEXT" && jail_changed=1
