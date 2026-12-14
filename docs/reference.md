@@ -1395,7 +1395,7 @@ supplies CPU allocation. It places one CPU flavor per create, so the client trie
 `cpu3g`, `cpu5c`, `cpu3c`, `cpu5m` and `cpu3m` in that order, and the next one after HTTP 400
 or 403. It has no name filter, so the client reads every page of the pod list and matches the
 name itself. RunPod's create reference does not say whether it takes an image reference by
-digest. No real pod has measured that answer yet.
+digest. A real pod took one on 2026-12-14 and was ready 117 s after the create.
 [public SSH](https://docs.runpod.io/pods/configuration/use-ssh) supplies file transfer and execution.
 The [injected environment](https://docs.runpod.io/pods/templates/environment-variables)
 supplies the pod ID and scoped API key. The v2 API accepts that key for the pod's own read and
@@ -1459,11 +1459,11 @@ What the client does, in order:
    `resource_unavailable`, no capacity in the location, passes to the next type, with one
    line that says so. Any other refusal stops the run. When every type is refused, the run
    fails and names each type and its reason.
-5. It waits, at most `DEVBOX_HETZNER_READY_SECONDS` (1200 by default), until the server takes
+5. It waits, at most `DEVBOX_HETZNER_READY_SECONDS` (660 by default), until the server takes
    its password and its watchdog reports `ok`. ssh accepts only the host key the client made,
    from the first contact on. Hetzner gives a new server an address that another server held,
    and a key recorded on the first contact would refuse the next rental at that address. The
-   1200 seconds cover the install at boot, and no real boot has measured it yet.
+   660 seconds are twice the measured install at boot: a `ccx33` was ready in 304 s.
 6. It probes the server like a deployed target and runs the gate there. A rented target is
    never recorded for affinity.
 
@@ -1512,8 +1512,8 @@ the label, send the delete, and then require a not-found read before the record 
 `devbox-hetzner/`, which the sync never sends. HCLOUD_TOKEN reaches curl as a header file,
 never as an argument.
 
-The defaults, the types `cx43,ccx33,ccx43` in `nbg1` and 7200 seconds idle (at most 28800),
-are not measured against a real gate yet. The list runs from the cheapest type to `ccx43`, 16
+The defaults are the types `cx43,ccx33,ccx43` in `nbg1` and 7200 seconds idle (at most 28800).
+On 2026-12-14 `cx43` had no capacity in `nbg1`, and a `ccx33` ran a real gate. The list runs from the cheapest type to `ccx43`, 16
 dedicated vCPU and 64 GB. The install sets no `DEVBOX_TOTAL_TOKENS`, so the pool of each
 server counts its own cores. Settings apply to new servers: run `devbox hetzner down` to
 replace a server with changed settings. A server runs the server half of the client release
@@ -1537,7 +1537,7 @@ installs the server half of the client's release, and the gate reaches it as `de
 DEVBOX_RENT=digitalocean
 DIGITALOCEAN_TOKEN='a custom-scoped token of the DigitalOcean team for devbox'
 DEVBOX_DIGITALOCEAN_SIZE=c-8,c-16
-DEVBOX_DIGITALOCEAN_REGION=fra1
+DEVBOX_DIGITALOCEAN_REGION=lon1
 DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
 ```
 
@@ -1549,28 +1549,29 @@ devbox digitalocean down     delete the droplet now, and confirm it is gone
 
 **Use a DigitalOcean team for devbox alone.** A token cannot be scoped to one droplet, so the
 droplet's own token can delete every droplet of its team. Make a custom-scoped token with
-`droplet:create`, `droplet:read` and `droplet:delete`. The first real rental records any other
-scope the create needs.
+`droplet:create`, `droplet:read` and `droplet:delete`. The real rentals so far ran on a
+full-access token, so no other scope the create needs is recorded yet.
 
 | Key | Default | Holds |
 |---|---|---|
 | `DIGITALOCEAN_TOKEN` | none, required | the API token. Only `.devbox.env` sets it, and it reaches curl as a header file |
-| `DEVBOX_DIGITALOCEAN_SIZE` | `c-8,c-16` | the size slugs, tried in order. `c-8` is 8 vCPU and 16 GiB at $0.25 per hour, `c-16` 16 vCPU and 32 GiB at $0.50 per hour. No gate is measured on either yet |
-| `DEVBOX_DIGITALOCEAN_REGION` | `fra1` | the region slug |
+| `DEVBOX_DIGITALOCEAN_SIZE` | `c-8,c-16` | the size slugs, tried in order. `c-8` is 8 vCPU and 16 GiB at $0.25 per hour, `c-16` 16 vCPU and 32 GiB at $0.50 per hour. A `c-8` ran a real gate on 2026-12-14 |
+| `DEVBOX_DIGITALOCEAN_REGION` | `lon1` | the region slug; the CPU-optimized sizes exist in a few regions only, and `fra1` offers neither default |
 | `DEVBOX_DIGITALOCEAN_IDLE_SECONDS` | 7200 | the idle time, at most 28800 |
-| `DEVBOX_DIGITALOCEAN_READY_SECONDS` | 1200 | the ready time, in the environment. No real boot has measured it yet |
+| `DEVBOX_DIGITALOCEAN_READY_SECONDS` | 1260 | the ready time, in the environment: twice the 630 s a `c-8` took to become ready |
 
 - **Tags replace labels.** The droplet carries `devbox:rented` and `devbox-owner:<owner>`, and
   the client and the droplet's own watcher check its name and the `devbox:rented` tag before
   a delete.
 - **No capacity** is a create refused with HTTP 422 `unprocessable_entity` whose message names
   the size or the region as unavailable. That size passes to the next one. Every other refusal
-  stops the run. The exact answer is not measured on a real rental yet.
+  stops the run. A size the region does not offer gave that answer on a real create.
 - **The user data** may hold 64 KiB.
 - **A powered-off droplet is still billed.** Only a confirmed delete stops the bill, so the
   watcher and `devbox digitalocean down` delete the droplet and never power it off.
-- **Unmeasured:** whether cloud-init on `debian-13-x64` takes the host key in the user data,
-  and whether it takes a cloud-config written as JSON. The first real rental settles both.
+- **The user data works as written.** cloud-init on `debian-13-x64` takes the host key in the
+  user data and the cloud-config written as JSON: a real droplet answered with the pinned key
+  from the first contact and ran the runtime.
 
 The record lives in the worktree's private Git directory, `devbox-digitalocean/`. The exit
 codes are the Hetzner target's: 1, 2, 3 and 4, or 65 to 68 under `DEVBOX_STRICT=1`.
@@ -2285,7 +2286,7 @@ gate:
 |---|---|---|
 | 1 | 65 | An API call failed, or every type of the list had no capacity. |
 | 2 | 66 | A setting, the token or the client's tree is wrong: no token, a bad type list, no type whose disk holds the release image, or a client with no `DEVBOX_COMMIT` or `release.image` (a client run from a devbox checkout). Nothing was rented. |
-| 3 | 67 | The rental did not become ready within its ready time (1200 s by default), or it was deleted before it became ready. A rented VM deletes itself when a step of its install fails, and the message names the release to install on a VM with `./deploy <target>` to see the failure. A pod deletes itself when its start command cannot install sshd. |
+| 3 | 67 | The rental did not become ready within its ready time (by default 660 s on Hetzner, 1260 s on DigitalOcean and 1200 s on RunPod), or it was deleted before it became ready. A rented VM deletes itself when a step of its install fails, and the message names the release to install on a VM with `./deploy <target>` to see the failure. A pod deletes itself when its start command cannot install sshd. |
 | 4 | 68 | Another run of this worktree held the creation for 15 minutes (on RunPod, another run of this checkout held the run lock). |
 
 Strict mode maps them as it maps every other code. A RunPod gate whose `DEVBOX_SERVICES`

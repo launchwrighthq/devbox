@@ -214,8 +214,8 @@ GET /sizes"
   # shellcheck disable=SC2034  # read by digitalocean_settings in the sourced adapter, which the linter does not follow here
   DIGITALOCEAN_TOKEN="$TOKEN"
   digitalocean_settings
-  assert_eq "c-8,c-16 fra1 7200 1200" "$RENTED_TYPES $RENTED_WHERE $RENTED_IDLE $RENTED_READY" \
-    "the defaults: c-8 then c-16, in fra1, 7200 s idle, 1200 s to become ready"
+  assert_eq "c-8,c-16 lon1 7200 1260" "$RENTED_TYPES $RENTED_WHERE $RENTED_IDLE $RENTED_READY" \
+    "the defaults: c-8 then c-16, in lon1, 7200 s idle, 1260 s to become ready"
   assert_eq 65536 "$(digitalocean_user_data_max)" "DigitalOcean's user-data limit is 64 KiB"
   assert_eq running "$(digitalocean_state '{"droplet":{"status":"active"}}')" "an active droplet runs"
   assert_eq starting "$(digitalocean_state '{"droplet":{"status":"new"}}')" "a new droplet is starting"
@@ -241,7 +241,7 @@ GET /droplets/3001
 GET /droplets/3001" "$(calls)" \
   "the API is asked for each size's disk, for one droplet, then for the droplet until it has an address"
 REQ="$API/request-3001.json"
-assert_eq "debian-13-x64 c-8 fra1 false" "$(jq -r '[.image, .size, .region, .ipv6] | map(tostring) | join(" ")' "$REQ")" \
+assert_eq "debian-13-x64 c-8 lon1 false" "$(jq -r '[.image, .size, .region, .ipv6] | map(tostring) | join(" ")' "$REQ")" \
   "from DigitalOcean's debian-13-x64 image, with the first size of the default list and the default region"
 owner="$(record .name)"; owner="${owner#devbox-do-}"; owner="${owner%-*}"
 assert_eq "devbox:rented devbox-owner:$owner" "$(jq -r '.tags | join(" ")' "$REQ")" \
@@ -250,7 +250,7 @@ assert_eq "c-8" "$(record .serverType)" "the record names the size that was crea
 assert_eq "$RELEASE_LINE" "$(record .release)" "and the release the droplet installs"
 assert_eq "0.25 USD" "$(record '"\(.hourly) \(.currency)"')" "the record keeps the hourly price of the create answer, in USD"
 assert_ok "the run names the release it installs" \
-  contains "==> DigitalOcean droplet 3001: c-8 in fra1, installing devbox v$VER, USD 0.25/hour" "$out"
+  contains "==> DigitalOcean droplet 3001: c-8 in lon1, installing devbox v$VER, USD 0.25/hour" "$out"
 UD="$(jq -r .user_data "$REQ")"
 assert_ok "the user data is a cloud-config" test "${UD%%$'\n'*}" = "#cloud-config"
 assert_ok "and fits the 64 KiB DigitalOcean accepts" test "$(printf '%s\n' "$UD" | wc -c)" -le 65536
@@ -338,7 +338,7 @@ assert_eq 0 "$rc" "a size with no capacity passes the rental to the next size"
 assert_eq "c-8
 c-16" "$(cat "$API/tried")" "the default list is tried in its order"
 assert_ok "the move is said in one line" \
-  contains "==> DigitalOcean droplet type c-8 has no capacity in fra1 (HTTP 422, the size is unavailable); trying c-16" "$out"
+  contains "==> DigitalOcean droplet type c-8 has no capacity in lon1 (HTTP 422, the size is unavailable); trying c-16" "$out"
 assert_fail "with no error line from the API call" contains "HTTP 422 (unprocessable_entity)" "$out"
 assert_eq "c-16 c-16 0.5" "$(jq -r .size "$API/request-3001.json") $(record '"\(.serverType) \(.hourly)"')" \
   "the droplet, the record and its price are the size that was created"
@@ -351,7 +351,7 @@ printf 'c-8\nc-16\n' >"$API/unavailable"
 devbox verify
 assert_eq 1 "$rc" "a list whose every size has no capacity fails the run"
 assert_ok "and names each size" \
-  contains "devbox digitalocean: no type of DEVBOX_DIGITALOCEAN_SIZE could be created in fra1: c-8: no capacity in fra1; c-16: no capacity in fra1" "$out"
+  contains "devbox digitalocean: no type of DEVBOX_DIGITALOCEAN_SIZE could be created in lon1: c-8: no capacity in lon1; c-16: no capacity in lon1" "$out"
 assert_eq "true false" "$(record '"\(.deleted) \(.createUncertain)"')" "the record says no droplet exists"
 
 # Any other refusal of a create stops the rental, a 422 among them.

@@ -275,10 +275,10 @@ docker down. Each watch pass also puts the rule back if a firewall reload remove
 ### 5.5 Readiness, the activity lock and the record
 
 - **Ready** means the VM took its password and its watchdog reports `ok`, within the ready
-  time: `DEVBOX_HETZNER_READY_SECONDS` or `DEVBOX_DIGITALOCEAN_READY_SECONDS`, 1200 by
-  default. The 600 s a snapshot boot needed would delete a VM in the middle of its install. No
-  real boot has measured the install yet, and the default becomes twice the measured time once
-  one does. The readiness probe runs under the same 25-second answer limit as the probe of a
+  time: `DEVBOX_HETZNER_READY_SECONDS`, 660 by default, or `DEVBOX_DIGITALOCEAN_READY_SECONDS`,
+  1260 by default. Each is twice the measured boot, rounded up to a minute: a Hetzner `ccx33`
+  in `nbg1` was ready 304 s after the create, and a DigitalOcean `c-8` in `lon1` 630 s after
+  it, its image check included (measured 2026-12-14, one boot each). The readiness probe runs under the same 25-second answer limit as the probe of a
   deployed target, so a VM whose gate stalls after the login is not called ready.
 - **A VM gone before ready ends the wait.** The wait reads the rental from the API on each
   round, and a not-found answer ends it at once, because a VM whose boot failed deleted itself
@@ -324,8 +324,10 @@ In a project that holds only devbox servers, the worst that token can do is dele
 - **The user data** may hold 32 KiB.
 - **The metadata service** serves the server id at `/hetzner/v1/metadata/instance-id`.
 
-The type and location defaults, `cx43,ccx33,ccx43` in `nbg1`, are not measured against a real
-gate yet. Settings apply to new servers.
+The type and location defaults are `cx43,ccx33,ccx43` in `nbg1`. On 2026-12-14 `cx43` had no
+capacity in `nbg1` on three creates, and `ccx33` took each of them. Of the two `ccx33` servers
+that booted, one was ready in 304 s and one never took its password in the ready time, so the
+client deleted it; its cause went with it. Settings apply to new servers.
 
 ## 7. DigitalOcean
 
@@ -333,13 +335,13 @@ gate yet. Settings apply to new servers.
 DEVBOX_RENT=digitalocean
 DIGITALOCEAN_TOKEN=
 DEVBOX_DIGITALOCEAN_SIZE=c-8,c-16
-DEVBOX_DIGITALOCEAN_REGION=fra1
+DEVBOX_DIGITALOCEAN_REGION=lon1
 DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
 ```
 
 - **The token is a custom-scoped token** with `droplet:create`, `droplet:read` and
-  `droplet:delete` (https://docs.digitalocean.com/reference/api/scopes/). The first real rental
-  records any other scope the create needs, `tag:create` for example.
+  `droplet:delete` (https://docs.digitalocean.com/reference/api/scopes/). The real rentals of
+  2026-12-14 ran on a full-access token, so they record no other scope the create needs.
 - **Use a team for devbox alone.** A token cannot be scoped to one droplet, so the droplet's own
   token can delete every droplet of its team. Hetzner has the same rule, for the same reason.
 - **The image is `debian-13-x64`.** The user-data limit is 64 KiB
@@ -353,15 +355,17 @@ DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
   adapter reads the droplet until it has one, within the ready time.
 - **A powered-off droplet is still billed.** Only a confirmed delete stops the bill.
 - **Defaults:** `c-8` ($0.25 per hour, 8 vCPU, 16 GiB) then `c-16` ($0.50 per hour, 16 vCPU,
-  32 GiB), in `fra1`. No gate is measured on them yet.
-- **Unconfirmed:**
-  - the HTTP status and error id of a create refused for lack of capacity;
-  - whether cloud-init on the `debian-13-x64` image honours the host key in the user data;
-  - whether it honours a JSON cloud-config.
+  32 GiB), in `lon1`. The sizes API offered both in `blr1`, `lon1`, `nyc1` and `sfo2` alone,
+  and a create of either in `fra1` answered 422 "size is not available" (measured 2026-12-14).
+- **Measured on 2026-12-14:**
+  - a size the region does not offer answers 422 `unprocessable_entity` with a message that
+    names the size as not available, and the adapter tries the next size;
+  - cloud-init on `debian-13-x64` honours the host key in the user data: ssh accepted the
+    pinned key from the first contact;
+  - it honours the JSON cloud-config: the runtime ran from it.
 
-  The first real rental settles all three. Until then, the adapter treats only a 422
-  `unprocessable_entity` whose message names the size or the region as unavailable as "no
-  capacity". DigitalOcean answers a bad image, name or tag with 422 too, and those must stop the
+  The adapter treats only a 422 `unprocessable_entity` whose message names the size or the
+  region as unavailable as "no capacity". DigitalOcean answers a bad image, name or tag with 422 too, and those must stop the
   rental, so the code alone is not enough. Every other refusal stops the rental.
 
 ## 8. RunPod
@@ -379,7 +383,8 @@ distinct rentals and ssh keys, and the laptop's ssh config stays untouched.
 
 **The pod is the workspace, from the release image.** The client creates the pod from the
 release image by digest, with no registry credential. RunPod's create reference does not say
-whether it takes a digest reference, and no real pod has measured it yet. The create request
+whether it takes a digest reference; a real pod took it and started on 2026-12-14, ready 117 s
+after the create. The create request
 overrides the start command, so the image's `CMD` and the `docker` feature's `ENTRYPOINT` do not
 run. The start command:
 
