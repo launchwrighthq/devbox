@@ -751,7 +751,8 @@ reaches no selection, narrow or test line of the step, so a resume never passes 
 `vitest related`, whose "No test files found" exits 0.
 A runner step runs every test file instead when its map is missing, when its map was traced
 under another config, trace format, step line or forwarded value, when a lock file change cannot
-be mapped to packages, or when its newest result failed with no failed and no unfinished file
+be mapped to packages, when the main process of a vitest step can load a changed package or the
+client cannot read what it loads, or when its newest result failed with no failed and no unfinished file
 named, or failed with another code than 1 and left no file running. A rerun of a red step with
 no change therefore runs its failed and unfinished files alone. MEASURED: a rerun of a red step
 with no change ran 1 failed and 19 partial test files, and the 19 had passed in the red run.
@@ -761,28 +762,68 @@ folder after the last `node_modules`, `@scope/name` for a scoped one, so a pnpm 
 names its package too. A read under `.venv/` names no package, because the pytest trace does
 not follow one library's imports of another. A complete gate keeps a gzip copy of each
 `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock` and `uv.lock` of its tree in
-`<git common dir>/devbox/locks/`, the 16 newest. When a lock file changed since a test file's
-last pass, the client compares the copy that pass read with this tree, with the devbox client's
-own entries left out:
+`<git common dir>/devbox/locks/`, after its maps name its passes. It keeps every copy that a
+pass of a map of any step names, and removes the others. Past 64 copies it removes the
+oldest, never one of its own tree. MEASURED: a bound of the 16 newest copies removed copies that
+passes still named, and the next lock file edit ran those steps in full. When a lock file
+changed since a test file's last pass, the client compares the copy that pass read with this
+tree, with the devbox client's own entries left out:
 
 - `package-lock.json`: the entries of `"packages"` under `node_modules/`, by key. A change of
   `"lockfileVersion"` cannot be mapped. The root and workspace entries describe the repository.
-- `pnpm-lock.yaml`: the entries of `packages:` and `snapshots:`, by key. A change of any other
-  section but `importers:`, such as `settings:` or `overrides:`, cannot be mapped.
+- `pnpm-lock.yaml`, `lockfileVersion` 6 and later: the entries of `packages:` and `snapshots:`,
+  by key, and the dependency entries of each importer. A key or version is compared without its
+  peer suffix, such as `(react@18.3.1)`, because a snapshot lists each resolved peer among its
+  dependencies. A change of any other section, such as
+  `settings:` or `overrides:`, or of another line of an importer, cannot be mapped. Nor can a
+  `lockfileVersion` below 6, whose keys join the peers to the version with `_`.
 - `uv.lock`: any change runs each test file that read under `.venv/`, with the reason
-  `lock uv.lock`.
+  `lock uv.lock`. MEASURED with pytest 9: the pytest process itself reads the `.dist-info`
+  folder of every installed distribution for its plugins before any test file, and those reads
+  count for every test file, so a selection by Python package would select them all.
 - `yarn.lock`, a setup input of `DEVBOX_SETUP_INPUTS` that is no lock file, a lock file added or
   removed, and a pass whose copy is gone cannot be mapped.
 
 A changed package selects each test file that read it or a package that depends on it, through
-the dependencies the lock file lists. A vitest step's own `vitest` package counts for every test
-file, and so does `.venv/` for a pytest step. A change that cannot be mapped runs the step in
-full, and `--plan` says why after `a lock file change the client cannot map to packages`. The
-setup still runs again on every lock file edit. A pass that a client before this rule recorded
-read any package, so the first lock file edit after the upgrade runs each test file that read
-under `node_modules/` or `.venv/`. MEASURED: a one-entry `package-lock.json` edit, one dev
-dependency moved from one git tag to another, ran a project's whole suite three times, each past
-its 2700 s budget.
+the dependencies the lock file lists, peer dependencies included. A package named `@types/...`
+holds type declarations, which no test loads, so a change of one selects the test files that
+read it and none through the packages that depend on it. A vitest step's own `vitest` package
+counts for every test file, and so does `.venv/` for a pytest step.
+
+The main vitest process loads the config, its plugins, the reporters and the `globalSetup` files,
+and no trace holds those reads. So for a vitest step, the client reads these files on the laptop
+from the synced tree, at plan time:
+
+- the config file: the `--config` or `-c` value of the step's command, else the first
+  `vitest.config.*` or `vite.config.*` in the step's folder or the nearest folder above it, as
+  vitest searches, and a `vitest.workspace.*` there;
+- each local file that one of them imports, each `globalSetup` file that the config names, and a
+  `--reporter` file of the command;
+- the files of a package of this repository that one of them imports by name, through the
+  package's `"exports"` or `"main"`;
+- with a `projects:` or `workspace:` key, every `vitest.config.*` and `vite.config.*` under the
+  folder of the file that holds the key.
+
+A package that a bare import of those files names (`import ... from 'x'`, `import('x')`,
+`require('x')`, with a scope and a subpath cut to the package name), or that a `--reporter` or
+`--config` value names, is one the main process can load. So is `@vitest/coverage-*` when the
+command or one of those files names coverage. A changed package that the main process can load,
+other than `vitest` and an `@types/...` package, runs the step in full, with the reason
+`a changed package that the vitest main process loads: <name>`. Every other changed package
+selects by trace. When a file of that list cannot be read, or a local import names no file of the
+checkout, the step runs in full with the reason
+`the client cannot read what the vitest main process loads: <why>`. A file that the main process
+loads by a computed path, such as `import(name)`, is not in the list. MEASURED: a rule that ran a
+vitest step in full for every changed direct dependency that no test of the step read ran it for
+a package that only another step's tests read, and for an eslint plugin that a transitive bump
+reached.
+
+A change that cannot be mapped runs the step in full, and `--plan` says why after
+`a lock file change the client cannot map to packages`. The setup still runs again on every lock
+file edit. A pass that a client before this rule recorded read any package, so the first lock
+file edit after the upgrade runs each test file that read under `node_modules/` or `.venv/`.
+MEASURED: a one-entry `package-lock.json` edit, one dev dependency moved from one git tag to
+another, ran a project's whole suite three times, each past its 2700 s budget.
 
 **What makes a test file partial.** A `worker_threads` Worker that a vitest test starts records
 its reads for that test file. So does a `node` child that the test starts directly with `spawn`,

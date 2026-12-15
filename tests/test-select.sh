@@ -968,8 +968,10 @@ echo "-- a lock file edit selects the test files that read a changed package"
 # project, and its whole suite ran three times, each past its 2700 s budget.
 new_repo lock
 add_step web runner=vitest dir=web/
-# lock_json <dep-fixture version> <left-pad-fixture version>: app-lib-fixture
-# depends on dep-fixture.
+# lock_json <dep-fixture version> <left-pad-fixture version> [<vite-plugin-fixture
+# version> [<@types/node version>]]: app-lib-fixture depends on dep-fixture and
+# has @types/node as its peer. The vite plugin is a package that only the
+# config, which web/vitest.config.ts holds, loads in the main vitest process.
 lock_json() {
   cat >package-lock.json <<EOF
 {
@@ -981,15 +983,26 @@ lock_json() {
     "": {
       "name": "app-fixture",
       "devDependencies": {
+        "@types/node": "^22.0.0",
         "app-lib-fixture": "^1.0.0",
-        "left-pad-fixture": "^1.0.0"
+        "left-pad-fixture": "^1.0.0",
+        "vite-plugin-fixture": "^1.0.0"
       }
+    },
+    "node_modules/@types/node": {
+      "version": "${4:-22.0.0}"
     },
     "node_modules/app-lib-fixture": {
       "version": "1.0.0",
       "dependencies": {
         "dep-fixture": "^1.0.0"
+      },
+      "peerDependencies": {
+        "@types/node": "*"
       }
+    },
+    "node_modules/vite-plugin-fixture": {
+      "version": "${3:-1.0.0}"
     },
     "node_modules/dep-fixture": {
       "version": "$1"
@@ -1002,6 +1015,8 @@ lock_json() {
 }
 EOF
 }
+printf "import { defineConfig } from 'vitest/config'\nimport plugin from 'vite-plugin-fixture'\nexport default defineConfig({ plugins: [plugin()] })\n" \
+  >web/vitest.config.ts
 w_trace() { trace web "read web/src/w.test.ts web/src/w.ts" "setup web/src/w.test.ts node_modules/app-lib-fixture/"; }
 lock_json 1.0.0 1.0.0
 plan changed
@@ -1041,6 +1056,163 @@ lock_json 1.0.1 1.0.2
 plan changed
 assert_eq "web=run" "$(actions)" "a lock file edit with no copy of the lock file of a pass runs the step in full"
 assert_ok "and the plan line says why" contains "no copy of package-lock.json as its last pass read it" "$(reason_of web)"
+both_trace() {
+  trace web "read web/src/w.test.ts web/src/w.ts" "setup web/src/w.test.ts node_modules/app-lib-fixture/" \
+    "read web/src/v.test.ts web/src/w.ts" "setup web/src/v.test.ts node_modules/left-pad-fixture/"
+}
+both_trace
+gate
+lock_json 1.0.1 1.0.2 1.0.1
+plan changed
+assert_eq "web=run" "$(actions)" "a vitest step runs in full for a changed package that its config imports, which the main process loads"
+assert_ok "and the plan line names it" contains "a changed package that the vitest main process loads: vite-plugin-fixture" "$(reason_of web)"
+both_trace
+gate
+lock_json 1.0.1 1.0.2 1.0.1 22.0.1
+plan changed
+assert_eq "web=carry" "$(actions)" "a bump of @types/node, a peer of a package a test read, selects no file, since no test loads type declarations"
+assert_eq "no test read a changed file" "$(reason_of web)" "with the reason"
+
+echo "-- a changed package runs a vitest step in full only when its main process can load it"
+# MEASURED: a rule that ran a vitest step in full for every changed direct
+# dependency that no test of the step read ran a step for a package that only
+# another step's tests read, and for a lint plugin that a transitive bump
+# reached, so every vitest step of a project ran in full.
+new_repo two
+add_step web runner=vitest dir=web/
+add_step api runner=vitest dir=api/
+lock_json 1.0.0 1.0.0
+plan changed
+both_trace
+trace api "read api/src/a.test.ts api/src/a.ts" "setup api/src/a.test.ts node_modules/app-lib-fixture/"
+gate
+lock_json 1.0.0 1.0.1
+plan changed
+assert_eq "web=select api=carry" "$(actions)" "a package that only another step's tests read selects nothing in this step"
+assert_eq "web/src/v.test.ts" "$(files_of web)" "and the step whose test read it selects that test file"
+# lock_lint <dep-fixture version>: app-lib-fixture and eslint-fixture, a lint
+# plugin that no vitest process loads, both depend on dep-fixture.
+lock_lint() {
+  cat >package-lock.json <<EOF
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "devDependencies": {
+        "app-lib-fixture": "^1.0.0",
+        "eslint-fixture": "^1.0.0"
+      }
+    },
+    "node_modules/app-lib-fixture": {
+      "version": "1.0.0",
+      "dependencies": {
+        "dep-fixture": "^1.0.0"
+      }
+    },
+    "node_modules/eslint-fixture": {
+      "version": "1.0.0",
+      "dependencies": {
+        "dep-fixture": "^1.0.0"
+      }
+    },
+    "node_modules/dep-fixture": {
+      "version": "$1"
+    }
+  }
+}
+EOF
+}
+new_repo lint
+add_step web runner=vitest dir=web/
+lock_lint 1.0.0
+plan changed
+trace web "read web/src/w.test.ts web/src/w.ts" "setup web/src/w.test.ts node_modules/app-lib-fixture/" \
+  "read web/src/v.test.ts web/src/w.ts"
+gate
+lock_lint 1.0.1
+plan changed
+assert_eq "web=select" "$(actions)" "a transitive bump that reaches a lint plugin selects by trace"
+assert_eq "web/src/w.test.ts" "$(files_of web)" "only the test file that read a package depending on the bump"
+
+new_repo gsetup
+add_step web runner=vitest dir=web/
+# The config names a globalSetup file, which imports a local file, which
+# imports left-pad-fixture by a subpath. The main vitest process runs it.
+cat >web/vitest.config.mts <<'EOF'
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    globalSetup: [
+      './src/global-setup.ts',
+    ],
+  },
+});
+EOF
+printf "import { pad } from './pad.js';\nexport default function setup() { pad(); }\n" >web/src/global-setup.ts
+printf 'import leftPad from "left-pad-fixture/lib/index.js";\nexport const pad = () => leftPad("x", 2);\n' >web/src/pad.ts
+lock_json 1.0.0 1.0.0
+plan changed
+w_trace
+gate
+lock_json 1.0.0 1.0.1
+plan changed
+assert_eq "web=run" "$(actions)" "a package that a globalSetup file imports through a local file runs the step in full"
+assert_ok "and the plan line names it" contains "a changed package that the vitest main process loads: left-pad-fixture" "$(reason_of web)"
+w_trace
+gate
+lock_json 1.0.1 1.0.1
+plan changed
+assert_eq "web=select" "$(actions)" "a package that no file of the main process imports still selects by trace"
+assert_eq "web/src/w.test.ts" "$(files_of web)" "the test file that read the package depending on it"
+
+new_repo badcfg
+add_step web runner=vitest dir=web/
+printf "import { shared } from './vitest.shared'\nexport default shared\n" >web/vitest.config.ts
+lock_json 1.0.0 1.0.0
+plan changed
+w_trace
+gate
+lock_json 1.0.0 1.0.1
+plan changed
+assert_eq "web=run" "$(actions)" "a config whose local import the client cannot read runs the step in full"
+assert_ok "and the plan line says why" \
+  contains "the client cannot read what the vitest main process loads: the import ./vitest.shared of web/vitest.config.ts names no file of the checkout" "$(reason_of web)"
+
+echo "-- the lock file copies that a pass names stay"
+# MEASURED: the 16 newest copies were kept, so the copies that the passes of
+# older maps still named went, and the next lock file edit ran in full.
+new_repo copies
+add_step web runner=vitest dir=web/
+lock_json 1.0.0 1.0.0
+plan changed
+both_trace
+gate
+LOCKS="$(devbox_map_dir)/../locks"
+first="$(sha256sum <package-lock.json | cut -c1-64).gz"
+touch -d '3 hours ago' "$LOCKS/$first"
+for i in $(seq 1 20); do
+  printf 'old %s\n' "$i" | gzip -c >"$LOCKS/$(printf '%064d' "$i").gz"
+  touch -d '2 hours ago' "$LOCKS/$(printf '%064d' "$i").gz"
+done
+printf 'new\n' | gzip -c >"$LOCKS/$(printf 'f%063d' 1).gz"
+lock_json 1.0.0 1.0.1
+plan changed
+trace web "read web/src/v.test.ts web/src/w.ts" "setup web/src/v.test.ts node_modules/left-pad-fixture/"
+gate
+assert_ok "the copy that the pass of w.test.ts names stays, though it is the oldest of 23" test -f "$LOCKS/$first"
+assert_eq 0 "$(find "$LOCKS" -name '0*.gz' | wc -l)" "an old copy that no pass names is removed"
+assert_fail "and so is a new one: the age of a copy decides nothing" test -f "$LOCKS/$(printf 'f%063d' 1).gz"
+assert_ok "the copy of this tree stays" test -f "$LOCKS/$(sha256sum <package-lock.json | cut -c1-64).gz"
+lock_json 1.0.1 1.0.1
+plan changed
+assert_eq "web/src/w.test.ts" "$(files_of web)" "so a lock file edit still selects by the copy of the oldest pass"
+DEVBOX_LOCK_MAX=1
+manifest
+devbox_plan_store_locks "$M"
+assert_eq "$(sha256sum <package-lock.json | cut -c1-64).gz" "$(cd "$LOCKS" && ls)" \
+  "past DEVBOX_LOCK_MAX the oldest copies go, never the copy of this tree"
+DEVBOX_LOCK_MAX=64
 
 echo "-- what a lock file edit names, by format"
 new_repo formats
@@ -1064,5 +1236,147 @@ done
 printf 'lockfileVersion: %s\n' "'6.0'" >pnpm-lock.yaml
 rc=0; out="$(_devbox_plan_lock_diff pnpm-lock.yaml "$(sha256sum <"$TMP/locks-a/pnpm-lock.yaml" | cut -c1-64)")" || rc=$?
 assert_eq "3 pnpm-lock.yaml: a line outside its package entries changed" "$rc $out" "a pnpm-lock.yaml header change cannot be mapped"
+
+# lock_diff <file>: what the lock file in $TMP/lock-old, kept as a pass's
+# copy, and <file> in this tree differ by, as `<rc> <lines>`.
+lock_diff() {
+  local f="$1" sha rc=0 out
+  cp "$TMP/lock-old" "$f"
+  manifest
+  devbox_plan_store_locks "$M"
+  sha="$(sha256sum <"$f" | cut -c1-64)"
+  cp "$TMP/lock-new" "$f"
+  out="$(_devbox_plan_lock_diff "$f" "$sha")" || rc=$?
+  printf '%s %s' "$rc" "$(printf '%s\n' "$out" | LC_ALL=C sort | xargs)"
+}
+# pnpm_importers <version of foo in modules/a> [<dependenciesMeta line>]
+pnpm_importers() {
+  cat <<EOF
+lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  modules/a:
+    dependencies:
+      foo:
+        specifier: ^$1
+        version: $1
+${2-}
+  modules/b:
+    dependencies:
+      foo:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  foo@1.0.0:
+    resolution: {integrity: sha512-aaa}
+
+  foo@2.0.0:
+    resolution: {integrity: sha512-bbb}
+
+snapshots:
+
+  foo@1.0.0: {}
+
+  foo@2.0.0: {}
+EOF
+}
+pnpm_importers 1.0.0 >"$TMP/lock-old"
+pnpm_importers 2.0.0 >"$TMP/lock-new"
+assert_eq "0 name foo" "$(lock_diff pnpm-lock.yaml)" \
+  "an importer that moves to another version of a package names it, with no packages or snapshots entry changed"
+pnpm_importers 1.0.0 $'    dependenciesMeta:\n      foo:\n        injected: true\n' >"$TMP/lock-new"
+assert_eq "3 pnpm-lock.yaml: a line outside its package entries changed" "$(lock_diff pnpm-lock.yaml)" \
+  "another line of an importer is the header"
+# pnpm_v5 <integrity>: lockfileVersion 5.4, whose keys join the peers with `_`.
+pnpm_v5() {
+  cat <<EOF
+lockfileVersion: 5.4
+
+importers:
+
+  .:
+    specifiers:
+      foo: ^1.0.0
+    dependencies:
+      foo: 1.0.0_react@18.2.0
+
+packages:
+
+  /foo/1.0.0_react@18.2.0:
+    resolution: {integrity: sha512-$1}
+    peerDependencies:
+      react: ^18
+    dev: false
+EOF
+}
+pnpm_v5 aaa >"$TMP/lock-old"
+pnpm_v5 bbb >"$TMP/lock-new"
+assert_eq "3 pnpm-lock.yaml: its lockfileVersion is 5.4, and the client reads the keys of lockfileVersion 6 and later" \
+  "$(lock_diff pnpm-lock.yaml)" "a lockfileVersion 5 file cannot be mapped, since its peer suffix would read as part of a name"
+# pnpm_peers <@types/node version> <react version>: vitest has @types/node as
+# an optional peer, react-dom has react as its peer.
+pnpm_peers() {
+  cat <<EOF
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    devDependencies:
+      react-dom:
+        specifier: ^18.0.0
+        version: 18.3.1(react@$2)
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.8(@types/node@$1)
+
+packages:
+
+  '@types/node@$1':
+    resolution: {integrity: sha512-$1}
+
+  react-dom@18.3.1:
+    resolution: {integrity: sha512-rd}
+    peerDependencies:
+      react: ^18.3.1
+
+  react@$2:
+    resolution: {integrity: sha512-$2}
+
+  vitest@2.1.8:
+    resolution: {integrity: sha512-v}
+    peerDependencies:
+      '@types/node': ^18.0.0 || >=20.0.0
+    peerDependenciesMeta:
+      '@types/node':
+        optional: true
+
+snapshots:
+
+  '@types/node@$1': {}
+
+  react-dom@18.3.1(react@$2):
+    dependencies:
+      react: $2
+
+  react@$2: {}
+
+  vitest@2.1.8(@types/node@$1):
+    optionalDependencies:
+      '@types/node': $1
+EOF
+}
+pnpm_peers 22.10.2 18.3.1 >"$TMP/lock-old"
+pnpm_peers 22.10.3 18.3.1 >"$TMP/lock-new"
+assert_eq "0 name @types/node" "$(lock_diff pnpm-lock.yaml)" \
+  "a bump of a type-only peer names that package alone, and no snapshot whose peer suffix holds it"
+pnpm_peers 22.10.2 18.3.2 >"$TMP/lock-new"
+assert_eq "0 name react name react-dom" "$(lock_diff pnpm-lock.yaml)" \
+  "a bump of a peer that runs names the package that has it as its peer"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"
