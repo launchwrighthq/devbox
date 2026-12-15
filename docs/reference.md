@@ -342,6 +342,7 @@ guard per value and why doctor once read values that disagreed with `source`.
 | `DEVBOX_SETUP_INPUTS` | no | files whose content decides whether `DEVBOX_SETUP` must run again; unset, the setup runs on every run, and with `DEVBOX_SETUP` unset too, the lock files the default setup installs |
 | `DEVBOX_SETUP_OUTPUTS` | no | what a setup writes beside no lock file, such as a generated asset folder or `~/.cache/ms-playwright`; the setup skip asks for each one, and `devbox ci cache` caches them. A setup other than the default install that sets none gets no CI cache |
 | `DEVBOX_SHARED_INPUTS` | no | files every step reads, such as a lock file or a base tsconfig; a change to one runs every step |
+| `DEVBOX_VITEST_MAIN_FILES` | no | patterns of the files that the main vitest process of every vitest step loads by a path the config computes, such as `**/tests/vitest.plugins.mts`; the client reads them as it reads the config (see "Lock file edits" below). Unset, no extra files |
 | `DEVBOX_LOCAL_GATE` | no | with no `.devbox.env`: `ci`, the default since 4.0, runs the gate on this machine only with `CI` set or `--local`, `always` runs it here, the default before 4.0, `never` exits 2 |
 | `DEVBOX_ENVIRONMENT` | no | a command run in the same shell before every other one, to export test-service settings |
 | `DEVBOX_PROVISION` | no | a command RunPod runs as root before setup, to install system packages |
@@ -479,12 +480,16 @@ sync stops a new symlink at any depth, and an older one survived in the workspac
 this machine, `devbox setup` or `devbox verify --local`, removes none: there the link is the
 developer's own.
 
-`DEVBOX_SETUP_INPUTS`, `DEVBOX_SETUP_OUTPUTS` and `DEVBOX_SHARED_INPUTS` are paths relative to
-the checkout root, separated by spaces, with no `..`, no leading `/` or `-`, and only letters,
-digits and `. _ + @ / -`. A `DEVBOX_SETUP_OUTPUTS` path may also start with `~/`. All three, and
+`DEVBOX_SETUP_INPUTS`, `DEVBOX_SETUP_OUTPUTS`, `DEVBOX_SHARED_INPUTS` and
+`DEVBOX_VITEST_MAIN_FILES` are paths relative to the checkout root, separated by spaces, with no
+`..`, no leading `/` or `-`, and only letters, digits and `. _ + @ / -`. A `DEVBOX_SETUP_OUTPUTS`
+path may also start with `~/`. A `DEVBOX_VITEST_MAIN_FILES` path is a pattern and may also hold
+`*`, which matches within one folder. A `**` part matches any number of folders, none included.
+A pattern that matches no file is no error. All four, and
 `DEVBOX_LOCAL_GATE`, come from the committed file alone: an exported `DEVBOX_SETUP_INPUTS` would
 skip a setup the lock files say must run, an exported `DEVBOX_SETUP_OUTPUTS` would let a CI cache
-restore a setup key without the outputs, and an exported
+restore a setup key without the outputs, an exported `DEVBOX_VITEST_MAIN_FILES` would select by
+trace a step whose main process loads a changed package, and an exported
 `DEVBOX_LOCAL_GATE` would run a gate on a laptop the project refused. `DEVBOX_RERUN` may also
 come from the environment, which wins over the file.
 
@@ -797,6 +802,8 @@ from the synced tree, at plan time:
 - the config file: the `--config` or `-c` value of the step's command, else the first
   `vitest.config.*` or `vite.config.*` in the step's folder or the nearest folder above it, as
   vitest searches, and a `vitest.workspace.*` there;
+- each file of the checkout that a pattern of `DEVBOX_VITEST_MAIN_FILES` matches, for every
+  vitest step;
 - each local file that one of them imports, each `globalSetup` file that the config names, and a
   `--reporter` file of the command;
 - the files of a package of this repository that one of them imports by name, through the
@@ -813,7 +820,10 @@ other than `vitest` and an `@types/...` package, runs the step in full, with the
 selects by trace. When a file of that list cannot be read, or a local import names no file of the
 checkout, the step runs in full with the reason
 `the client cannot read what the vitest main process loads: <why>`. A file that the main process
-loads by a computed path, such as `import(name)`, is not in the list. MEASURED: a rule that ran a
+loads by a computed path, such as `import(name)`, is not in the list unless a pattern of
+`DEVBOX_VITEST_MAIN_FILES` matches it. A preset that loads `<package>/tests/vitest.plugins.mts` of
+each workspace package that way needs `DEVBOX_VITEST_MAIN_FILES="**/tests/vitest.plugins.mts"`.
+Without it, a change of a vite plugin that only those files import selects by trace. MEASURED: a rule that ran a
 vitest step in full for every changed direct dependency that no test of the step read ran it for
 a package that only another step's tests read, and for an eslint plugin that a transitive bump
 reached.

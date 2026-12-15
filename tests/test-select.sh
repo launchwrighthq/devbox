@@ -52,7 +52,7 @@ new_repo() {
   done
   mkdir -p .devbox && printf 'DEVBOX_PROJECT=app\nDEVBOX_SETUP=true\n' >.devbox/config.env
   DEVBOX_CONFIG="$PWD/.devbox/config.env"
-  DEVBOX_SHARED_INPUTS="" DEVBOX_FORWARD_ENV="" DEVBOX_SETUP_INPUTS=""
+  DEVBOX_SHARED_INPUTS="" DEVBOX_FORWARD_ENV="" DEVBOX_SETUP_INPUTS="" DEVBOX_VITEST_MAIN_FILES=""
   rm -rf "$TRACES" && mkdir -p "$TRACES"
   declare -ga STEP_NAMES=()
   declare -gA STEP_AFTER=() STEP_INPUTS=() STEP_RUNNER=() STEP_NARROW=() \
@@ -1178,6 +1178,66 @@ plan changed
 assert_eq "web=run" "$(actions)" "a config whose local import the client cannot read runs the step in full"
 assert_ok "and the plan line says why" \
   contains "the client cannot read what the vitest main process loads: the import ./vitest.shared of web/vitest.config.ts names no file of the checkout" "$(reason_of web)"
+
+# MEASURED: the scan printed a `pkg` line for the package before it found that
+# the package exports no file, and that line joined the reason, so --plan
+# printed a stray line under the step's line.
+new_repo wsdist
+add_step web runner=vitest dir=web/
+mkdir -p packages/preset
+printf '{\n  "name": "@app/preset",\n  "exports": {\n    "./vitest": "./dist/v.js"\n  }\n}\n' >packages/preset/package.json
+printf "import { preset } from '@app/preset/vitest'\nexport default preset()\n" >web/vitest.config.ts
+lock_json 1.0.0 1.0.0
+plan changed
+w_trace
+gate
+lock_json 1.0.0 1.0.1
+plan changed
+assert_eq "web=run" "$(actions)" "a package of this checkout that exports no file for the import runs the step in full"
+assert_ok "with the reason" contains "; the client cannot read what the vitest main process loads: the package @app/preset of this checkout, which web/vitest.config.ts imports, exports no file for ./vitest" \
+  "$(reason_of web)"
+assert_eq 1 "$(devbox_plan_print | wc -l)" "and --plan prints the step on one line"
+
+echo "-- DEVBOX_VITEST_MAIN_FILES names the files the main vitest process loads by a computed path"
+# MEASURED: a preset loads each workspace package's tests/vitest.plugins.mts
+# through a path it computes, which no scan of the config can follow, so a
+# vite plugin that only that file imports selected by trace.
+# main_files_repo <repo> <DEVBOX_VITEST_MAIN_FILES>: a gate in which a test
+# read the plugin, then a bump of the plugin.
+main_files_repo() {
+  new_repo "$1"
+  add_step web runner=vitest dir=web/
+  [ -z "$2" ] || printf 'DEVBOX_VITEST_MAIN_FILES="%s"\n' "$2" >>.devbox/config.env
+  DEVBOX_VITEST_MAIN_FILES="$2"
+  printf "import { join } from 'node:path'\nconst plugins = join(import.meta.dirname, 'tests', 'vitest.plugins.mts')\nexport default async () => ({ plugins: (await import(plugins)).default })\n" \
+    >web/vitest.config.ts
+  mkdir -p web/tests
+  printf "import plugin from 'vite-plugin-fixture'\nexport default [plugin()]\n" >web/tests/vitest.plugins.mts
+  lock_json 1.0.0 1.0.0
+  plan changed
+  trace web "read web/src/w.test.ts web/src/w.ts" \
+    "read web/src/v.test.ts web/src/w.ts" "setup web/src/v.test.ts node_modules/vite-plugin-fixture/"
+  gate
+  lock_json 1.0.0 1.0.0 1.0.1
+  plan changed
+}
+main_files_repo mainnone ""
+assert_eq "web=select" "$(actions)" "without the key, a plugin that only a computed path loads selects by trace"
+assert_eq "web/src/v.test.ts" "$(files_of web)" "the test file that read the plugin"
+main_files_repo mainpath web/tests/vitest.plugins.mts
+assert_eq "web=run" "$(actions)" "a plugin that a file of DEVBOX_VITEST_MAIN_FILES imports runs the step in full"
+assert_ok "and the plan line names it" contains "a changed package that the vitest main process loads: vite-plugin-fixture" "$(reason_of web)"
+main_files_repo mainglob "nothing/*.mts **/tests/vitest.plugins.mts"
+assert_eq "web=run" "$(actions)" "a ** pattern matches the file in any folder, and a pattern that matches no file is no error"
+assert_ok "and the plan line names it" contains "a changed package that the vitest main process loads: vite-plugin-fixture" "$(reason_of web)"
+main_files_repo mainmiss "tests/*.mts */vitest.plugins.mts"
+assert_eq "web=select" "$(actions)" "a * matches within one folder, so patterns that miss the file select by trace"
+printf '%064d  %s\n' 0 tests/vitest.plugins.mts 0 a/b/tests/vitest.plugins.mts 0 a/tests/vitest.plugins.mtsx \
+  0 tests/vitestXplugins.mts 0 a/tests/x/vitest.plugins.mts 0 web/a.setup.mts 0 web/a/b.setup.mts >"$TMP/globs"
+assert_eq "tests/vitest.plugins.mts
+a/b/tests/vitest.plugins.mts
+web/a.setup.mts" "$(DEVBOX_VITEST_MAIN_FILES="**/tests/vitest.plugins.mts web/*.setup.mts" _devbox_plan_main_files "$TMP/globs")" \
+  "** matches no folder or several, * stays within one folder, . matches only a dot, and a pattern matches the whole path"
 
 echo "-- the lock file copies that a pass names stay"
 # MEASURED: the 16 newest copies were kept, so the copies that the passes of

@@ -20,6 +20,8 @@
 #   DEVBOX_FORWARD_ENV     the forwarded names, separated by spaces
 #   DEVBOX_SHARED_INPUTS   the shared input paths, separated by spaces
 #   DEVBOX_SETUP_INPUTS    the files the setup installs from, separated by spaces
+#   DEVBOX_VITEST_MAIN_FILES  the patterns of the files the main vitest
+#                          process loads, separated by spaces
 #   RERUN_FLAG             `full` or `changed` from --full, --fresh or --changed
 #   DEVBOX_RERUN_ENV       DEVBOX_RERUN as the environment held it when the
 #                          process started, read before the config parser
@@ -815,18 +817,48 @@ _devbox_plan_pkg_dirs() {
       done
 }
 
+# Print each path of the manifest $1 that a pattern of DEVBOX_VITEST_MAIN_FILES
+# matches: `*` within one path part, a `**` part any number of folders. A
+# preset can load a file by a computed path, such as each workspace package's
+# `tests/vitest.plugins.mts`, which no scan of the config can follow, so the
+# project names those files.
+_devbox_plan_main_files() {
+  [ -n "${DEVBOX_VITEST_MAIN_FILES:-}" ] || return 0
+  PLAN_GLOBS="$DEVBOX_VITEST_MAIN_FILES" awk "$_DEVBOX_PLAN_AWK_PATH"'
+    function to_re(g,   i, n, c, r) {
+      r = "^"; n = length(g)
+      for (i = 1; i <= n; i++) {
+        c = substr(g, i, 1)
+        if (c != "*") { r = r (c ~ /[.+]/ ? "[" c "]" : c); continue }
+        if (substr(g, i + 1, 1) == "*" && (i == 1 || substr(g, i - 1, 1) == "/")) {
+          i++
+          while (substr(g, i + 1, 1) == "*") i++
+          if (i == n) { r = r ".*"; continue }
+          if (substr(g, i + 1, 1) == "/") { r = r "(.*/)?"; i++; continue }
+        }
+        r = r "[^/]*"
+      }
+      return r "$"
+    }
+    BEGIN { ng = split(ENVIRON["PLAN_GLOBS"], g, " "); for (i = 1; i <= ng; i++) re[i] = to_re(g[i]) }
+    substr($0, 1, 5) == "list\t" { next }
+    { p = path_of($0); for (i = 1; i <= ng; i++) if (p ~ re[i]) { print p; next } }' "$1"
+}
+
 # _devbox_plan_vitest_main <step> <manifest>
 # Print what the main vitest process of the runner step <step> can load:
 # `pkg <name>` for each package a bare import names, in the config file (the
 # --config of its command, else vitest's own search from its folder up), the
-# workspace file, a reporter file, a globalSetup file and every file of this
+# workspace file, a reporter file, a globalSetup file, a file of
+# DEVBOX_VITEST_MAIN_FILES (_devbox_plan_main_files) and every file of this
 # checkout they import, through the "exports" of a package of this repository
 # too; `pkg <name>` for a --reporter or --config that names a package; and
 # `coverage` when the command or one of those files names coverage. With a
 # `projects:` or `workspace:` key, every config file under the config's folder
-# counts too. Returns 3 with the reason on stdout when one of those files
-# cannot be read or an import names no file. A file that the process loads by
-# a computed path, such as `import(name)`, stays out.
+# counts too. Returns 3 with the reason as the last line of stdout when one of
+# those files cannot be read or an import names no file. A file that the
+# process loads by a computed path, such as `import(name)`, stays out unless
+# DEVBOX_VITEST_MAIN_FILES names it.
 _devbox_plan_vitest_main() {
   local step="$1" manifest="$2" dir="${STEP_DIR[$1]-}" d n w v i f kind val r out out2 name sub
   local cfg="" projects="" projdir="" wsread=""
@@ -870,6 +902,10 @@ _devbox_plan_vitest_main() {
   done
   [ -z "$cfg" ] || queue+=("$cfg")
   for f in "${queue[@]}"; do seen[$f]=1; done
+  out="$(_devbox_plan_main_files "$manifest")" || return 2
+  while IFS= read -r r; do
+    [ -z "$r" ] || [ -n "${seen[$r]+x}" ] || { seen[$r]=1; queue+=("$r"); }
+  done <<<"$out"
   while [ "${#queue[@]}" -gt 0 ]; do
     batch=("${queue[@]}") queue=()
     for f in "${batch[@]}"; do
@@ -1014,7 +1050,9 @@ _devbox_plan_lock_info() {
   main="$(_devbox_plan_vitest_main "$step" "$manifest")" || rc=$?
   case "$rc" in
     0) ;;
-    3) _plan_why="the client cannot read what the vitest main process loads: $main"; return 1 ;;
+    # The `pkg` lines printed before the failure precede the reason, and a
+    # reason with them printed a stray line under the step's plan line.
+    3) _plan_why="the client cannot read what the vitest main process loads: ${main##*$'\n'}"; return 1 ;;
     *) return 2 ;;
   esac
   while IFS= read -r p; do
