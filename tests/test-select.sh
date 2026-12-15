@@ -568,7 +568,10 @@ assert_eq "test=run lint=carry" "$(actions)" \
   "D8b: a lock file edit gives the runner step a new map, and the lint, which read nothing under a setup output, carries"
 assert_ok "D8b: the runner step's context holds the setup key" test "${PLAN_CTX[test]}" != "$ctxa"
 assert_eq "$ctxl" "${PLAN_CTX[lint]}" "D8b: the lint's context does not"
-assert_ok "D8b: and the runner step runs for want of a map of this context" contains "no map" "$(reason_of test)"
+assert_eq "${PLAN_CTX[test]} $ctxa" "${PLAN_CTX[test]} ${PLAN_RCTX[test]}" \
+  "D8b: with no map of its own context yet, it reads the map of the lock file before"
+assert_ok "D8b: and runs in full, since that lock file's copy holds no package entry the client reads" \
+  contains "a lock file change the client cannot map to packages: package-lock.json: it holds no \"packages\" object" "$(reason_of test)"
 pytest_trace
 gate
 ctxb="${PLAN_CTX[test]}"
@@ -800,8 +803,9 @@ assert_eq "no test read a changed file" "$(reason_of test)" "and carries, since 
 cp "$TMP/locks-c/package-lock.json" .
 plan changed
 assert_ok "a bump of another package starts a new map context" test "${PLAN_CTX[test]}" != "$ctx0"
-assert_eq "test=run" "$(actions)" "and runs the step in full"
-assert_ok "for want of a map of this context" contains "no map" "$(reason_of test)"
+assert_eq "$ctx0" "${PLAN_RCTX[test]}" "and reads the map of the context before"
+assert_eq "test=carry" "$(actions)" "where no test file read under node_modules/, so the step carries"
+assert_eq "no test read a changed file" "$(reason_of test)" "with the reason"
 
 echo "-- a devbox client pin in package.json or pyproject.toml selects no test"
 # MEASURED: after a client bump every vitest test file read package.json, so
@@ -906,5 +910,159 @@ assert_eq "tests/test_a.py
 tests/test_b.py" "$(awk -F'\t' '$1 == "test" { print $3 }' "$P")" "and so do the test lines, which a resume runs by path"
 rm "$(devbox_record_dir)/$LAST_RUN.record"
 assert_eq "" "$(devbox_map_uncollected test "${PLAN_CTX[test]}")" "with the record of that full run pruned, the reader names nothing"
+
+echo "-- a red rerun with no change runs its failed and unfinished files, and no partial file that passed"
+# MEASURED: a full gate ended red, and the next devbox verify with no change
+# ran 1 failed and 19 partial test files of one step. The 19 had passed in the
+# red run, and no input of the step had changed since.
+new_repo rerun
+add_step test runner=pytest narrow=failed
+# The trace of a run of the test files named: test_a.py reads the data file,
+# test_b.py starts a child process, so it is partial.
+rerun_trace() {
+  local t
+  local -a lines=("read - pytest.ini")
+  for t in "$@"; do
+    case "$t" in
+      tests/test_a.py) lines+=("read $t src/a.py" "read $t data/one.json" "read $t tests/conftest.py") ;;
+      tests/test_b.py) lines+=("read $t src/b.py" "read $t tests/conftest.py" "partial $t child process (subprocess.Popen python)") ;;
+      tests/test_c.py) lines+=("read $t tests/conftest.py") ;;
+    esac
+  done
+  trace test "${lines[@]}"
+}
+plan changed
+rerun_trace tests/test_a.py tests/test_b.py tests/test_c.py
+gate file=test:pytest:tests/test_a.py:pass file=test:pytest:tests/test_b.py:pass file=test:pytest:tests/test_c.py:pass
+edit src/a.py
+plan changed
+assert_eq "tests/test_a.py
+tests/test_b.py" "$(files_of test)" "an edit selects the file that read it, and the partial file, since an input of its step changed"
+rerun_trace tests/test_a.py tests/test_b.py
+gate test=fail:1 file=test:pytest:tests/test_a.py:fail file=test:pytest:tests/test_b.py:pass
+plan changed
+assert_eq "test=select" "$(actions)" "a rerun of the red step with no change selects"
+assert_eq "tests/test_a.py" "$(files_of test)" "only the failed file: the partial file passed in the red run, and no input changed since"
+assert_eq "test  select 1 files  selected 1 of 3 test files
+  tests/test_a.py  failed" "$(devbox_plan_print)" "--plan names the failed file and its reason"
+edit data/one.json
+plan changed
+assert_eq "tests/test_a.py
+tests/test_b.py" "$(files_of test)" "the same rerun with a changed input of the step runs the partial file too"
+assert_eq "failed partial" "$(freason_of test tests/test_a.py) $(freason_of test tests/test_b.py)" "each with its reason"
+printf 'data/one.json v1\n' >data/one.json
+plan changed
+rerun_trace tests/test_a.py
+gate test=fail:137 file=test:pytest:tests/test_a.py:open
+plan changed
+assert_eq "test=select" "$(actions)" "a step a crash stopped with a file still running selects"
+assert_eq "tests/test_a.py" "$(files_of test)" "its unfinished file alone, and no partial file that passed"
+assert_eq "unfinished" "$(freason_of test tests/test_a.py)" "with the reason unfinished"
+gate test=fail:137
+plan changed
+assert_eq "test=run" "$(actions)" "a crash that names no file runs the step in full"
+
+echo "-- a lock file edit selects the test files that read a changed package"
+# MEASURED: a one-entry package-lock.json edit, one dev dependency moved from
+# one git tag to another, started a new map for every runner step of a
+# project, and its whole suite ran three times, each past its 2700 s budget.
+new_repo lock
+add_step web runner=vitest dir=web/
+# lock_json <dep-fixture version> <left-pad-fixture version>: app-lib-fixture
+# depends on dep-fixture.
+lock_json() {
+  cat >package-lock.json <<EOF
+{
+  "name": "app-fixture",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app-fixture",
+      "devDependencies": {
+        "app-lib-fixture": "^1.0.0",
+        "left-pad-fixture": "^1.0.0"
+      }
+    },
+    "node_modules/app-lib-fixture": {
+      "version": "1.0.0",
+      "dependencies": {
+        "dep-fixture": "^1.0.0"
+      }
+    },
+    "node_modules/dep-fixture": {
+      "version": "$1"
+    },
+    "node_modules/left-pad-fixture": {
+      "version": "$2",
+      "resolved": "git+ssh://git@example.invalid/left-pad-fixture.git#v$2"
+    }
+  }
+}
+EOF
+}
+w_trace() { trace web "read web/src/w.test.ts web/src/w.ts" "setup web/src/w.test.ts node_modules/app-lib-fixture/"; }
+lock_json 1.0.0 1.0.0
+plan changed
+trace web "read web/src/w.test.ts web/src/w.ts" "setup web/src/w.test.ts node_modules/app-lib-fixture/" \
+  "read web/src/v.test.ts web/src/w.ts" "setup web/src/v.test.ts node_modules/left-pad-fixture/"
+gate
+assert_eq 1 "$(find "$(devbox_map_dir)/../locks" -name '*.gz' | wc -l)" "a complete gate keeps a copy of the lock file"
+plan changed
+assert_eq "web=carry" "$(actions)" "an unchanged lock file carries"
+lock_json 1.0.0 1.0.1
+plan changed
+assert_ok "a lock file edit gives the runner step a new context" test "${PLAN_CTX[web]}" != "${PLAN_RCTX[web]}"
+assert_eq "web=select" "$(actions)" "and selects on the map of the context before"
+assert_eq "web/src/v.test.ts" "$(files_of web)" "only the test file that read the package whose entry changed"
+assert_eq "web  select 1 files  selected 1 of 2 test files
+  web/src/v.test.ts  lock left-pad-fixture" "$(devbox_plan_print)" "--plan names the package"
+trace web "read web/src/v.test.ts web/src/w.ts" "setup web/src/v.test.ts node_modules/left-pad-fixture/"
+gate
+plan changed
+assert_eq "web=carry" "$(actions)" "the selection passed, so the next plan carries"
+lock_json 1.0.1 1.0.1
+plan changed
+assert_eq "web/src/w.test.ts" "$(files_of web)" "a changed dependency selects the test file that read the package depending on it"
+assert_eq "lock app-lib-fixture" "$(freason_of web web/src/w.test.ts)" "with the package it read"
+w_trace
+gate
+printf '{\n  "lockfileVersion": 1,\n  "dependencies": {}\n}\n' >package-lock.json
+plan changed
+assert_eq "web=run" "$(actions)" "a lock file the client cannot map to packages runs the step in full"
+assert_ok "and the plan line says why" \
+  contains "a lock file change the client cannot map to packages: package-lock.json: it holds no \"packages\" object" "$(reason_of web)"
+lock_json 1.0.1 1.0.1
+plan changed
+assert_eq "web=carry" "$(actions)" "the lock file of the last pass carries again"
+rm -rf "$(devbox_map_dir)/../locks"
+lock_json 1.0.1 1.0.2
+plan changed
+assert_eq "web=run" "$(actions)" "a lock file edit with no copy of the lock file of a pass runs the step in full"
+assert_ok "and the plan line says why" contains "no copy of package-lock.json as its last pass read it" "$(reason_of web)"
+
+echo "-- what a lock file edit names, by format"
+new_repo formats
+cp "$TMP/locks-a"/* .
+manifest
+devbox_plan_store_locks "$M"
+for f in package-lock.json pnpm-lock.yaml yarn.lock uv.lock; do
+  sha="$(sha256sum <"$TMP/locks-a/$f" | cut -c1-64)"
+  cp "$TMP/locks-b/$f" .
+  rc=0; out="$(_devbox_plan_lock_diff "$f" "$sha")" || rc=$?
+  assert_eq "0 " "$rc $out" "$f: a devbox client bump names no package"
+  cp "$TMP/locks-c/$f" .
+  rc=0; out="$(_devbox_plan_lock_diff "$f" "$sha")" || rc=$?
+  case "$f" in
+    package-lock.json|pnpm-lock.yaml) assert_eq "0 name left-pad-fixture" "$rc $out" "$f: a bump of another package names it" ;;
+    uv.lock) assert_eq "0 changed" "$rc $out" "$f: a bump of another package is a change of the Python packages, which no trace names" ;;
+    yarn.lock) assert_eq "3 yarn.lock changed, and the client reads no package entry of yarn.lock" "$rc $out" \
+      "$f: a bump of another package cannot be mapped" ;;
+  esac
+done
+printf 'lockfileVersion: %s\n' "'6.0'" >pnpm-lock.yaml
+rc=0; out="$(_devbox_plan_lock_diff pnpm-lock.yaml "$(sha256sum <"$TMP/locks-a/pnpm-lock.yaml" | cut -c1-64)")" || rc=$?
+assert_eq "3 pnpm-lock.yaml: a line outside its package entries changed" "$rc $out" "a pnpm-lock.yaml header change cannot be mapped"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

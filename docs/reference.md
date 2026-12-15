@@ -688,7 +688,9 @@ context of a step with no runner is its config and step line. Both also hold the
 format, and neither holds the client version. Worktrees of one checkout on other client versions
 or other lock files therefore keep their own maps, and never reset each other's passes. A lock
 file edit starts a new map for a runner step, and keeps the map of a lint that read nothing
-under `node_modules/` or `.venv/`. A lock file edit that only bumps the devbox client keeps the
+under `node_modules/` or `.venv/`. Until the new map exists, the plan reads the newest map of
+the step under the same config, step line and forwarded values ("Lock file edits" below), and
+the first gate writes the new map and leaves that one as it was. A lock file edit that only bumps the devbox client keeps the
 map of a runner step too, while the setup still runs again. A bump also rewrites the pin in
 `package.json` or `pyproject.toml`, which test files read, so selection compares each file of
 those two names, at any depth, with every line that names the client left out: the
@@ -724,9 +726,12 @@ these reasons, which `--plan` prints:
 |---|---|
 | `changed` | the test file differs from its last pass |
 | `failed` | it failed in the step's newest result |
+| `unfinished` | it was still running when the step's newest result ended |
+| `lock <package>` | a lock file entry of a package it read changed since its last pass, or the entry of a package that package depends on |
+| `lock <lock file>` | that lock file changed since its last pass, and it read under `node_modules/` or `.venv/` with no package named |
 | `new` | it matches the runner's name rule under the step's `dir=` and no map holds it: `test_*.py` and `*_test.py` for pytest, `*.test.*` and `*.spec.*` with a script extension for vitest |
 | `no trace` | it has never passed, or the record of its last pass was pruned |
-| `partial` | its trace may miss reads, for a reason under "What makes a test file partial", so any change of its step's inputs runs it |
+| `partial` | its trace may miss reads, for a reason under "What makes a test file partial", so a change of its step's inputs or of a lock file since its last pass runs it |
 | `read <path>` | a file it read differs, or a directory it listed holds other entries |
 
 The client passes exactly those files to the runner, in path order. A file every test reads,
@@ -745,8 +750,39 @@ step's last full run, which passed, and that the run neither recorded nor gave a
 reaches no selection, narrow or test line of the step, so a resume never passes it by path. The client never runs
 `vitest related`, whose "No test files found" exits 0.
 A runner step runs every test file instead when its map is missing, when its map was traced
-under another config, client, step line, forwarded value or setup key, or when its newest
-result failed with another code than 1 or left a file running.
+under another config, trace format, step line or forwarded value, when a lock file change cannot
+be mapped to packages, or when its newest result failed with no failed and no unfinished file
+named, or failed with another code than 1 and left no file running. A rerun of a red step with
+no change therefore runs its failed and unfinished files alone. MEASURED: a rerun of a red step
+with no change ran 1 failed and 19 partial test files, and the 19 had passed in the red run.
+
+**Lock file edits.** The trace names the package of each read under `node_modules/`: the
+folder after the last `node_modules`, `@scope/name` for a scoped one, so a pnpm store path
+names its package too. A read under `.venv/` names no package, because the pytest trace does
+not follow one library's imports of another. A complete gate keeps a gzip copy of each
+`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock` and `uv.lock` of its tree in
+`<git common dir>/devbox/locks/`, the 16 newest. When a lock file changed since a test file's
+last pass, the client compares the copy that pass read with this tree, with the devbox client's
+own entries left out:
+
+- `package-lock.json`: the entries of `"packages"` under `node_modules/`, by key. A change of
+  `"lockfileVersion"` cannot be mapped. The root and workspace entries describe the repository.
+- `pnpm-lock.yaml`: the entries of `packages:` and `snapshots:`, by key. A change of any other
+  section but `importers:`, such as `settings:` or `overrides:`, cannot be mapped.
+- `uv.lock`: any change runs each test file that read under `.venv/`, with the reason
+  `lock uv.lock`.
+- `yarn.lock`, a setup input of `DEVBOX_SETUP_INPUTS` that is no lock file, a lock file added or
+  removed, and a pass whose copy is gone cannot be mapped.
+
+A changed package selects each test file that read it or a package that depends on it, through
+the dependencies the lock file lists. A vitest step's own `vitest` package counts for every test
+file, and so does `.venv/` for a pytest step. A change that cannot be mapped runs the step in
+full, and `--plan` says why after `a lock file change the client cannot map to packages`. The
+setup still runs again on every lock file edit. A pass that a client before this rule recorded
+read any package, so the first lock file edit after the upgrade runs each test file that read
+under `node_modules/` or `.venv/`. MEASURED: a one-entry `package-lock.json` edit, one dev
+dependency moved from one git tag to another, ran a project's whole suite three times, each past
+its 2700 s budget.
 
 **What makes a test file partial.** A `worker_threads` Worker that a vitest test starts records
 its reads for that test file. So does a `node` child that the test starts directly with `spawn`,
@@ -773,9 +809,11 @@ other character, such as `;`, `&&`, `|`, `$`, a quote, a glob or a redirection, 
 program under `node_modules/` or `.venv/`, such as esbuild's service binary, stays partial,
 because it can read repository files where no trace sees them.
 
-A partial file runs whenever an input of its step changed, whatever its own reads hold. Its own
-reads still count among the step's inputs, so an edit that no test of the step read carries the
-step.
+A partial file runs whenever an input of its step changed since its last pass, or a lock file
+changed under a step that read under `node_modules/` or `.venv/`, whatever its own reads hold.
+The inputs are the step's learned inputs, its test files and `DEVBOX_SHARED_INPUTS`, with the
+devbox client pin left out. Its own reads still count among the step's inputs, so an edit that
+no test of the step read carries the step.
 
 **Workers.** A container shows every core of its host, so a runner that sizes its pool from the
 cores it sees starts one worker per host core on a grant of a few tokens. MEASURED: projects

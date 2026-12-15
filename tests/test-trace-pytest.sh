@@ -398,8 +398,9 @@ assert_fail "4.0.1 D3a: a program under .venv/ gives its test file no setup line
 assert_eq "tests/test_i.py
 tests/test_k.py
 tests/test_l.py" "$(awk -F '\t' '$1 == "partial" { print $2 }' "$L" | sort -u)" "only the tests whose children may read the repository are partial"
-assert_ok "a read under .venv/ is a setup line" has "$L" setup tests/test_h.py
-assert_fail "a read under .venv/ leaves no read line" grep -q $'\t.venv/' "$L"
+assert_ok "a read under .venv/ is a setup line with the .venv/ folder, since no Python package is named" \
+  has "$L" setup tests/test_h.py .venv/
+assert_fail "a read under .venv/ leaves no read line" grep -q $'^\\(read\\|list\\)\t.*\t.venv/' "$L"
 assert_fail "a read outside the repository root is dropped" grep -q 'outside.txt' "$L"
 assert_fail "a file opened for writing is not a read" grep -q 'written.txt' "$L"
 assert_ok "a test file with no test still gets its lines" has "$L" read tests/test_empty.py tests/test_empty.py
@@ -416,7 +417,7 @@ assert_eq "proj/data/conf.txt" "$(sed -n 's/^parent_root=//p' "$TMP/fake.out")" 
   "every path is relative to the root the plugin is given"
 bad="$(awk -F '\t' '
   ($1 == "read" || $1 == "list") && NF == 3 { next }
-  $1 == "setup" && NF == 2 { next }
+  $1 == "setup" && (NF == 2 || (NF == 3 && $3 ~ /\/$/)) { next }
   $1 == "partial" && NF == 3 { next }
   { print }' "$L")"
 assert_eq "" "$bad" "every line is one of the four kinds of section 5.6, tab-separated"
