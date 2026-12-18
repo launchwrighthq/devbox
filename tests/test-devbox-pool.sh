@@ -226,7 +226,7 @@ assert_ok "and it is still marked STALE past the cap, exactly like an unlabelled
   grep -q "STALE held past DEVBOX_MAX_GRANT_SECONDS=3600" "$STATE/status.out"
 
 # A grant whose project set a longer DEVBOX_GATE_MAX_SECONDS. MEASURED: this
-# line read STALE twice for a gate well inside the longer limit its project set,
+# line read STALE for a gate well inside the longer limit its project set,
 # while reconcile and the watchdog judged it inside that limit, and the gate
 # finished. The line applies reconcile's cap now, devbox_grant_cap.
 own_limit() {  # $1 the age, $2 the grant's max-seconds, $3 its go, seconds after the grant

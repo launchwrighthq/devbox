@@ -2042,10 +2042,10 @@ rejoin_stop() {
 
 # ── the wait for a target to clear ───────────────────────────────────────────
 #
-# A selection with no eligible target exited 8 at once. MEASURED: two hosts
-# of one list crossed their disk collector's trigger in the same minute, and
-# each watchdog wrote `degraded disk` while the collector ran. Both were
-# healthy again within 4 minutes, and every gate started in that window
+# A selection with no eligible target exited 8 at once. MEASURED: hosts of
+# one list crossed their disk collector's trigger in the same minute, and
+# each watchdog wrote `degraded disk` while the collector ran. They were
+# healthy again minutes later, and every gate started in that window
 # exited 8 with no wait, which the agents that ran them read as a failure.
 #
 # So a `fail 8 none` whose skips include an unhealthy target waits: the
@@ -2406,8 +2406,8 @@ fi
 # ── the ledger: resume a gate that did not return its own code ──────────────
 #
 # A gate the watchdog stopped at DEVBOX_GATE_MAX_SECONDS kept nothing. MEASURED:
-# one project's full gate was stopped at its limit several times in one day,
-# each time with its type check, lint and builds passed and only the test suite
+# a full gate was stopped at its limit again and again, each time with its
+# type check, lint and builds passed and only the test suite
 # unfinished, and each rerun repeated all of it. A landing that wrapped the gate
 # in its own time limit lost the same work when that limit killed the client.
 # docs/specs/2026-11-13-resumable-gates-design.md holds the design.

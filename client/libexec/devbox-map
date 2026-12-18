@@ -20,10 +20,9 @@
 # key is the setup key with the devbox client's own entries left out of each
 # lock file (_devbox_plan_map_setup_key), so a client bump keeps the map.
 # MEASURED: one map per step held one context, and worktrees of one checkout
-# pinned three client versions, so each gate's update reset the other
+# pinned different client versions, so each gate's update reset the other
 # contexts' run ids, select answered "another context" for each of them, and
-# about 4 in 10 runs of one project's test steps in a day ran in full. The
-# format:
+# many runs of the test steps ran in full. The format:
 #
 #   map       1
 #   context   <map base>  <map's setup key>
@@ -479,8 +478,8 @@ devbox_map_uncollected() {
 # what changed under each pass. A partial file then runs when its pass is not
 # quiet or a lock file changed since it. Without <info>, a partial file always
 # runs: the caller calls it only when the step's key changed. MEASURED: a red
-# rerun with no change ran 19 partial files beside its 1 failed file, all 19
-# of which had passed in the red run.
+# rerun with no change ran partial files beside its failed file, and every one
+# of them had passed in the red run.
 # Returns 1 with no map, 2 for a map that cannot be read.
 devbox_map_select() {
   local step="$1" manifest="$2" base="${4-}" setup="${5-}" unpinned="${6-}" info="${7-}" hasinfo="${7+1}" file rdir rc=0 run

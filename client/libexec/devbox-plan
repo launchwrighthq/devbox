@@ -307,11 +307,11 @@ _devbox_plan_map_setup_line() {
 # MEASURED: a project pins the devbox client in package.json or pyproject.toml,
 # so each client release it adopts rewrites its lock file. The map context of
 # each runner step held the setup key, so every worktree that merged the bump
-# found no map and ran every test file of every runner step: six client bumps
-# in two days ran the whole suites of several projects again and again, 60 to
-# 90 minutes each on a busy fleet. The client is no test's dependency. The
-# setup skip still keys on the whole lock file, so a client bump still runs the
-# setup, and so does a step's key after a read under a setup output (D4a).
+# found no map and ran every test file of every runner step: each client bump
+# ran the whole suite again in every worktree that merged it. The client is no
+# test's dependency. The setup skip still keys on the whole lock file, so a
+# client bump still runs the setup, and so does a step's key after a read under
+# a setup output (D4a).
 _devbox_plan_map_setup_key() {
   local lines line sum text=$'setup\n'
   lines="$(_devbox_plan_setup_lines "$1")" || return 1
@@ -1756,9 +1756,9 @@ devbox_plan_build() {
     # PLAN_RCTX is the map the plan reads. A runner step whose context has no
     # map yet, after a lock file edit, reads the newest map of its map base:
     # each pass there names the lock files it passed on, and the selection
-    # compares those with this tree. MEASURED: a one-entry lock file edit in
-    # one project started a new map for every runner step, and its whole
-    # suite ran three times past its 2700 s budget.
+    # compares those with this tree. MEASURED: a one-entry lock file edit
+    # started a new map for every runner step, so the whole suite ran in full
+    # again.
     PLAN_RCTX[$step]="${PLAN_CTX[$step]}"
     if [ -n "${STEP_RUNNER[$step]-}" ] && [ "$(devbox_map_state "$step" "${PLAN_CTX[$step]}")" = none ] \
       && f="$(devbox_map_find_base "$step" "${PLAN_MAP_BASE[$step]}")" && [ -n "$f" ]; then

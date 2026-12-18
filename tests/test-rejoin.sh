@@ -285,9 +285,9 @@ assert_ok "and the run did not wait for the pass to end" test "$((SECONDS - t0))
 
 # ═══ W: a run with no eligible target waits for an unhealthy one to clear ════
 #
-# MEASURED before it: two hosts of one list crossed their disk collector's
+# MEASURED before it: hosts of one list crossed their disk collector's
 # trigger in the same minute, and each watchdog wrote `degraded disk` while the
-# collector ran. Both were healthy again within 4 minutes, and every gate
+# collector ran. They were healthy again minutes later, and every gate
 # started in that window exited 8 at once.
 degraded() { probe_line "" "now 0 3 0/20 0/4 0" "degraded disk 9${2:-3}%" >"$TMP/probes/$1"; }
 WAIT_LINE="==> devbox: no target can take this gate now, so this run waits up to 20s for one to clear, and probes lan1 vps1 vps2 again every 1s: lan1 skipped: degraded (disk 93%); vps1 skipped: degraded (disk 94%); vps2 skipped: degraded (disk 95%)"

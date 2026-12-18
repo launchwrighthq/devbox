@@ -522,8 +522,8 @@ its gate password, its host key, its protocol, its image or a `never` verdict is
 again.
 
 When no target is eligible and one was skipped as unhealthy, the run waits rather than exit 8
-at once. A degraded disk, swap past its limit or a broker restart clears by itself: two hosts
-once degraded in the same minute, were healthy within 4 minutes, and every gate started in
+at once. A degraded disk, swap past its limit or a broker restart clears by itself: hosts
+once degraded in the same minute, were healthy again minutes later, and every gate started in
 between exited 8. The run probes the targets skipped as unhealthy or unreachable every
 `DEVBOX_REJOIN_SECONDS` and joins the first that turns eligible. A target skipped for a reason
 that does not pass within a run is named and not probed again, so one target that lacks a

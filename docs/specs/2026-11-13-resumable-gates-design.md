@@ -43,10 +43,10 @@ watchdog stops it at `DEVBOX_GATE_MAX_SECONDS`, devbox exits 10 and keeps nothin
 and every test file that already passed runs again on the next attempt, so a suite that ran out
 of time runs out of time again.
 
-MEASURED 2026-11-13: one project's full gate was stopped at its 3600 s limit several times in
-one day. Each time its type check, lint and builds had passed, and only the test suite was
-unfinished. Each rerun repeated all of it. A landing that wraps the gate in its own time limit
-lost the same work when that limit killed the client.
+MEASURED 2026-11-13: a full gate was stopped at its time limit again and again. Each time its
+type check, lint and builds had passed, and only the test suite was unfinished. Each rerun
+repeated all of it. A landing that wraps the gate in its own time limit lost the same work when
+that limit killed the client.
 
 This spec makes the gate command keep a ledger of what finished, and lets the client resume a
 stopped gate from that ledger. It does not split a suite across targets.

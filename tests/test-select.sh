@@ -545,10 +545,10 @@ assert_eq "lint" "$(awk -F'\t' '$1 == "step" { print $2 }' "$P")" "and plans tha
 PLAN_SHARD=""
 
 echo "-- gate overload D8, D8b and D10: one map per context, two lock files in turn"
-# MEASURED: worktrees of one checkout on three client versions shared one map
-# per step and reset each other's run ids on every gate, so about 4 in 10 runs
-# of a project's test steps ran in full. Two lock files in turn are two
-# contexts of a runner step.
+# MEASURED: worktrees of one checkout on different client versions shared one
+# map per step and reset each other's run ids on every gate, so many runs of
+# the test steps ran in full. Two lock files in turn are two contexts of a
+# runner step.
 new_repo d8
 add_step test runner=pytest
 add_step lint
@@ -913,8 +913,8 @@ assert_eq "" "$(devbox_map_uncollected test "${PLAN_CTX[test]}")" "with the reco
 
 echo "-- a red rerun with no change runs its failed and unfinished files, and no partial file that passed"
 # MEASURED: a full gate ended red, and the next devbox verify with no change
-# ran 1 failed and 19 partial test files of one step. The 19 had passed in the
-# red run, and no input of the step had changed since.
+# ran partial test files of one step beside its failed file. The partial files
+# had passed in the red run, and no input of the step had changed since.
 new_repo rerun
 add_step test runner=pytest narrow=failed
 # The trace of a run of the test files named: test_a.py reads the data file,
@@ -964,8 +964,8 @@ assert_eq "test=run" "$(actions)" "a crash that names no file runs the step in f
 
 echo "-- a lock file edit selects the test files that read a changed package"
 # MEASURED: a one-entry package-lock.json edit, one dev dependency moved from
-# one git tag to another, started a new map for every runner step of a
-# project, and its whole suite ran three times, each past its 2700 s budget.
+# one git tag to another, started a new map for every runner step, so the
+# whole suite ran in full again.
 new_repo lock
 add_step web runner=vitest dir=web/
 # lock_json <dep-fixture version> <left-pad-fixture version> [<vite-plugin-fixture

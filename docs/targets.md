@@ -248,9 +248,9 @@ of its list stood nearly idle with no queue. That run never joined them.
 
 ### 4.3 No eligible target, and one is unhealthy
 
-A run that reached rule 6 exited 8 at once. MEASURED: two hosts of one list crossed their disk
+A run that reached rule 6 exited 8 at once. MEASURED: hosts of one list crossed their disk
 collector's trigger in the same minute, and each watchdog wrote `degraded disk` while the
-collector ran. Both were healthy again within 4 minutes, and every gate started in that window
+collector ran. They were healthy again minutes later, and every gate started in that window
 exited 8 with no wait. The agents that ran those gates read exit 8 as a failure.
 
 - **When.** Rule 6, with at least one target skipped as `unhealthy`. A disk at the collector's
@@ -440,8 +440,8 @@ that the pool directory can be listed. It writes `/run/devbox/health` by rename,
   failed its check or restarted in the last 5 minutes. A host that keeps paging has a headroom
   too low for its gates (`docs/pool.md` section 2.3).
 - Disk use from `DEVBOX_RESCUE_TRIGGER_PCT` up to that limit is `ok`, because `gc-rescue` is
-  freeing it. The limit was once the trigger itself: two hosts crossed it in the same minute,
-  their rescue passes freed the disks within 4 minutes, and every gate started in that window
+  freeing it. The limit was once the trigger itself: hosts crossed it in the same minute,
+  their rescue passes freed the disks minutes later, and every gate started in that window
   found no healthy host and exited 8. The limit must be above the trigger. `server/install.sh`
   refuses a pair that breaks this, and the watchdog degrades at 100% instead of a recorded
   limit at or below the trigger, and names both values in its journal.

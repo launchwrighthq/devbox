@@ -252,10 +252,9 @@ export class TraceWriter {
 }
 
 // Appends lines in blocks of about 1 MiB, for the reporter's graph, which
-// writes once, after the run. MEASURED: the graph of a suite of a few
-// thousand test files is millions of lines, and one write per line plus a set
-// of every line written kept vitest alive for over an hour after its summary,
-// past the gate's time limit. The caller gives each line once. A writer that adds nothing creates
+// writes once, after the run. MEASURED: the graph of a large suite is very
+// many lines, and one write per line plus a set of every line written kept
+// vitest alive long after its summary, past the gate's time limit. The caller gives each line once. A writer that adds nothing creates
 // no file, as TraceWriter does.
 export class TraceBlockWriter {
   constructor(file) {

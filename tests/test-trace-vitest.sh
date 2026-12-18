@@ -640,8 +640,8 @@ cp "$TMP/g2/vitest-1.modules" "$TMP/g2/vitest-2.modules"
 cp "$TMP/g2/vitest-1.modules" "$TMP/g2/vitest-3.modules"
 cp "$TMP/g2/vitest-"*.modules "$TMP/g3/"
 # MEASURED: kept once per .modules file, a helper's reads were expanded again
-# for every test file, and the reporter of a suite of a few thousand files
-# ran over an hour after vitest's summary. Each read is kept once, whatever the number of files.
+# for every test file, and the reporter of a large suite ran long after
+# vitest's summary. Each read is kept once, whatever the number of files.
 reads="$(node --input-type=module -e "
 const core = await import(process.argv[1]);
 const m = core.readModuleReads(process.argv[2]);

@@ -137,8 +137,8 @@ stood nearly idle with no queue.
 
 **No eligible target, and one is unhealthy.** A watchdog writes `degraded` or `down` for faults
 that clear by themselves: a disk at its collector's trigger, swap past its limit, low memory, a
-broker restart. MEASURED: two hosts crossed their disk collector's trigger in the same minute,
-both were healthy again within 4 minutes, and every gate started in that window exited 8 at
+broker restart. MEASURED: hosts crossed their disk collector's trigger in the same minute,
+were healthy again minutes later, and every gate started in that window exited 8 at
 once. So at rule 6, when at least one target was skipped as unhealthy, the run waits instead.
 It probes the targets skipped as unhealthy or unreachable every `DEVBOX_REJOIN_SECONDS`, and
 joins the first that turns eligible. A target skipped for its password, host key, protocol,
@@ -760,7 +760,8 @@ be mapped to packages, when the main process of a vitest step can load a changed
 client cannot read what it loads, or when its newest result failed with no failed and no unfinished file
 named, or failed with another code than 1 and left no file running. A rerun of a red step with
 no change therefore runs its failed and unfinished files alone. MEASURED: a rerun of a red step
-with no change ran 1 failed and 19 partial test files, and the 19 had passed in the red run.
+with no change ran partial test files beside its failed file, and the partial files had passed in
+the red run.
 
 **Lock file edits.** The trace names the package of each read under `node_modules/`: the
 folder after the last `node_modules`, `@scope/name` for a scoped one, so a pnpm store path
@@ -833,7 +834,7 @@ A change that cannot be mapped runs the step in full, and `--plan` says why afte
 file edit. A pass that a client before this rule recorded read any package, so the first lock
 file edit after the upgrade runs each test file that read under `node_modules/` or `.venv/`.
 MEASURED: a one-entry `package-lock.json` edit, one dev dependency moved from one git tag to
-another, ran a project's whole suite three times, each past its 2700 s budget.
+another, ran the whole suite in full again.
 
 **What makes a test file partial.** A `worker_threads` Worker that a vitest test starts records
 its reads for that test file. So does a `node` child that the test starts directly with `spawn`,
@@ -917,11 +918,11 @@ than `<n>` either. `<n>` is capped by the grant and by the number of files the s
 grant of fewer than `<n>` tokens gives the step the whole grant. The ready runner steps with
 `workers=` start before the other runner steps, in plan order. When no step runs, the step starts
 at once, and the memory budget never takes it below `<n>` workers. A step without `workers=`
-keeps the rules above. MEASURED: on a 6-token grant the longest runner step of a gate became ready
-while five other runner steps ran, got 6 / 6 = 1 worker, reserved 2.0G, and ran 699 s on that
-one worker, the critical path of the gate. The same step took 467 s on 6 workers. 70 runner
-steps waited in that gate, so without the hold each token that freed would go to the next
-short step, and the step with `workers=` would start only near the end of the queue.
+keeps the rules above. MEASURED: the longest runner step of a gate became ready while other
+runner steps ran, got a fair share of one worker, and ran on that one worker as the critical
+path of the gate, far longer than on the whole grant. Many runner steps waited in that gate, so
+without the hold each token that freed would go to the next short step, and the step with
+`workers=` would start only near the end of the queue.
 
 **Files, never excludes.** The client never passes `--exclude`. A selected or narrowed step runs
 its list of files. A resumed step runs its test files less those whose last ledger record is
@@ -1275,8 +1276,8 @@ gate here, as releases before 4.0 did by default. `never` refuses both. A refusa
 
 A gate that the watchdog stops at `DEVBOX_GATE_MAX_SECONDS` used to keep nothing: every step
 and every test file that had passed ran again, so a suite that ran out of time ran out of time
-again. MEASURED: one project's full gate was stopped at its limit several times in one day,
-each time after its type check, lint and builds had passed. A gate now keeps a ledger of the
+again. MEASURED: a full gate was stopped at its limit again and again, each time after its
+type check, lint and builds had passed. A gate now keeps a ledger of the
 units that finished, and `devbox verify` resumes a stopped gate with only the rest.
 `docs/specs/2026-11-13-resumable-gates-design.md` holds the design.
 

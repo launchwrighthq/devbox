@@ -390,8 +390,8 @@ assert_eq 2 "$rc" "a run id that breaks the rule is refused"
 
 echo "-- gate overload D8 and D8a: one map per step and context"
 # MEASURED: one map per step held one context, and worktrees of one checkout
-# on three client versions reset each other's run ids on every gate, so about
-# 4 in 10 runs of a project's test steps ran in full.
+# on different client versions reset each other's run ids on every gate, so
+# many runs of the test steps ran in full.
 rm -f "$MAPS"/test.*.map
 printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'read\ttests/test_b.py\tsrc/b.py' $'read\t-\tpytest.ini' >"$T"
 record pass tests/test_a.py:pass tests/test_b.py:pass

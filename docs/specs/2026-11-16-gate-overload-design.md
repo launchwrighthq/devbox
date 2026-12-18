@@ -21,7 +21,7 @@ cores. `devbox status` and `devbox doctor` from a consumer measured this:
 | Gates of one project that finished in the hours before the measure | none |
 | Queued entries on one small host whose client had exited | most of its queue, half an hour and more after the exit |
 | Client versions pinned by that project's live worktrees | several |
-| Test steps of that project's records that day that ran in full | about 4 in 10 |
+| Test steps of that project's records that day that ran in full | a large share |
 
 One caller wrapped `devbox run` in a `timeout` of under half an hour. The run waited most of
 that time in a full host's queue, got a grant on the large host just before the limit, and was
