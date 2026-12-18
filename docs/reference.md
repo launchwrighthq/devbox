@@ -1138,8 +1138,29 @@ one `--step` of a runner step and runs shard `<i>` of `<n>` of its test files. `
 or selects inside its part as the whole step would. The shards are disjoint and together hold
 every test file. The client splits them by the seconds the records
 give each file, longest first, each to the shard with the least time so far, and by path when
-no record timed a file. `--local` starts the declared services in docker, as on a laptop. CI
-keeps no record between runs unless the workflow caches `<git common dir>/devbox/`, and then
+no record timed a file. `--local` starts the declared services in docker, as on a laptop.
+
+**The test files of a pytest shard come from pytest.** pytest runs every file it is given, and
+reads no `testpaths`, `--ignore`, `--ignore-glob`, `norecursedirs` or `collect_ignore` for it.
+So under `--local` the client asks the step's pytest which files it collects, and splits that
+list. The setup of a local gate (when it runs) and the services start first. Then the step's
+command runs with `--collect-only --verbosity=-1` and no file, in the step's folder, after
+`DEVBOX_ENVIRONMENT`. The client keeps
+the file of each test that pytest prints, relative to the checkout root. MEASURED before it: a
+CI shard ran test files outside `testpaths` and test files that a conftest ignores,
+and failed on modules that only another environment holds.
+
+- **No test collected.** pytest's exit 5 is an empty list, and the shard runs no file.
+- **A collection that fails stops the run.** Another exit, or an output that names no test file
+  or a file outside the step's folder, ends the run with exit 1 before any step. The message
+  names the step, pytest's code and the last 20 lines of pytest's output. The unsharded step
+  stops on the same collection error, and a split of the name rule's list would run the files
+  that the project leaves out.
+- **No collection.** A vitest shard keeps the name rule. `--plan` runs no pytest, and a pytest
+  shard on a target cannot ask the workspace's pytest before the plan. Both split the files of
+  pytest's name rule, `test_*.py` and `*_test.py`, and print one line that says so.
+
+CI keeps no record between runs unless the workflow caches `<git common dir>/devbox/`, and then
 selection works there too. `devbox ci matrix` exits 2 for a steps file that is missing, broken
 or names no step. The shared workflow runs this matrix (**CI with the shared workflow**).
 
@@ -1801,7 +1822,7 @@ creates a `.devbox.env`, so the client takes the local path before it reaches ss
 | `devbox verify --target <name>` | The same, on one target: a name from `DEVBOX_TARGETS`, `runpod`, `hetzner` or `digitalocean`. | You want one target, to compare two or to warm a workspace. |
 | `devbox verify --full`, `--changed`, `--fresh` | Sets `DEVBOX_RERUN` for this run: `--full` carries, narrows and selects nothing and traces every step again, `--changed` does whatever the config says. `--fresh` is `--full`, and discards the ledger of a stopped gate instead of resuming it. | A landing that wants every test file from one run, or a check after a host redeploy. |
 | `devbox verify --step <name>` | Runs only the named steps; repeat it for more. The record is partial and never makes the gate green. | A CI shard. |
-| `devbox verify --step <name> --shard <i>/<n>` | Runs shard `<i>` of `<n>` of one runner step's test files, split by the seconds the records give each file. The record is partial. | A CI job of `devbox ci matrix`. |
+| `devbox verify --step <name> --shard <i>/<n>` | Runs shard `<i>` of `<n>` of one runner step's test files, split by the seconds the records give each file. With `--local`, a pytest step's test files are the files its pytest collects. The record is partial. | A CI job of `devbox ci matrix`. |
 | `devbox verify --plan` | Prints what each step would do, `carry`, `narrow <n> files`, `select <n> files` or `run`, and why, with one line per test file and its reason under a step that narrows or selects. Nothing runs and no host is asked. | Before a run, to see why a step runs or carries. |
 | `devbox result [--failed-steps \| --failed-files [<step>] \| --log <step> \| --json]` | Prints this checkout's newest record, one line per step with its outcome, seconds and code, then the verdict; or its failed steps or failed test files, one per line, the unfinished test files after the failed ones with the suffix ` (unfinished)`; or the saved log of one step; or the whole record as one JSON object. Exit 1 when there is no record. | A landing script that needs the failed steps and files, or the log of a step that failed. |
 | `devbox probe [--local] <rev>` | Runs each failed test file of the newest record at `<rev>`, in a temporary worktree, through `devbox run` or here with `--local`, and prints `probe <step> <path> pass\|fail` per file. | A landing script that must tell a failure the branch made from one `<rev>` already had. |

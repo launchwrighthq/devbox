@@ -29,6 +29,9 @@
 #   DEVBOX_RERUN_CONFIG    DEVBOX_RERUN as .devbox/config.env sets it
 #   PLAN_SHARD             `<step> <i> <n>` for `--step <step> --shard <i>/<n>`,
 #                          or empty
+#   PLAN_COLLECTED         for a pytest step under PLAN_SHARD, the test files
+#                          pytest collected (devbox_plan_collected); unset when
+#                          pytest was not asked
 
 # shellcheck source=client/libexec/devbox-record
 declare -F devbox_record_find_pass >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-record"
@@ -1387,6 +1390,57 @@ _devbox_plan_test_sets() {
   _plan_new="$(awk -F'\t' '$1 == "new" { print $2 }' <<<"$out")"
 }
 
+# Set PLAN_COLLECTED to the test files pytest collected for step $1, from the
+# file $3 that holds the output of the step's command with `--collect-only
+# --verbosity=-1`, which exited $2. An item line, one that starts with no
+# blank and holds `::` after its first character, names its file before the
+# first `::`, relative to pytest's rootdir: the step's folder or the nearest
+# folder above it that holds every such file. Each file becomes relative to
+# the checkout root, the current directory, once and sorted. Exit 5, no test
+# collected, is no file. Any other exit, an exit 0 with no item line, a file
+# that is not there and a file outside the step's folder, which the runner
+# cannot name from that folder, return 1 with PLAN_COLLECT_WHY.
+#
+# MEASURED in a consumer's CI: a shard of the name rule's list handed pytest
+# test files outside its testpaths and test files that its conftest's
+# collect_ignore left out. pytest runs every file it is handed, so two of
+# eleven jobs failed on modules only another environment has, while the
+# unsharded step, where pytest chose its files, passed.
+# shellcheck disable=SC2034 # PLAN_COLLECT_WHY is read by devbox-verify's steps_collect_local
+devbox_plan_collected() {
+  local step="$1" rc="$2" out="$3" dir="${STEP_DIR[$1]-}" base paths p ok
+  PLAN_COLLECTED="" PLAN_COLLECT_WHY=""
+  case "$rc" in
+    5) return 0 ;;
+    0) ;;
+    *) PLAN_COLLECT_WHY="it exited $rc"; return 1 ;;
+  esac
+  paths="$(awk '/^[^ \t]/ { i = index($0, "::"); if (i > 1) print substr($0, 1, i - 1) }' "$out" | LC_ALL=C sort -u)" \
+    || { PLAN_COLLECT_WHY="its output could not be read"; return 1; }
+  [ -n "$paths" ] || { PLAN_COLLECT_WHY="it exited 0 and listed no test file"; return 1; }
+  base="$dir"
+  while :; do
+    ok=1
+    while IFS= read -r p; do
+      [ -f "$base$p" ] || { ok=0; break; }
+    done <<<"$paths"
+    [ "$ok" = 0 ] || break
+    [ -n "$base" ] || { PLAN_COLLECT_WHY="it listed $p, which is no file under ${dir:-the checkout root} or a folder above it"; return 1; }
+    base="${base%/}"
+    case "$base" in */*) base="${base%/*}/" ;; *) base="" ;; esac
+  done
+  paths="$(while IFS= read -r p; do printf '%s%s\n' "$base" "$p"; done <<<"$paths")"
+  while IFS= read -r p; do
+    case "/$p/" in
+      */../* | */./*) ;;
+      "/$dir"*) continue ;;
+    esac
+    PLAN_COLLECT_WHY="it listed $p, which is outside ${dir:-the checkout root}, the folder of step $step"
+    return 1
+  done <<<"$paths"
+  PLAN_COLLECTED="$paths"
+}
+
 # Set _plan_shard to shard <i> of <n> of the test files in _plan_tests (D10),
 # for step $1. By the seconds the records give each file, longest first, each
 # to the shard with the least time so far; a file no record timed weighs the
@@ -1722,6 +1776,17 @@ devbox_plan_build() {
       _devbox_plan_test_sets "$step" "$manifest" \
         || { echo "devbox verify: could not list the test files of step $step, so no plan was made" >&2; return 1; }
       if [ "$step" = "$shard_step" ]; then
+        # The files pytest collected replace the name rule's, so a shard runs
+        # what the unsharded step runs. Only a gate that runs on this machine
+        # can ask the step's own pytest before it plans: a target's pytest
+        # lives in its workspace, set up after the plan.
+        if [ "${STEP_RUNNER[$step]}" = pytest ]; then
+          if [ -n "${PLAN_COLLECTED+x}" ]; then
+            _plan_tests="$PLAN_COLLECTED"
+          else
+            echo "devbox verify: shard $shard_i/$shard_n of step $step splits the test files of pytest's file name rule, because pytest did not list its files for this plan, so pytest also runs a file that its testpaths, --ignore or collect_ignore leave out; devbox verify --local without --plan asks pytest for the list" >&2
+          fi
+        fi
         _devbox_plan_shard "$step" "$shard_i" "$shard_n" \
           || { echo "devbox verify: could not split the test files of step $step, so no plan was made" >&2; return 1; }
         mode=shard
