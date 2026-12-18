@@ -5,9 +5,11 @@ gate there, and returns that gate's exit code. It exists because a laptop cannot
 gate without becoming unusable while the gate runs.
 
 devbox runs the gate on one of several targets. A deployed target is a host that runs
-the devbox server half all the time. A rented target is a host that the client rents per hour
-and that deletes itself when it is idle: a RunPod pod or a Hetzner Cloud server. Before each
-run, the client probes every deployed target in parallel and takes the target that ran this
+the devbox server half all the time. A rented target is a host that `devbox rent up` rents per
+hour and that deletes itself when it is idle: a RunPod pod, a Hetzner Cloud server or a
+DigitalOcean droplet. A rented server or droplet becomes a target of the project, beside the
+deployed ones, and a gate never rents. Before each run, the client probes every target in
+parallel and takes the target that ran this
 worktree last when it can take the gate now. It prints one line for each target it skips.
 "Choosing a target" in `docs/reference.md` gives the rules, and `docs/targets.md` the
 reasoning.
@@ -20,7 +22,7 @@ transaction that blocks a gate, and stops a gate that runs too long or does no w
 The design reasoning lives in `docs/`: `docs/architecture.md` for the two halves, the gate
 account and the version handshake, `docs/targets.md` for target choice and the watchdog,
 `docs/pool.md` for tokens and the queue, `docs/workspace-image.md` for the image, and
-`docs/rented-targets.md` for RunPod and Hetzner rentals. The manual is in two files, which
+`docs/rented-targets.md` for RunPod, Hetzner and DigitalOcean rentals. The manual is in two files, which
 **Documentation** below lists.
 
 ## Install
@@ -130,11 +132,11 @@ jobs:
 
 | File | What it holds |
 |---|---|
-| `docs/reference.md` | The project contract (`.devbox/config.env`, `.devbox/steps`, `.devbox.env`, choosing a target), the rented RunPod and Hetzner targets, CI with the shared workflow, the gate guard, every subcommand, the version handshake, the exit codes, troubleshooting and the known limitations |
+| `docs/reference.md` | The project contract (`.devbox/config.env`, `.devbox/steps`, `.devbox.env`, choosing a target), `devbox rent` and the rented RunPod, Hetzner and DigitalOcean targets, CI with the shared workflow, the gate guard, every subcommand, the version handshake, the exit codes, troubleshooting and the known limitations |
 | `docs/operating.md` | Deploying a devbox, standing up a host, reconciling a devbox and the watchdog, the shared broker, rescuing a full disk |
 | `docs/architecture.md` | Why the two halves, the gate account and the handshake are built the way they are |
 | `docs/targets.md` | Target choice and the watchdog, with the reasoning |
 | `docs/pool.md` | The token pool, pressure admission and the queue |
 | `docs/workspace-image.md` | The workspace image, its features and its probes |
-| `docs/rented-targets.md` | RunPod and Hetzner rentals |
+| `docs/rented-targets.md` | `devbox rent`, and RunPod, Hetzner and DigitalOcean rentals |
 | `docs/specs/` | One design per change, each with the requirements it was built against |

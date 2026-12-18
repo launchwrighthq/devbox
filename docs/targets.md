@@ -13,7 +13,8 @@ One word per concept, used the same way in code, messages and docs.
 |---|---|
 | target | one place a gate can run, with a name such as `lan1` or `vps1` |
 | deployed target | a host that runs the devbox server half all the time |
-| rented target | a host the client rents per hour and that deletes itself when idle: RunPod, Hetzner (`docs/rented-targets.md`) |
+| rented target | a host that `devbox rent up` rents per hour and that deletes itself when idle: a RunPod pod, a Hetzner server or a DigitalOcean droplet (`docs/rented-targets.md`) |
+| rented VM | a Hetzner server or a DigitalOcean droplet. It runs the server half, and `devbox rent up` lists it in `.devbox.env` as a target of the project |
 | local | the laptop. `devbox verify --local` and `DEVBOX_QUEUE_FULL_ACTION=local` use this word |
 | gate password | the one secret a client uses to run gates on every deployed target |
 | gate account | the account `devbox-gate` on a deployed target (`docs/architecture.md` section 5) |
@@ -39,7 +40,6 @@ DEVBOX_TARGET_VPS1_HOSTKEY=SHA256:<the line the operator's deploy prints>
 DEVBOX_GATE_PASSWORD=
 
 # Rented
-DEVBOX_RENT=runpod
 RUNPOD_KEY=
 
 # Queue
@@ -51,15 +51,20 @@ DEVBOX_REJOIN_SECONDS=30
 
 - `DEVBOX_TARGETS` is an ordered list of names, `[a-z0-9]+`. A name holds no underscore, so
   `DEVBOX_TARGET_<NAME>_HOSTKEY` never reads as the address of a target named
-  `<NAME>_HOSTKEY`. `runpod`, `hetzner` and `local` are refused as deployed names, because
-  `--target` uses those words for the rented targets and the laptop.
+  `<NAME>_HOSTKEY`. `runpod`, `hetzner`, `digitalocean` and `local` are refused as target
+  names: `runpod` and `local` are words of `--target`, and the other two named rentals before.
 - `DEVBOX_TARGET_<NAME>` is `address` or `address:port`. The user is always `devbox-gate`.
 - `DEVBOX_TARGET_<NAME>_HOSTKEY` is the pin of `docs/architecture.md` section 6.3. A missing or
   malformed pin is refused with exit 2.
-- `DEVBOX_RENT` names the rented targets, in order. Empty by default, so nothing is rented
-  until a developer asks for it.
-- A file with no `DEVBOX_TARGETS` and no `DEVBOX_RENT` runs the gate locally, as a missing
-  file does.
+- `DEVBOX_TARGET_<NAME>_PASSWORD` is the gate password of that target alone. `devbox rent up`
+  writes it for each rented VM (`docs/rented-targets.md` section 2.3). `DEVBOX_GATE_PASSWORD`
+  is required only when a listed target has no password of its own.
+- A rented VM is a target of this list like any other: `devbox rent up` adds `hz1` or `do1`, and
+  `devbox rent down` removes it.
+- `DEVBOX_RENT` is a removed key. A file that sets it is refused with exit 2 and the repair:
+  remove the key, and run `devbox rent up <provider>`, which writes the rented targets into the
+  file. A gate never rents.
+- A file with no `DEVBOX_TARGETS` runs the gate locally, as a missing file does.
 
 Any number of targets may be on a LAN, and any number may be public. The client does not know
 which is which. A target the laptop cannot reach in 3 seconds is unreachable for this run.
@@ -106,7 +111,8 @@ run, and the message names the verb and the limit.
 
 The client therefore needs `timeout`, and it checks for it before the first ssh. A laptop
 without GNU `timeout`, such as stock macOS, would see every master open exit 127, mark every
-target unreachable, and rent a server on every run.
+target unreachable, and rent a server on every run of a client that still rented from the
+gate.
 
 ## 4. Selection
 
@@ -137,7 +143,8 @@ The client takes the first rule that matches:
 2. The first target in `DEVBOX_TARGETS` order that fits now. The run joins every eligible
    target at once.
 3. Any other eligible target. The run joins every eligible target at once.
-4. The first rented target in `DEVBOX_RENT`, when that key is set.
+4. A ready pod of this checkout, which `devbox rent up runpod` made. The run uses it at once.
+   A gate never rents: with no ready pod, this rule does not match.
 5. The laptop, when `DEVBOX_QUEUE_FULL_ACTION=local`, under the checks of `docs/pool.md`
    section 6. `devbox run` never takes this rule.
 6. Otherwise, when a target was skipped as `unhealthy`, wait for one to clear (section 4.3).
@@ -163,7 +170,10 @@ last ran on `vps1`:
 - Off the LAN, `lan1` does not answer in 3 seconds and is skipped. `vps1` has a 2-minute
   queue, under a 600-second ceiling. Rule 3 joins `vps1`. With a 15-minute estimate it joins
   `vps1` the same way, and the ceiling ends the wait after 600 seconds with no grant.
-- Off the LAN, `vps1` is down, and `DEVBOX_RENT=runpod`. Rule 4 rents a pod.
+- Off the LAN, `vps1` is down, and `devbox rent up runpod` made this checkout's pod earlier.
+  Rule 4 runs the gate on the pod.
+- `devbox rent up digitalocean --count 2` added `do1` and `do2` to the list. Off the LAN,
+  `vps1`, `do1` and `do2` are eligible, the run joins all three, and the first grant wins.
 
 `devbox_select` in `client/libexec/devbox-targets` is a pure function of the probe answers,
 so each rule is tested with probe lines and no network. It prints one `skip` line per target
@@ -171,9 +181,11 @@ that is not eligible, one `join` line per target that is, then the decision.
 
 **Forcing one target.** `--target <name>` probes that one target and does not read the
 unreachable cache. No affinity, no grace, no probe of another target while waiting (section
-4.2) and no rented target applies, and rules 2, 3, 5 and 6 apply to it alone, so the run
+4.2) and no pod applies, and rules 2, 3, 5 and 6 apply to it alone, so the run
 joins that target alone, after a wait for it to clear when it is unhealthy (section 4.3).
-`--target runpod` and `--target hetzner` use a rental at once.
+`--target runpod` uses this checkout's ready pod at once, and exits 2 with no ready pod, naming
+`devbox rent up runpod`. A rented VM is forced by its target name, such as `--target do1`.
+`--target hetzner` and `--target digitalocean` are unknown targets.
 
 **The hint of a forced target that queues.** MEASURED on 2026-11-17: agents ran
 `devbox run --target <host>` by habit while that host was saturated, with runs queued 4 to 9
@@ -211,9 +223,9 @@ job with its own target:
 - **The probe while waiting.** While no join holds a grant, the client probes again, every
   `DEVBOX_REJOIN_SECONDS`, each target of `DEVBOX_TARGETS` it skipped as `unreachable` or
   `unhealthy`, and joins one that the answer makes eligible (section 4.2).
-- **Rented targets keep their place at rule 4.** A rental is never joined beside the deployed
-  targets. A Hetzner server that rule 4 rents runs the server half, and the run then joins it
-  alone, as `--target hetzner` does. A RunPod pod has no pool, and runs the gate at once.
+- **A rented VM is joined like a deployed target.** It runs the server half, and its lines in
+  `.devbox.env` make it a target of rules 1 to 3. A pod keeps its place at rule 4: it has no
+  pool, and runs the gate at once.
 - **No central queue.** Each pool stays FIFO and the one authority for its own grants. A client
   that lists two of three targets joins two queues, and no host needs to know who lists what.
 
@@ -235,7 +247,7 @@ of its list stood nearly idle with no queue. That run never joined them.
   while no join holds a grant. Nothing is probed during the affinity grace, so the first pass
   comes after it. The probe is the one selection sends, and the unreachable cache is not read.
 - **What.** `devbox_select` reads the answers as a list of their own, with no affinity, no
-  grace and no rental. A target it joins is joined like any other, with its lane lock and then
+  grace and no pod. A target it joins is joined like any other, with its lane lock and then
   its queue in hold mode, after `==> devbox: <name> answered again, so this run joins it too`.
   A target that turned final is named once with its skip line and leaves the list. One that is
   still out is not named again.
@@ -244,7 +256,7 @@ of its list stood nearly idle with no queue. That run never joined them.
 - **In the background.** A pass may take the open limit and two answer limits per target. It
   runs as a background job, so the wait loop reads a grant within 0.2 seconds. A grant, the
   ceiling or the exit ends a pass that is still running, with every process under it.
-- **Not for one target.** `--target` and the rented Hetzner server probe no other target.
+- **Not for one target.** `--target` probes no other target.
 
 ### 4.3 No eligible target, and one is unhealthy
 
@@ -260,10 +272,10 @@ exited 8 with no wait. The agents that ran those gates read exit 8 as a failure.
   it clears. The targets skipped as `unreachable` or `unhealthy` are probed again; a target in
   a final class (section 4.2) is named and never probed again. One target `requires` and one
   `unhealthy` waits for the second. One `requires` and one `unreachable` exits 8 at once, as
-  before: a run whose every skip that can pass is `unreachable` is the cafe case, and a rental,
+  before: a run whose every skip that can pass is `unreachable` is the cafe case, and a pod,
   the laptop or exit 3 answers it.
-- **Rules 4 and 5 first.** A run that can rent a target or fall back to the laptop does that at
-  once, and never waits here.
+- **Rules 4 and 5 first.** A run that has a ready pod or can fall back to the laptop does that
+  at once, and never waits here.
 - **How.** The passes of section 4.2, every `DEVBOX_REJOIN_SECONDS`, and the first target that
   turns eligible is joined like any other. `DEVBOX_REJOIN_SECONDS=0` turns this wait off too.
   The run file of `devbox status` reads phase `wait`, with the targets it probes joined by `+`.
@@ -296,8 +308,9 @@ So the client records the last target in `$(git rev-parse --git-dir)/devbox/last
 writes the record when `ensure-workspace` on the granted target returns a DSN, because the
 workspace exists there from then on, and a run whose gate fails still leaves a warm workspace.
 The record is written by rename, and it names a target, not a lane. A record that is not a
-target name, or that names a target no longer listed, is ignored. A rented target is never
-recorded.
+target name, or that names a target no longer listed, is ignored. A rented VM is a listed
+target, so it is recorded like any other, and a record of a VM whose lines `devbox rent down`
+removed is ignored. A pod is never recorded.
 
 **The grace.** When the affinity target is eligible and fits now, or estimates at most
 `DEVBOX_AFFINITY_GRACE` seconds of queuing, the run joins it alone first. It joins every other
@@ -354,8 +367,8 @@ A join that ends without a grant prints `==> devbox: <name> left this run: <reas
 run exits without a target, the skip lines follow the refusal.
 
 **A failure on every target keeps its own code.** A handshake mismatch or a
-`DEVBOX_REQUIRES` failure skips one target. When it holds for every deployed target, the run
-exits 5 or 6 before any rental, so the operator learns that a deploy is due. A rental never
+`DEVBOX_REQUIRES` failure skips one target. When it holds for every listed target, the run
+exits 5 or 6 before rule 4 uses a pod, so the operator learns that a deploy is due. A pod never
 hides that. The same rule covers three more cases:
 
 - a refused gate password, or a host key off its pin, on every target exits 3;
@@ -513,13 +526,14 @@ A caller that reads the exit code as "the remote gate ran" sets `DEVBOX_STRICT=1
 environment of `devbox verify`. The "Strict mode" table of `docs/reference.md` gives the codes. With many
 targets, every rule of that mode holds:
 
-- **No local fallback.** A missing `.devbox.env`, a file that sets neither `DEVBOX_TARGETS` nor
-  `DEVBOX_RENT`, and rule 5 of section 4 each exit 64, and nothing runs. `--local` stays a
+- **No local fallback.** A missing `.devbox.env`, a file that sets no `DEVBOX_TARGETS`, and
+  rule 5 of section 4 each exit 64, and nothing runs. `--local` stays a
   person's choice.
 - **The environment wins.** Each `DEVBOX_*` key of `.devbox.env` that the environment sets,
-  `DEVBOX_TARGET_<NAME>` and `DEVBOX_GATE_PASSWORD` included, replaces the file's line, and the
-  loader checks it like the file's lines. A target list from the environment replaces the
-  file's list. `RUNPOD_KEY` and `HCLOUD_TOKEN` come only from the file.
+  `DEVBOX_TARGET_<NAME>`, `DEVBOX_TARGET_<NAME>_PASSWORD` and `DEVBOX_GATE_PASSWORD` included,
+  replaces the file's line, and the loader checks it like the file's lines. A target list from
+  the environment replaces the file's list. `RUNPOD_KEY`, `HCLOUD_TOKEN` and
+  `DIGITALOCEAN_TOKEN` come only from the file.
 - **Every refusal is marked as devbox's own.** The argument guards in the library leave
   through one exit, `devbox_guard_exit`, which sets the mark.
 - **3 splits in two.** No target answered is 67, which a driver may retry. Every target refused

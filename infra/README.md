@@ -54,7 +54,7 @@ run ./deploy in a deployment directory, or create one: infra/deploy init <dir>
    needs it. `DEVBOX_ALERT_URL` is an https URL the watchdog posts to, such as a webhook URL. An
    empty value means no alerts.
 2. For each host, copy `targets/example.env.example` to `targets/<name>.env`. The name is
-   `[a-z0-9]+`, and it may not be `runpod`, `hetzner`, `local`, `init`, `secrets`, `drain`,
+   `[a-z0-9]+`, and it may not be `runpod`, `hetzner`, `digitalocean`, `local`, `init`, `secrets`, `drain`,
    `undrain` or `restart`.
 3. Set `DEVBOX_DEPLOY_HOST` to the operator's root ssh destination, such as
    `root@203.0.113.10`, or an alias in `~/.ssh/config`.
@@ -165,10 +165,13 @@ DEVBOX_TARGET_VPS1_HOSTKEY=<the SHA256:... line ./deploy vps1 prints>
 DEVBOX_GATE_PASSWORD=<the value in .env.production>
 ```
 
-Without `--targets` it keeps the list the file has, or else takes every target. `--rent runpod`
-or `--rent runpod,hetzner` sets `DEVBOX_RENT`, and the file must already hold that rental's key.
-It keeps every other key the file holds that the client reads, and refuses any other key by
-name. It refuses a target with no pin, a line it cannot parse (by its line number, never its
+Without `--targets` it keeps the deployed targets the file lists, or else takes every target.
+It keeps each rented VM that `devbox rent up` wrote, a target with a
+`DEVBOX_TARGET_<NAME>_PASSWORD` of its own, after the deployed targets, and refuses a
+`--targets` name that the file holds as a rented VM. It drops `DEVBOX_RENT`, a key of an older
+client. `--rent` is gone and exits 2: a gate never rents, and `devbox rent up <provider>` in
+the checkout writes the rented targets. It keeps every other key the file holds that the client
+reads, and refuses any other key by name. It refuses a target with no pin, a line it cannot parse (by its line number, never its
 text), and a checkout whose git does not ignore `.devbox.env`. It writes a new file beside the
 old one at mode 0600, loads it with the client's own loader, and renames it into place. It
 prints key names, never a value.

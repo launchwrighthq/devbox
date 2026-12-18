@@ -43,7 +43,7 @@ A project and a developer each own a file, and devbox owns neither.
 |---|---|---|---|
 | `.devbox/config.env` | yes | the project | how to install, how to verify, how many tokens to ask for, what the image must carry |
 | `.devbox/exclude` | yes | the project | what must not reach the workspace, as rsync patterns |
-| `.devbox.env` | no | the developer | which targets, the gate password, what to rent, how long to queue |
+| `.devbox.env` | no | the developer | which targets, the rented VMs `devbox rent up` lists among them, the gate password, the provider tokens, how long to queue |
 
 Only the project knows how to install its dependencies and run its gate. Only the developer
 knows which hosts they can reach. `.devbox.env` names hosts and holds a password, so it stays

@@ -99,7 +99,9 @@ pod, refuses `--count` above 1 and `--into` with exit 2, and writes no `.devbox.
 
 - `up` reads the provider's token, type list and location from `.devbox.env`, creates the N VMs
   in parallel, waits for each one, and writes it as a target. A VM that fails its boot deletes
-  itself, as now. `up` names it, keeps the ready ones, and exits 1 when none became ready.
+  itself, as now. `up` names it and keeps the ready ones. When none became ready, `up` exits
+  with the code all the VMs failed with when they share one, such as 3 for a failed boot, and
+  1 otherwise.
 - `--into` also writes the targets into another project's `.devbox.env`. The records stay in
   the project that rented.
 - `status` lists the project's rentals and their state from one GET per provider.
@@ -124,8 +126,10 @@ refused with exit 2 and the repair: remove the key, and run `devbox rent up <pro
 .devbox/rented/.gitignore           *  (written by the client, so git ignores the folder
                                        even when the project's .gitignore does not name it)
 .devbox/rented/lock                 the project's rental lock
-.devbox/rented/<target>.json        one VM: provider, id, name, address, pin, owner,
-                                       created, the .devbox.env files that name it
+.devbox/rented/<target>/record.json one VM: provider, id, name, address, pin, owner,
+                                       created, the .devbox.env files that name it; the
+                                       folder holds the create-time files until the VM is
+                                       ready, then the record alone
 .devbox/rented/runpod-<slug>/       one checkout's pod, as the pod record holds now
 ```
 
