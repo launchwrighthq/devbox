@@ -215,7 +215,7 @@ watchdog
 
 # The probe and the client read that line as they read any degraded line.
 FP="$(sha256sum <"$LIB" | cut -d' ' -f1)"
-SELECT_TARGETS=(lan1); SELECT_AFFINITY=""; SELECT_RENT=(); SELECT_ACTION=fail; SELECT_LIB="$LIB"; SELECT_MIN=1
+SELECT_TARGETS=(lan1); SELECT_AFFINITY=""; SELECT_POD=0; SELECT_ACTION=fail; SELECT_LIB="$LIB"; SELECT_MIN=1
 probe_out="$(devbox_probe_line "$DEVBOX_PROTOCOL_VERSION $FP" "unknown - 0 0/16 0/6 0" "$(health)" "$(( $(health | cut -d' ' -f1) + 3 ))")"
 devbox_probe_parse "$probe_out"
 assert_eq "degraded|$DRAIN_TEXT" "$PROBE_HEALTH|$PROBE_REASON" "the probe carries the drain's words with no protocol change"

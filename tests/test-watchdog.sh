@@ -263,7 +263,7 @@ probe_fact() {  # $1 seconds after the health epoch
   line="$(devbox_probe_line "$DEVBOX_PROTOCOL_VERSION $FP" "now 0 1 0/20 0/4 0" "$(health)" "$now")"
   printf 'lan1 probe %s\n' "$line"
 }
-SELECT_TARGETS=(lan1); SELECT_AFFINITY=""; SELECT_RENT=()
+SELECT_TARGETS=(lan1); SELECT_AFFINITY=""; SELECT_POD=0
 SELECT_ACTION=fail; SELECT_LIB="$LIB"; SELECT_MIN=1
 watchdog 1
 devbox_probe_parse "$(probe_fact 5 | cut -d' ' -f3-)"

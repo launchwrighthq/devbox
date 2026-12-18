@@ -432,4 +432,60 @@ assert_fail 'and sends no DELETE' grep -q DELETE "$EVENTS"
 SCENARIO=normal
 assert_ok 'the next pass deletes the server' rented_idle_check
 assert_ok 'with one DELETE' grep -q "DELETE $HZ_API/servers/4242" "$EVENTS"
+
+# ── the lifetime cap of `devbox rent up --hours` ─────────────────────────────
+#
+# max-until is an epoch in the user data. From that second the VM deletes
+# itself even while a gate holds the activity lock. No file means no cap. The
+# cap 5000 lies past the clock of the watcher pass during the install, 1100.
+reset_server
+assert_ok 'boot with no max-until completes' vm_boot
+assert_fail 'and writes no cap for the watcher' test -e "$RENTED_STATE/max-until"
+reset_server
+printf '5000\n' > "$CONF/max-until"
+assert_ok 'boot with a max-until completes' vm_boot
+assert_eq 5000 "$(cat "$RENTED_STATE/max-until")" 'and gives the watcher the cap beside idle-seconds'
+rm -f "$CONF/max-until"
+assert_ok 'a boot again with no max-until completes' vm_boot
+assert_fail 'and drops the cap of the earlier boot' test -e "$RENTED_STATE/max-until"
+for bad in 'soon' '-1' '0' '1e9' ''; do
+  reset_server
+  printf '%s\n' "$bad" > "$CONF/max-until"
+  assert_fail "boot refuses the max-until '$bad'" vm_boot
+  assert_fail 'and sets no gate password' grep -q chpasswd "$EVENTS"
+done
+
+reset_server
+printf '5000\n' > "$CONF/max-until"
+vm_boot >/dev/null 2>&1
+: > "$EVENTS"
+held_check() (
+  exec 8>"$RENTED_STATE/activity.lock"
+  flock -s 8
+  rented_idle_check
+)
+NOW=4999
+held_check >/dev/null
+assert_fail 'a busy server before its max-until is not deleted' test -e "$TMP/deleted"
+assert_fail 'and makes no API call' grep -q '^api' "$EVENTS"
+NOW=5000
+SCENARIO=wrong
+out=$(held_check)
+assert_fail 'at max-until, a server the API names otherwise is not deleted' test -e "$TMP/deleted"
+SCENARIO=normal
+out=$(held_check); rc=$?
+assert_eq 0 "$rc" 'at max-until, the watcher deletes the server while a gate holds the activity lock'
+assert_ok 'with one DELETE' grep -qx "api DELETE $HZ_API/servers/4242" "$EVENTS"
+assert_eq '==> rented server lifetime ended (max-until 5000); deleting this host, with or without a gate' "$out" \
+  'and one line that says the lifetime ended'
+assert_ok 'and refuses new gates from then on' test -e "$RENTED_STATE/deleting"
+assert_fail 'the token never reached a curl argv' grep -qF "$TOKEN" "$TMP/argv"
+reset_server
+printf '5000\n' > "$CONF/max-until"
+vm_boot >/dev/null 2>&1
+NOW=100
+printf '0\n' > "$RENTED_STATE/idle-since"
+out=$(rented_idle_check)
+assert_ok 'an idle server before its max-until still goes by the idle rule' test -e "$TMP/deleted"
+assert_ok 'with the idle line' grep -q 'idle timeout reached' <<<"$out"
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

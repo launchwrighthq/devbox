@@ -57,6 +57,7 @@ TESTS=(
   test-protocol-handshake.sh
   test-queue-fallback.sh
   test-record.sh
+  test-rent.sh
   test-result-json.sh
   test-resume-owed.sh
   test-runpod-postgres.sh

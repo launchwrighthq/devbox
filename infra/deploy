@@ -42,7 +42,7 @@ usage() {
 usage: infra/deploy init <dir>
        infra/deploy <target>... | --all  [--dry-run] [--yes]
        infra/deploy secrets [--dry-run]
-       infra/deploy client-env <consumer checkout> [--targets a,b] [--rent runpod,hetzner]
+       infra/deploy client-env <consumer checkout> [--targets a,b]
        infra/deploy drain <target> [--reason <text>]
        infra/deploy undrain <target>
        infra/deploy drain-status <target>

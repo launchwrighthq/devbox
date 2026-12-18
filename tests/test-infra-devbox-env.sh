@@ -21,7 +21,7 @@ T="$TMP/checkout"
 D="$TMP/deployment"
 mkdir -p "$T/infra" "$T/client/libexec" "$D/targets"
 cp "$REPO/infra/devbox-env" "$REPO/infra/read.sh" "$REPO/infra/deploy" "$T/infra/"
-cp "$REPO/client/libexec/devbox-config" "$T/client/libexec/"
+cp "$REPO/client/libexec/devbox-config" "$REPO/client/libexec/devbox-env-write" "$T/client/libexec/"
 cp "$REPO/infra/template/.env.example" "$D/"
 export DEVBOX_DEPLOY_DIR="$D"
 
@@ -150,20 +150,53 @@ run "$C"
 assert_eq "2" "$rc" "a file that sets PATH and IFS is refused for the unknown key"
 assert_ok "by name, with the program's own PATH intact" contains "sets PATH, which devbox does not read" "$err"
 
-# ── --rent ───────────────────────────────────────────────────────────────────
+# ── rentals: devbox rent writes them, a gate never rents ─────────────────────
 devbox_env "RUNPOD_KEY=$RUNPOD"
-run "$C" --targets lan1 --rent runpod
-assert_eq "0" "$rc" "--rent runpod with a RUNPOD_KEY in the file exits 0"
-assert_eq "DEVBOX_RENT=runpod" "$(client_reads "$F" DEVBOX_RENT)" "and sets DEVBOX_RENT"
-run "$C" --targets lan1
-assert_eq "DEVBOX_RENT=runpod" "$(client_reads "$F" DEVBOX_RENT)" "a run with no --rent keeps it"
 before="$(cat "$F")"
-run "$C" --targets lan1 --rent runpod,hetzner
-assert_eq "2" "$rc" "--rent hetzner with no HCLOUD_TOKEN exits 2"
-assert_ok "and the refusal names the key" contains "sets no HCLOUD_TOKEN" "$err"
+run "$C" --targets lan1 --rent runpod
+assert_eq "2" "$rc" "--rent is refused with exit 2"
+assert_ok "and the refusal names devbox rent up" contains "Run 'devbox rent up <provider>'" "$err"
 assert_eq "$before" "$(cat "$F")" "and the file is unchanged"
-run "$C" --targets lan1 --rent aws
-assert_eq "2" "$rc" "--rent with another word exits 2"
+devbox_env 'DEVBOX_RENT=runpod' "RUNPOD_KEY=$RUNPOD"
+run "$C" --targets lan1
+assert_eq "0" "$rc" "a file that still sets DEVBOX_RENT is rewritten"
+assert_ok "and DEVBOX_RENT is dropped, by name" contains "dropped: DEVBOX_RENT (a key of an older client)" "$out"
+assert_fail "and is gone from the file" grep -q '^DEVBOX_RENT=' "$F"
+# Every provider key devbox rent reads, and every queue key, is kept. The
+# DigitalOcean keys, DEVBOX_AFFINITY_GRACE and DEVBOX_REJOIN_SECONDS were in
+# no block, so a file with one was refused on read-back.
+devbox_env "DIGITALOCEAN_TOKEN=do-token-NeverPrinted" 'DEVBOX_DIGITALOCEAN_SIZE=c-8' 'DEVBOX_DIGITALOCEAN_REGION=lon1' \
+  'DEVBOX_DIGITALOCEAN_IDLE_SECONDS=600' 'DEVBOX_AFFINITY_GRACE=30' 'DEVBOX_REJOIN_SECONDS=20'
+run "$C" --targets lan1
+assert_eq "0" "$rc" "a file with the DigitalOcean and the queue keys is rewritten"
+assert_eq "DEVBOX_DIGITALOCEAN_REGION=lon1
+DEVBOX_REJOIN_SECONDS=20" "$(client_reads "$F" DEVBOX_DIGITALOCEAN_REGION DEVBOX_REJOIN_SECONDS)" "and keeps them"
+assert_fail "and prints no token" contains "do-token-NeverPrinted" "$out$err"
+
+# A VM that `devbox rent up` wrote has a password of its own and no targets/
+# file. It stays, after the deployed targets, with its three lines.
+VMPW='vm-pw-NeverPrinted-hunter2'
+devbox_env 'DEVBOX_TARGETS=do1,lan1' 'DEVBOX_TARGET_DO1=203.0.113.7' "DEVBOX_TARGET_DO1_HOSTKEY=$GATE_STUB_OTHER_PIN" \
+  "DEVBOX_TARGET_DO1_PASSWORD=$VMPW" 'DEVBOX_TARGET_LAN1=192.0.2.10' "DEVBOX_TARGET_LAN1_HOSTKEY=$GATE_STUB_PIN" \
+  'DEVBOX_GATE_PASSWORD=old'
+run "$C"
+assert_eq "0" "$rc" "a file with a rented VM is rewritten from its own deployed targets"
+assert_eq "DEVBOX_TARGETS=lan1,do1
+DEVBOX_TARGET_DO1_PASSWORD=$VMPW
+DEVBOX_TARGET_DO1_HOSTKEY=$GATE_STUB_OTHER_PIN" "$(client_reads "$F" DEVBOX_TARGETS DEVBOX_TARGET_DO1_PASSWORD DEVBOX_TARGET_DO1_HOSTKEY)" \
+  "and the VM stays after the deployed targets, with its password and pin"
+assert_ok "its keys are named as kept" contains "DEVBOX_TARGET_DO1_PASSWORD" "$(grep '^kept:' <<<"$out")"
+assert_ok "and no value is printed" no_value_in "$out$err"
+run "$C" --targets lan1,cloud1
+assert_eq "DEVBOX_TARGETS=lan1,cloud1,do1" "$(client_reads "$F" DEVBOX_TARGETS)" "--targets replaces the deployed targets alone"
+target do1 'DEVBOX_DEPLOY_HOST=do1-box' 'DEVBOX_FIREWALL=0' 'DEVBOX_GATE_ADDRESS=192.0.2.40' \
+  "DEVBOX_HOST_KEY=\"ssh-ed25519 $GATE_STUB_HOSTKEY\"" "DEVBOX_HOST_KEY_PIN=$GATE_STUB_PIN"
+before="$(cat "$F")"
+run "$C" --targets lan1,do1
+assert_eq "2" "$rc" "a deployed target named like a rented VM of the file exits 2"
+assert_ok "and the refusal names devbox rent down" contains "devbox rent down do1" "$err"
+assert_eq "$before" "$(cat "$F")" "and the file is unchanged"
+rm -f "$D/targets/do1.env"
 
 # ── through infra/deploy client-env, and the deployment directory ────────────
 rm -f "$F"
