@@ -384,6 +384,16 @@ every option is one word of rsync's option characters, and only when the destina
 `sync/<slug>/<project>/` or `sync/<slug>/<project>/.git-common/`, the git common dir that a
 linked worktree needs.
 
+Of the git dir, the client sends git's own entries alone: `HEAD`, `config`, `config.worktree`,
+`packed-refs`, `shallow`, `objects/`, `refs/`, `reftable/`, `info/` and `modules/`. A main
+checkout adds `.git/index` and the `.git/sharedindex.*` files of a split index, and a linked
+worktree adds its own `worktrees/<name>/` folder. Other tools write
+into the git dir too, such as an agent tool's gate logs and another tool's worktree archive,
+and each of those once travelled with every gate. An `H` rule hides every other entry from the
+sender, so `--delete` removes the copy that an older client sent. On a main checkout an `R`
+rule ahead of the project's exclude rules lets the receiver delete it, because a project line
+such as `logs/` protects a path on the receiver.
+
 **The rsync receiver runs inside the workspace container, never as root on the host.** Code in
 a workspace has container root (`dev` has passwordless sudo), so it can plant any symlink in
 the volume. A receiver on the host that checks the destination's real path and then starts
