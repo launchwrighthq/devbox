@@ -170,7 +170,7 @@ OTHER="$(git -C "$TMP/other" rev-parse --show-toplevel)"
 STATE="$CO/.devbox/rented"
 ENVF="$CO/.devbox.env"
 OENV="$OTHER/.devbox.env"
-printf 'HCLOUD_TOKEN=%s\nRUNPOD_KEY=fixtureRunpodKey0123456789\n' "$TOKEN" >"$ENVF"
+printf 'HCLOUD_TOKEN=%s\nRUNPOD_KEY=fixtureRunpodKey0123456789\n' "$TOKEN" >"$ENVF"  # a fake fixture: gitleaks:allow
 # `devbox` in $IN, the main checkout when unset, at the umask most shells have:
 # the client must make its own files private.
 devbox() {
