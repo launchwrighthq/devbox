@@ -104,8 +104,8 @@ A target is **eligible** when it is reachable, healthy, passes the handshake and
 over `DEVBOX_MAX_QUEUE_WAIT` is joined too: the estimate is an upper bound, so that queue may
 still grant first, and the ceiling ends the wait. **A run waits in the queue of every eligible
 target and runs on the first whose pool grants.** MEASURED when the client chose one target and
-the choice was final: tickets waited up to tens of minutes in the queue of a full target, while
-a second target ran at about a third of its CPU and a third was nearly empty.
+the choice was final: tickets waited a long time in the queue of a full target, while
+another target had most of its CPU idle and one more was nearly empty.
 
 The client takes the first rule that matches:
 
@@ -201,7 +201,7 @@ line with its wait so far, then every held line, as above. A run that ends befor
 on a refusal, a ceiling or a TERM, prints them too. `DEVBOX_JOIN_QUIET_SECONDS` (10 s, from the
 environment) sets the time, and 0 shows each line as its target is joined. MEASURED: agents read
 `queuing on <target>: no usable queue estimate, so this run waits in its queue` and told their
-operator the devbox was busy, while every host stood mostly idle and the grant came about 3
+operator the devbox was busy, while every host stood mostly idle and the grant came
 seconds later.
 
 ```
@@ -448,15 +448,15 @@ at teardown. A workspace can drop a leftover role from its own earlier run, and 
 `DEVBOX_GATE_MAX_SECONDS` is how long one gate may run on a deployed target. The default is
 7200, two hours, and the ceiling is 14400, four hours. Anything else, 0 included, stops the run with exit 2
 before anything reaches a host. The watchdog on the target stops a gate past it, and `devbox
-verify` then exits 10. MEASURED: test processes spun at 100% of one core in an endless loop
-for days, and nothing bounded how long a gate ran. A rented target does not read
+verify` then exits 10. MEASURED: test processes spun at 100% of one core in an endless loop,
+and nothing bounded how long a gate ran. A rented target does not read
 the key. The limit counts from `go`, the moment the gate starts, and never includes the sync
 and the setup, which the host bounds with its own `DEVBOX_HOLD_PREP_SECONDS`.
 
 `DEVBOX_LANES` is how many runs of one worktree may run at once on one target. Each lane is a
 full workspace with its own container, volumes, Postgres role and lock. MEASURED with one
 workspace per worktree: several runs started from one worktree at once, and all but one waited
-on one host's lock for tens of minutes while that host ran at about a third of its CPU. A run
+on one host's lock for a long time while most of that host's CPU stood idle. A run
 takes lane 1 when it is free, because lane 1 is the warm one, and lane 2 only while lane 1 is
 busy. Lane 1 keeps the slug of the releases before 3.0.0, so a warm workspace stays warm. The
 project sets the count, because every lane costs the project's own disk and memory on every
@@ -736,9 +736,8 @@ are found by its name, `@launchwrighthq/devbox-client` or `devbox-client`: in
 `yarn.lock` each key that names it with the lines under it, and in `uv.lock` its `[[package]]`
 block and each `{ name = "devbox-client", ... }` entry. MEASURED: a project pins the client in
 `package.json` or `pyproject.toml`, so each client release it adopts rewrites its lock file, and
-every worktree that merged a bump ran every test file of every runner step in full, 60 to 90
-minutes each on a busy fleet. A map that client 4.3.0 or older wrote under a lock file that
-names the client sits under another context, so the first gate of a newer client starts one new
+every worktree that merged a bump ran every test file of every runner step in full. A map that
+client 4.3.0 or older wrote under a lock file that names the client sits under another context, so the first gate of a newer client starts one new
 map for each runner step. Each step keeps its 8 newest
 maps. A map named `<step>.map`, which an older client writes, is never read or changed.
 Only a complete gate updates the maps. A map that cannot be read runs its step in full, with one
@@ -918,7 +917,7 @@ less 4 GiB. A runner step reserves its workers times its worker memory, `memory=
 fits what the running steps leave. Each time a step can start, the ready runner steps start
 first, with their fair share, and the steps without a runner take what is left, each kind in
 plan order. MEASURED: a gate that started its short steps first, in plan order, left its vitest
-step 2 workers, and that step kept them for over an hour after the short steps ended, because
+step only a few workers, and that step kept them long after the short steps ended, because
 vitest and pytest-xdist never add a worker to a run. A runner step that does not fit first
 shrinks its workers to the count that fits. A step that cannot fit waits for a running step to end, and the first time
 one waits a line says `<n> steps wait for memory: <free> of <budget> free, <name> needs <size>`.
@@ -927,7 +926,7 @@ stalls a gate. Each start line names the reservation, as `lint started, reservin
 machine whose memory cannot be read holds no step by memory. A reservation is an estimate the
 project states, never a limit: the kernel enforces only the workspace limit. MEASURED: a gate
 whose grant matched the host's cores started one runner step per token beside the steps without
-a runner, in one workspace, and about a quarter of its steps timed out on memory reclaim while
+a runner, in one workspace, and many of its steps timed out on memory reclaim while
 most of the host's cores stood idle (`docs/specs/2026-11-16-step-memory-budget-design.md`).
 
 **workers=.** A runner step with `workers=<n>` starts only when `<n>` workers fit. The grant
@@ -968,7 +967,7 @@ folder.
 **Long file lists run in batches.** A wrapper such as `npx`, `npm exec`, `npm run` or a
 project's own `sh -c "$*"` joins the command and every file into one string, and Linux refuses
 one argument over 131072 bytes. MEASURED: a vitest step of a few thousand files composed a command
-over that cap, and its `npx vitest run` exited 249 after 4 seconds and printed nothing. When the
+over that cap, and its `npx vitest run` exited 249 within seconds and printed nothing. When the
 step's command with every file appended passes 98304 bytes (96 KiB), the runner splits the
 files into batches, each of whose command fits, and runs the step command once per batch, in
 order, in the same step. Each batch gets the same plug-in, worker option, `DEVBOX_WORKERS` and
@@ -994,7 +993,7 @@ batch's lines reach the ledger and the trace.
 **A runner step below its fair share runs in waves.** vitest and pytest-xdist fix their worker
 count when they start, so a step that starts with fewer workers than its fair share, because
 the running steps hold the memory, keeps them to its end. MEASURED: a vitest step that started
-with 2 workers kept them for over an hour after the steps that held the memory ended. Such a
+with a few workers kept them long after the steps that held the memory ended. Such a
 step, when it has a file list (its selected, narrowed or resumed list, else its test files),
 runs its files in waves: one run of its command over a slice of the files, then the next
 slice with the workers that fit when that wave starts, until every file ran. A wave below the
@@ -1176,15 +1175,24 @@ the file of each test that pytest prints, relative to the checkout root. MEASURE
 CI shard ran test files outside `testpaths` and test files that a conftest ignores,
 and failed on modules that only another environment holds.
 
-- **No test collected.** pytest's exit 5 is an empty list, and the shard runs no file.
+A pytest shard on a target collects in the workspace, because the client plans before the
+workspace's pytest can run. The plan splits the files of pytest's name rule, `test_*.py` and
+`*_test.py`, and gives the step runner a `collect` line. After the setup and the services, the
+runner runs the same collection in the step's folder. The shard keeps the files of its part
+that pytest collects. A collected file that the name rule missed goes to one shard by its place
+in path order among those files, so each shard of one split runs every collected file once.
+Such a shard also runs when its part of the name rule's list is empty.
+
+- **No test collected.** pytest's exit 5 is an empty list, and the shard runs no file. On a
+  target the step reads `carried`.
 - **A collection that fails stops the run.** Another exit, or an output that names no test file
-  or a file outside the step's folder, ends the run with exit 1 before any step. The message
-  names the step, pytest's code and the last 20 lines of pytest's output. The unsharded step
-  stops on the same collection error, and a split of the name rule's list would run the files
-  that the project leaves out.
-- **No collection.** A vitest shard keeps the name rule. `--plan` runs no pytest, and a pytest
-  shard on a target cannot ask the workspace's pytest before the plan. Both split the files of
-  pytest's name rule, `test_*.py` and `*_test.py`, and print one line that says so.
+  or a file outside the step's folder, ends the run with exit 1 before any step. On a target the
+  step fails with code 1 and runs no file. The message names the step, pytest's code and the
+  last 20 lines of pytest's output. The unsharded step stops on the same collection error, and
+  a split of the name rule's list would run the files that the project leaves out.
+- **No collection.** A vitest shard keeps the name rule. `--plan` runs no pytest: it lists the
+  files of pytest's name rule, and prints one line that says a run collects in the workspace of
+  a target, or on this machine under `--local`.
 
 CI keeps no record between runs unless the workflow caches `<git common dir>/devbox/`, and then
 selection works there too. `devbox ci matrix` exits 2 for a steps file that is missing, broken
@@ -1222,7 +1230,7 @@ drifts from the config.
   dependencies), each `DEVBOX_SETUP_OUTPUTS`
   path as written, and the key directory. A workflow that restores them all restores the key with
   the outputs it describes, so the setup skips. MEASURED in consumer CI: a job restores a cached
-  `node_modules/` in about a third of the time `npm ci` takes. A setup other than exactly
+  `node_modules/` in a fraction of the time `npm ci` takes. A setup other than exactly
   `devbox_install_locks` that sets no `DEVBOX_SETUP_OUTPUTS` gets `"paths":[]`, and so does a
   checkout with no setup: a key restored without every output would skip a setup whose outputs are
   missing. A composed setup, `devbox_install_locks && <more>`, needs `DEVBOX_SETUP_OUTPUTS` for its
@@ -1948,7 +1956,7 @@ creates a `.devbox.env`, so the client takes the local path before it reaches ss
 | `devbox verify --target <name>` | The same, on one target: a name from `DEVBOX_TARGETS`, a rented VM among them, or `runpod` for this checkout's ready pod. | You want one target, to compare two or to warm a workspace. |
 | `devbox verify --full`, `--changed`, `--fresh` | Sets `DEVBOX_RERUN` for this run: `--full` carries, narrows and selects nothing and traces every step again, `--changed` does whatever the config says. `--fresh` is `--full`, and discards the ledger of a stopped gate instead of resuming it. | A landing that wants every test file from one run, or a check after a host redeploy. |
 | `devbox verify --step <name>` | Runs only the named steps; repeat it for more. The record is partial and never makes the gate green. | A CI shard. |
-| `devbox verify --step <name> --shard <i>/<n>` | Runs shard `<i>` of `<n>` of one runner step's test files, split by the seconds the records give each file. With `--local`, a pytest step's test files are the files its pytest collects. The record is partial. | A CI job of `devbox ci matrix`. |
+| `devbox verify --step <name> --shard <i>/<n>` | Runs shard `<i>` of `<n>` of one runner step's test files, split by the seconds the records give each file. A pytest step's test files are the files its pytest collects: with `--local` the client asks it before the plan, and on a target the step runner asks it in the workspace. The record is partial. | A CI job of `devbox ci matrix`. |
 | `devbox verify --plan` | Prints what each step would do, `carry`, `narrow <n> files`, `select <n> files` or `run`, and why, with one line per test file and its reason under a step that narrows or selects. Nothing runs and no host is asked. | Before a run, to see why a step runs or carries. |
 | `devbox result [--failed-steps \| --failed-files [<step>] \| --log <step> \| --json]` | Prints this checkout's newest record, one line per step with its outcome, seconds and code, then the verdict; or its failed steps or failed test files, one per line, the unfinished test files after the failed ones with the suffix ` (unfinished)`; or the saved log of one step; or the whole record as one JSON object. Exit 1 when there is no record. | A landing script that needs the failed steps and files, or the log of a step that failed. |
 | `devbox probe [--local] <rev>` | Runs each failed test file of the newest record at `<rev>`, in a temporary worktree, through `devbox run` or here with `--local`, and prints `probe <step> <path> pass\|fail` per file. | A landing script that must tell a failure the branch made from one `<rev>` already had. |
@@ -2120,7 +2128,7 @@ targets and waits for a free lane, and a RunPod pod has no pool at all. So `devb
 - `wait` is the wait for an unhealthy target to clear, when no target was eligible (**Choosing
   a target**). No target holds a ticket of the run then, so that row is this laptop's alone.
 - `lock` is the wait for a free lane of the worktree. It was part of `sync`, and runs that
-  waited on one host's lock for tens of minutes showed as syncing. No host reports a lane wait,
+  waited on one host's lock for a long time showed as syncing. No host reports a lane wait,
   so that row is this laptop's alone.
 - A run in `queued` or `gate` that a target it names shows has no row of its own: the target's
   row is that gate, on the host's clock, so one gate never shows two clocks. A ticket joins its
@@ -2635,8 +2643,8 @@ is which project on the box holds the lock, rather than that something on the bo
 
 Postgres will not resolve this by itself. Its deadlock detector looks for a cycle, and a backend
 that is idle in transaction waits on nothing, so it is in no cycle and the waiter waits until a
-person acts. MEASURED: a leaked fixture transaction did exactly this three times
-in one day.
+person acts. MEASURED: a leaked fixture transaction did exactly this again and
+again.
 
 `ssh root@<host> devbox-pool status` is the read for the other symptom, "the devbox is slow" rather
 than one gate that hangs. A grant listed as `STALE held past DEVBOX_MAX_GRANT_SECONDS` is a gate
@@ -2644,7 +2652,7 @@ that took tokens and never gave them back. A gate whose project set a longer
 `DEVBOX_GATE_MAX_SECONDS` is judged by that limit, counted from its `go`, as reconcile judges
 it, and its line reads `STALE held past its own DEVBOX_GATE_MAX_SECONDS of <N>s` once it passes
 it. Read the load line under the first line before you
-chase a gate at all: a full pool beside a load average a quarter of the core count is a
+chase a gate at all: a full pool beside a load average far below the core count is a
 capacity setting to raise, and `DEVBOX_TOTAL_TOKENS` in `/etc/devbox/config` is what raises
 it.
 
