@@ -27,13 +27,13 @@ MEASURED on the deployed targets that the same clients listed.
 
 ### 1.1 Tickets stayed in a full queue
 
-- Tickets waited up to tens of minutes in the queue of a target whose pool was full, by
-  tokens and by jobs. In the same minutes another target admitted more jobs and ran at about
-  a third of its CPU. The tickets had queued when the
+- Tickets waited a long time in the queue of a target whose pool was full, by
+  tokens and by jobs. In the same minutes another target admitted more jobs and had most of
+  its CPU idle. The tickets had queued when the
   probe found no target that fit now. Rule 3 then picked the smallest estimated wait, and
   nothing asked again.
-- In repeated samples over half an hour, one target was full in every one, with most of its CPU
-  busy, while another averaged a quarter of its tokens and of its CPU.
+- In repeated samples, one target was full in every one, with most of its CPU
+  busy, while another held few of its tokens and used little of its CPU.
 
 The probe answer is an estimate, and it is minutes old by the time the gate is ready.
 `docs/pool.md` section 5 says so, and `--max-wait` exists for that reason. `--max-wait` only
@@ -42,7 +42,7 @@ ends a wait. It cannot move one.
 ### 1.2 One worktree ran one gate at a time
 
 Several runs of one worktree started at once. One held the worktree lock, and the others waited
-on that host's `flock` for tens of minutes, while the host ran at about a third of its CPU. One
+on that host's `flock` for a long time, while most of the host's CPU stood idle. One
 worktree has one workspace per target, and its lock admits one run. The other targets could
 have taken some of them. `devbox status` showed them as `sync`, because the sync phase of the
 run file covers the lock wait too.
@@ -51,8 +51,8 @@ run file covers the lock wait too.
 
 Every workspace container on one host had no CPU quota: its cgroup's `cpu.max` read `max`. A
 token count only sets `DEVBOX_TOKENS` and `PYTEST_WORKERS`, and the setup runs outside the
-pool. A gate used up to nearly twice its granted tokens in cores. One host with a full pool ran
-at a load average of about twice its core count, with high CPU pressure. The queue estimate
+pool. A gate used far more than its granted tokens in cores. One host with a full pool ran
+at a load average well above its core count, with high CPU pressure. The queue estimate
 rests on durations, and a gate's duration then depends on its neighbours as much as on its
 grant.
 
@@ -64,12 +64,12 @@ side is the kill limit of one workspace, so every new job is charged as if it wi
 cap. A young job is charged its ramp on top of the memory it already holds, which lowers
 `MemAvailable` too, so it is counted twice.
 
-- One host refused a job with three quarters of a job's cap free beyond the reserve and the
-  ramp, while its CPU ran at under a third. It admitted two thirds of its job limit, and two
-  thirds of its tokens could not be granted.
-- Across the workspaces of every host, the median lifetime peak per project was between a
-  sixth and three quarters of the cap, page cache included, and the largest anonymous working
-  set at one moment was about half the cap. A few percent of the workspaces on one host ever
+- A host refused a job with most of a job's cap free beyond the reserve and the
+  ramp, while most of its CPU stood idle. It admitted fewer jobs than its job limit, and most
+  of its tokens could not be granted.
+- Across the workspaces of every host, the median lifetime peak per project ranged from a
+  small share of the cap to most of it, page cache included, and the largest anonymous working
+  set at one moment was well under the cap. Few of the workspaces on one host ever
   reached the cap.
 - No host had swap. When RAM runs out, the kernel's only move is to kill a process. The ramp
   rule exists because of that: a host with no swap ran out of RAM, and the kernel killed test

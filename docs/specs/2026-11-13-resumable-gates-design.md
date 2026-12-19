@@ -32,7 +32,7 @@ Status note (2026-11-14): where the code differs from the text below, the code i
   the passed steps skipped on the last run, only its unfinished test files run, and
   a green verdict with exit 0, in a small fraction of the full gate's time.
 - **The hang line also names a step** whose own test files moved on between the two stops. One
-  step of the second consumer was named once, although it advanced by hundreds of files.
+  step of the second consumer was named once, although it advanced by many files.
   The line is a hint and changes no exit code.
 - **R15 is deferred by the operator.** Asked on 2026-11-14 whether to defer release 2 until
   every consumer writes a ledger, the operator answered "Defer R15 (Recommended)". Release 2 is

@@ -61,8 +61,8 @@ run keeps its last good values, says so once, and goes on queuing.
 
 A gate waits on its database, on subprocesses and on the disk, and its critical path often has
 a single-threaded stage. Reservations commonly run several times above the CPU the gates use.
-Two gates have reserved every token of a host while its load average sat near a quarter of its
-core count, and a third job waited on the token count alone.
+A few gates have reserved every token of a host while its load average sat far below its
+core count, and the next job waited on the token count alone.
 
 So `devbox-pool status` prints the load average from `/proc/loadavg` under its first line and
 says that the first line is a reservation. A full pool is not a busy machine. An operator
@@ -70,8 +70,8 @@ sets `DEVBOX_TOTAL_TOKENS` from the ratio of reservation to load when gates run,
 from `nproc`.
 
 Before protocol 3 a token limited nothing. Every workspace container on one host read `max` in
-its `cpu.max`. A gate used up to nearly twice its granted tokens in cores, and
-a host with a full pool ran at a load average of about twice its core count. A gate's duration
+its `cpu.max`. A gate used far more than its granted tokens in cores, and
+a host with a full pool ran at a load average well above its core count. A gate's duration
 then depended on its neighbours as much as on its grant, and the queue estimate of section 4
 rests on those durations.
 
@@ -122,8 +122,8 @@ line still says the limit is on is the failure section 1 refuses for the capacit
 
 `DEVBOX_MAX_JOBS` is a worst case: the host's RAM divided by the per-workspace cap
 (`DEVBOX_WORKSPACE_MEMORY`), which assumes every running gate has grown to its cap. Gates seldom
-do. Three gates holding about half their cap each read as a full pool, and a fourth waited
-while a third of the tokens sat unused and the CPU was mostly idle.
+do. Gates holding under half their cap each read as a full pool, and the next one waited
+while tokens sat unused and the CPU was mostly idle.
 
 So under `tokens` the job count stays as a CEILING, and under either rule the pool also asks
 the machine each time it grants: is a fixed headroom free beyond a reserve?
@@ -144,16 +144,16 @@ MemAvailable - DEVBOX_MEMORY_RESERVE >= DEVBOX_MEMORY_HEADROOM
   the operator sets the other two. Before protocol 3 the rule charged every new job the full
   per-workspace cap, and every job younger than `DEVBOX_MEMORY_RAMP_SECONDS` a
   `DEVBOX_MEMORY_RAMP_ESTIMATE` on top, so a young job's memory counted twice: as its ramp, and
-  in `MemAvailable`. MEASURED with that rule: one host refused a job with three quarters of a
-  cap free beyond the reserve and the ramp while its CPU ran at under a third. It admitted two
-  thirds of its job limit, and two thirds of its tokens could not be granted. Across every host
-  the median lifetime peak of a workspace was between a sixth and three quarters of the cap.
+  in `MemAvailable`. MEASURED with that rule: a host refused a job with most of a
+  cap free beyond the reserve and the ramp while most of its CPU stood idle. It admitted fewer
+  jobs than its job limit, and most of its tokens could not be granted. Across every host
+  the median lifetime peak of a workspace was well under the cap.
   Both ramp keys are gone: the pool reads neither, and `server/install.sh` records neither.
 - **The burst the ramp guarded against now pages.** A gate starts small: its workers import,
   fork and fill their caches over minutes, so every job admitted in the same few minutes reads
   the same free RAM. A host with no swap has run out of RAM that way, and the kernel killed test
-  workers in several workspaces and the shared broker. One gate that lost its workers then hung
-  for hours. That guard is now sections 2.1 and 2.2: every host has swap, and every workspace has
+  workers in several workspaces and the shared broker. One gate that lost its workers then
+  hung. That guard is now sections 2.1 and 2.2: every host has swap, and every workspace has
   a soft limit below its cap, so the same burst pages and slows the gates that grew instead of
   killing a process. The incident comment stays in `devbox-pool`, beside the rule that replaced
   the ramp.
@@ -304,8 +304,8 @@ times its token count in cores. A token is a number each project guesses once in
 directions. Memory pressure names a shortage a token count cannot see: on a host whose load
 average read calm, a small memory pressure, with swap in use, was the one figure that named it.
 
-**CPU is judged by idle cores, never by CPU pressure.** MEASURED over samples every 30 s: about
-one in seven samples at or above 20 % CPU `some` pressure had fewer than half the cores busy,
+**CPU is judged by idle cores, never by CPU pressure.** MEASURED over samples every 30 s: many
+samples at or above 20 % CPU `some` pressure had fewer than half the cores busy,
 each one a host running a single gate. The kernel weighs each CPU's stall time by that CPU's
 non-idle time, so a fork-heavy gate on a few cores reads as pressure on the whole host, and a
 CPU pressure limit would have refused a second run there while most of its cores stood idle. The idle
@@ -336,8 +336,8 @@ does.
   the idle and pressure limits still judge the load it makes.
 - **A busy host waits by its free cores.** A run waits in the queue of every eligible target
   and takes the first grant. MEASURED on 2026-11-16: gates landed on a crowded host that granted
-  first at a short idle moment, while another host had most of its cores free, and ran two to
-  three times slower than they would have there. So with a job running, the head is granted only
+  first at a short idle moment, while another host had most of its cores free, and ran far
+  slower than they would have there. So with a job running, the head is granted only
   once it has queued, since its ticket's arrival, for its busy wait:
 
   ```
@@ -410,8 +410,8 @@ the client reads it as the prep limit only beside its line.
 
 A waiter takes tokens only when its own ticket heads `queue/`. A waiter whose ticket is gone
 was never the head, so it polled until `DEVBOX_POOL_DEADLINE` and said nothing. On a live
-host, `devbox status` showed an empty queue and a quarter of the tokens free while three gates
-waited for an hour.
+host, `devbox status` showed an empty queue and free tokens while gates
+waited for a long time.
 
 - **A lost ticket comes back.** Each pass of the acquire loop checks its own ticket under the
   lock. A missing one is written again under its original name, so its `seq`, and with it its
@@ -593,7 +593,7 @@ first projected release, where the token model frees tokens. The number errs sho
 direction section 4.2 chooses. A job past its median ends at `now` in the model, and that end
 lifts nothing, because its load is what refuses. A host whose every running job is past its
 median answers `unknown`, and its detail line names the refusal. MEASURED on 2026-11-17: the
-status view showed "starts now" for a run that had already queued for over eight minutes, on a
+status view showed "starts now" for a run that had already queued for minutes, on a
 host with none of its cores free. The model knew the job limit and none of the readings, so the
 estimate of such a host was one pass, `DEVBOX_POOL_POLL`, and a client read it as inside the
 affinity grace (section 5.3) while another host stood idle.
@@ -648,10 +648,10 @@ the queue is doing, and a passing queue never masks it.
 **The grant comes before the preparation.** Before protocol 3 the token wait ran last, so no
 tokens were held through `npm ci`. The cost was that the client chose one target from the
 probe, paid for the workspace, the lock, the sync and the setup there, and only then queued.
-The choice was final. MEASURED: tickets waited up to tens of minutes in the queue of a full
-target, while a second target ran at about a third of its CPU and a third was nearly empty. In
-repeated samples over half an hour, one target was full in every one while another averaged a
-quarter of its tokens. The probe is an estimate, minutes old by the time a gate is ready, and a
+The choice was final. MEASURED: tickets waited a long time in the queue of a full
+target, while another target had most of its CPU idle and one more was nearly empty. In
+repeated samples, one target was full in every one while another held few of its
+tokens. The probe is an estimate, minutes old by the time a gate is ready, and a
 ceiling can end a wait but never move it.
 
 So a run now waits in the queue of every eligible target and takes the first grant, and only
@@ -688,7 +688,7 @@ whose client stopped answering in 60 s (`ClientAliveInterval 15`, `ClientAliveCo
 line that arrives while the run queues is kept, and the hold takes it at the grant as the line
 it waits for, so an `abort` with stdin still open releases the grant the moment it is taken.
 MEASURED before the stdin test: most tickets in one host's queue belonged to clients
-that had exited tens of minutes earlier. The pool also watches that session while it queues,
+that had exited long before. The pool also watches that session while it queues,
 as it does while its gate runs: a session process whose start time changed is gone, and the
 pool then removes its ticket within one poll (`DEVBOX_POOL_POLL`, 2 s). Before that watch, the
 ticket stayed until its own turn, up to `DEVBOX_POOL_DEADLINE`, and a phantom at the head of the
@@ -716,7 +716,7 @@ spec, R20, owns that measurement.
 
 One worktree once had one workspace per target, and its lock admitted one run. MEASURED:
 several runs of one worktree started at once. One held the lock, and the others waited on that
-host's `flock` for tens of minutes while the host ran at about a third of its CPU.
+host's `flock` for a long time while most of the host's CPU stood idle.
 
 So a worktree has up to `DEVBOX_LANES` workspaces per target. A lane is a full workspace, with
 its own container, both volumes, Postgres role and lock. `DEVBOX_LANES` is a key of the

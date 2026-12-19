@@ -1,6 +1,6 @@
 # What the schedule runs: `devbox-runner gc-vhosts`.
 #
-# MEASURED: the shared broker held dozens of vhosts, named after test-run
+# MEASURED: the shared broker held many vhosts, named after test-run
 # prefixes plus a hex suffix, left behind by test runs. Nothing on either
 # machine removed one. They are made by a project's own tests, so a name maps to
 # no workspace: the verb judges only whether a vhost is in use, and removes one

@@ -3,10 +3,10 @@
 # MEASURED: after the global OOM killed the broker, docker restarted it, and
 # every health command it has reported a running node. Its quorum-queue system
 # had not recovered, so every quorum queue.declare failed with
-# cluster_not_formed for over an hour. Gates failed on it before a person
+# cluster_not_formed for a long time. Gates failed on it before a person
 # noticed, and one restart fixed it.
 #
-# MEASURED: tests deleted dozens of vhosts in one minute, the dead-letter
+# MEASURED: tests deleted many vhosts at once, the dead-letter
 # workers of their queues crashed together, and their supervisor
 # rabbit_fifo_dlx_sup stayed down. Every declare of a quorum queue with a dead-letter strategy then
 # failed with cluster_not_formed, while a plain quorum queue still declared, so

@@ -14,9 +14,9 @@ operator asked for every defect below to be fixed (2026-11-15: "Fix it", "fix al
 
 MEASURED 2026-11-15:
 
-- A gate's vitest step failed 2 files, the watchdog stopped the gate at its wall-clock limit,
-  and the client's resume printed `devbox: green`. The record holds the step `pass` and the
-  two files `fail`.
+- A gate's vitest step failed files, the watchdog stopped the gate at its wall-clock limit,
+  and the client's resume printed `devbox: green`. The record holds the step `pass` and those
+  files `fail`.
 - After a docs-only edit, consumers' plans selected a share of their test files with the
   reason `partial` or `no trace`.
   None of those files read the edited file.

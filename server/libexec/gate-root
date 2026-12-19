@@ -91,7 +91,7 @@ project() { require_safe_name "project" "$1" "$ORIGIN"; }
 #
 # devbox-pool run stops its gate when the ssh session that started it is gone,
 # and it learns that from its own PARENT: a parent whose start time changed has
-# exited (a pytest run once stayed silent for hours after its client was gone).
+# exited (a pytest run once stayed silent long after its client was gone).
 # Over the gate account the parent of devbox-pool is this program, and above it
 # is sudo. Neither one exits when the client disconnects, so that test would
 # never fire. devbox-pool watches the sshd session process instead when
@@ -353,8 +353,8 @@ case "$verb" in
   #
   # One lock per LANE: `lock <wait> <slug1> [<slug2> ...]`, lane 1 first. One
   # lock per worktree admitted one run: MEASURED, several runs of one worktree
-  # started at once, and all but one waited on this flock for tens of minutes
-  # while the host ran at about a third of its CPU. Each lane is its own
+  # started at once, and all but one waited on this flock for a long time
+  # while most of the host's CPU stood idle. Each lane is its own
   # workspace, so two lanes never share a tree. Every lane is tried with
   # `flock -n` in order, so lane 1, the warm one, wins whenever it is free, and a
   # busy round sleeps one second and tries again until the wait has passed. A

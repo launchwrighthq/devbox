@@ -38,8 +38,8 @@ MAX_GRANT_SECONDS=""
 # deployment setting, nothing ever wrote it to /etc/devbox/config, and
 # devbox-pool therefore fell through to nproc on every box: a key that looks
 # effective and is not, which is the defect this repository has now shipped
-# twice. MEASURED: every token held by two gates, a third job blocked, and the
-# box at a low load average with most of its RAM free.
+# twice. MEASURED: every token held by a few gates, the next job blocked, and
+# the box at a low load average with most of its RAM free.
 # Accepted in both spellings the four keys above are.
 TOTAL_TOKENS=""
 MAX_JOBS=""
@@ -78,7 +78,7 @@ VOLUME_GC_MIN_AGE_HOURS=""
 # safe was left to reclaim. 'docker builder prune -af' freed 0B, 'docker image
 # prune -f' freed 0B, journalctl --vacuum freed 0B because that journal is on
 # tmpfs rather than the root disk, and there were 0 dangling workspace volumes:
-# devbox-volume-gc had run that morning and correctly removed the one volume it
+# devbox-volume-gc had run that morning and correctly removed the volumes it
 # could. The disk was full of LIVE workspaces, which every
 # collector on the box is right to leave alone, because a slug is a one-way hash
 # of a laptop path and no host can judge it.
@@ -86,7 +86,7 @@ VOLUME_GC_MIN_AGE_HOURS=""
 # A workspace volume is a CACHE. devbox-runner's own comment says re-creating one
 # costs one sync, so evicting a live workspace loses nothing that cannot be
 # rebuilt. It is still not free: MEASURED, workspaces that had to re-sync after
-# a gc took about twice as long for their next gate, so every eviction buys disk
+# a gc took far longer for their next gate, so every eviction buys disk
 # by spending one developer's next gate.
 # The trigger is what keeps that spending a LAST RESORT, and the target is what
 # stops it the moment the box is safe again.
@@ -649,8 +649,8 @@ memory_budget_note() {
   # real one its reader.
   #
   # The pool admitted against the full cap until protocol 3. MEASURED: that rule
-  # refused a job with three quarters of a cap free beyond the reserve while the
-  # CPU ran at under a third, because most gates peak far below their cap. It admits by a
+  # refused a job with most of a cap free beyond the reserve while most of the
+  # CPU stood idle, because most gates peak far below their cap. It admits by a
   # fixed DEVBOX_MEMORY_HEADROOM now, so the figure above CAN be reached, and
   # swap and each workspace's memory.high are what make reaching it a slow gate
   # rather than a killed worker (docs/specs/2026-11-13-late-binding-queue-design.md
@@ -767,7 +767,7 @@ require_capacity() {
 # This is the key the whole round is about. devbox-pool reads DEVBOX_TOTAL_TOKENS
 # from /etc/devbox/config, and until this run nothing wrote that line, so the
 # assignment at the top of that file always fell through to nproc no matter what
-# a deployment set. MEASURED: every token held by two gates, a third job
+# a deployment set. MEASURED: every token held by a few gates, the next job
 # blocked, and the box nearly idle with most of its RAM free. The
 # reservation was the limit, not the machine.
 #
@@ -946,7 +946,7 @@ require_rescue_pct() {
 # trigger at all: df reports 100% only once the box is already dead, which in
 # the incident above was 0 bytes free and Postgres in a restart loop. Below 50
 # the collector spends a developer's next gate to reclaim a disk that is half
-# empty, and one eviction was MEASURED at about twice an ordinary gate.
+# empty, and one eviction was MEASURED at far longer than an ordinary gate.
 #
 # Checked here even when it was adopted from the host, for the reason
 # resolve_volume_gc_min_age_hours states: the value reaches a root shell on
@@ -1046,8 +1046,8 @@ resolve_rescue_keep_recent() {
 # trigger of 60 recorded beside devbox-runner's own target of 80 is a collector
 # that starts at 60% and evicts until it reaches 80%, which it already is: it
 # would take every live workspace whose lock is free, stopping only at the
-# keep-recent floor, and each of those evictions costs a developer a gate of
-# about twice the usual time. The pair is one decision, and the two
+# keep-recent floor, and each of those evictions costs a developer a gate
+# far slower than usual. The pair is one decision, and the two
 # defaults that make it safe live in devbox-runner, so this asks for both keys
 # rather than keeping a second copy of one of them here.
 require_rescue_window() {
@@ -1593,7 +1593,7 @@ fi
 # docker's next start, so docker restarts here, and every container on the
 # host with it; the devbox services come back by their restart policy. MEASURED
 # by hand on the refused host: its containers were running
-# again 15 s after the restart. The write is the network_keys one: one JSON
+# again seconds after the restart. The write is the network_keys one: one JSON
 # object or a refusal, every other key kept, indented, by rename.
 if [ "$time_ns_off" = 1 ]; then
   command -v jq >/dev/null 2>&1 || { apt-get update -qq; apt-get install -y -qq jq; }
@@ -2047,10 +2047,10 @@ if ! "${SSH[@]}" 'docker inspect devbox-postgres >/dev/null 2>&1'; then
   # They are here because the WAL is the ONE thing every worker of every gate
   # shares. Each commit waits on an fsync, so workers queue behind each other's
   # disk flush rather than behind each other's CPU, and adding cores buys
-  # nothing. MEASURED on a laptop, a database-heavy suite ran about four times
+  # nothing. MEASURED on a laptop, a database-heavy suite ran several times
   # faster with these off, at the same distribution mode and worker count.
   # MEASURED on a shared host, a batch of DDL transactions from one session ran
-  # about twice as fast with them off. It is why a host with more cores measured no faster than one
+  # much faster with them off. It is why a host with more cores measured no faster than one
   # with fewer.
   #
   # THE TRADE: a host that loses power can leave this cluster corrupt, and
@@ -2121,8 +2121,8 @@ else
   # max_connections to postgres:16-alpine's factory 100, which is the exact
   # number behind the connection-slot incident above, and turned fsync,
   # synchronous_commit and full_page_writes back ON. The connection cap was
-  # caught within the hour because gates failed on it. The other three were not:
-  # durability returning does not fail a gate, it makes it about four times slower
+  # caught soon because gates failed on it. The other three were not:
+  # durability returning does not fail a gate, it makes it several times slower
   # (measured above), and nothing reports that.
   #
   # This REPORTS and never acts, on the rule stated above: a provision must not
@@ -2879,8 +2879,8 @@ fi
 # ClientAliveInterval 15 and ClientAliveCountMax 4 end a gate connection whose
 # client stopped answering in 60 s, the values the client sends as
 # ServerAliveInterval and ServerAliveCountMax. MEASURED: most tickets in
-# one host's queue belonged to clients that had exited tens of minutes
-# earlier. A connection whose laptop slept, lost its network or lost power,
+# one host's queue belonged to clients that had exited long
+# before. A connection whose laptop slept, lost its network or lost power,
 # with no reset, stays open on the host for as long as the host's own
 # sshd_config lets it: a global 120 s times 3 is six minutes, and no check at
 # all leaves it to the kernel's TCP keepalive, which first fires after two
@@ -2995,9 +2995,9 @@ if [ "$LOCAL" != 1 ]; then
 #
 # A refused connection is tried again, every 2 seconds for up to 30. sshd
 # re-executes itself on SIGHUP and closes its port while it does, and on a busy
-# host the login came inside that second: MEASURED, a deploy failed twice in a
-# row with "Connection refused" while the journal showed sshd listening again a
-# second after the reload. Only a refusal is tried again: a refused key also
+# host the login came inside that second: MEASURED, a deploy failed with
+# "Connection refused" while the journal showed sshd listening again a
+# moment after the reload. Only a refusal is tried again: a refused key also
 # exits 255, and a second try of one would count against the fail2ban jail
 # infra/bootstrap.sh installs.
 proof_script="$(cat <<'REMOTE'

@@ -6,11 +6,11 @@
 # database beside its container, and the per-run ones are neither that database
 # nor a docker object, so no pass on this host ever looked at them.
 #
-# MEASURED: thousands of per-run databases built up in the shared cluster, a
-# few more each minute while gates ran. The cost is not disk, it is the
+# MEASURED: many per-run databases built up in the shared cluster, more
+# each minute while gates ran. The cost is not disk, it is the
 # catalog: a `pg_database_size` sum over them timed out at 180s, and every gate
 # pays that catalog on each of the databases it creates at startup. They came
-# back within hours of a hand sweep. That is why this is a schedule and not a
+# back soon after a hand sweep. That is why this is a schedule and not a
 # one-off.
 #
 # This unit ACTS, and the scheduled reconcile (devbox-reconcile.service until the

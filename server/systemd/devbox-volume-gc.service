@@ -42,8 +42,8 @@ ExecStart=/usr/local/bin/devbox-runner gc-volumes
 # to read past it, including on the day it means something.
 #
 # Half an hour, because the work is disk I/O and not arithmetic. Removing a
-# backlog of dozens of volumes took several minutes on the box this was measured
-# on, and Type=oneshot would otherwise inherit the default start timeout and kill
+# backlog of many volumes took minutes on a loaded disk, and
+# Type=oneshot would otherwise inherit the default start timeout and kill
 # a pass part way through. systemd never runs a second copy of a service still
 # running, so the ceiling also has to be well under the 24 hour period below.
 TimeoutStartSec=30min

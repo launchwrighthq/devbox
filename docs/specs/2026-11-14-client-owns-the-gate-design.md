@@ -102,7 +102,7 @@ nobody updates with the client:
 - **A grant thrown away, MEASURED 2026-11-14.** A one-file test run waited a long time, then the
   host released its grant because the sync and the full `npm ci` passed
   `DEVBOX_HOLD_PREP_SECONDS`. A second try on another target lost about as long the same way.
-  The third try, on the warm lane, passed in about a fifth of the first wait. The setup reinstalled every package of the lock file on
+  The third try, on the warm lane, passed in a small part of the first wait. The setup reinstalled every package of the lock file on
   every run, warm workspace or not. At that moment the deployed targets had nearly every token
   granted, and one target had all its tokens granted while most of its cores sat idle.
 

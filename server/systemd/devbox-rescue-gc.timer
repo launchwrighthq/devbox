@@ -14,14 +14,14 @@
 # Postgres dies first in any case: MEASURED, at 100% with 0 bytes free it entered
 # a restart loop and took every gate on the box with it, and no gate reported a
 # disk problem because each one failed on whatever write it happened to be
-# making. At 92% the same disk has about 40 GB of headroom, which is several
-# ticks of consumption, and a pass has room to free the 60 GB that reaching an
-# 80% target costs before anything on the box notices.
+# making. At 92% a disk still has the headroom of several ticks of
+# consumption, and a pass has room to free what reaching an 80% target costs
+# before anything on the box notices.
 #
 # Shorter is not the noise the reconcile timer guards against, because a pass
 # under the trigger says nothing. It is worse than that: it is a second eviction
 # decided before the first one's effect is visible. An eviction costs one
-# developer's next gate, MEASURED at about twice an ordinary gate, so the box
+# developer's next gate, MEASURED at far longer than an ordinary gate, so the box
 # deserves a window in which usage can
 # fall for some reason other than this unit. A finishing gate frees its build
 # tree. Five minutes is that window, and it is still twelve chances an hour.

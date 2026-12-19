@@ -6,13 +6,13 @@
 #
 #   G1  a finding only turned the unit red. It went red on most passes, with
 #       many findings per pass, and the one real
-#       finding, a grant held for hours by a hung gate at almost no CPU, sat in
+#       finding, a grant held long by a hung gate at almost no CPU, sat in
 #       that noise. Nobody was told.
-#   G2  it never ended a leaked transaction. MEASURED three times in one day: a backend idle in transaction held a lock, a gate waited on
+#   G2  it never ended a leaked transaction. MEASURED: a backend idle in transaction held a lock, a gate waited on
 #       it forever, and Postgres broke nothing, because a holder that waits on
 #       nothing is in no cycle.
-#   G3  no gate had a wall-clock limit. MEASURED: test processes spun for days
-#       at 100% of one core in an endless loop.
+#   G3  no gate had a wall-clock limit. MEASURED: test processes spun without
+#       end at 100% of one core in an endless loop.
 #   G4  a Docker, Postgres or disk fault failed every gate one at a time, and
 #       nothing marked the host unhealthy, so clients kept sending gates to it.
 #   G5  every rule acted up to 15 minutes after its limit.

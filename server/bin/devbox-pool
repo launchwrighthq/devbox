@@ -5,8 +5,8 @@
 # core, and more workers bought almost nothing. So the pool exists to stop a
 # SECOND large job from halving both, not to pack the machine.
 #
-# MEASURED on a larger host: two gates held all the tokens between them, a
-# third job was refused for want of tokens, and the load average was a fraction
+# MEASURED on a larger host: a few gates held all the tokens between them, the
+# next job was refused for want of tokens, and the load average was a fraction
 # of the core count with most memory free. The pool was full and the machine
 # was mostly idle.
 #
@@ -421,7 +421,7 @@ _pct() { printf '%d.%02d' "$(($1 / 100))" "$(($1 % 100))"; }
 # ── CPU: the idle share of all cores ─────────────────────────────────────────
 #
 # CPU is judged by idle cores, never by CPU pressure. MEASURED over samples
-# every 30 s: about one in seven samples at or above 20 % CPU `some` pressure
+# every 30 s: many samples at or above 20 % CPU `some` pressure
 # had fewer than half the cores busy, each one a host running a single gate.
 # The kernel weighs each CPU's stall time by that CPU's non-idle time, so a
 # fork-heavy gate on a few cores reads as pressure on the whole host, and a CPU
@@ -623,7 +623,7 @@ _cpu_idle_if_needed() {
 # The busy wait (docs/pool.md section 3.2). MEASURED: a run waits in the queue
 # of every eligible target and takes the first grant, and gates landed on a
 # crowded host that granted first at a short idle moment, while another host
-# had most of its cores free. Those gates ran two to three times slower than
+# had most of its cores free. Those gates ran far slower than
 # they would have there. So with a job running, the head also waits
 # DEVBOX_ADMIT_BUSY_DELAY times the share of its want this host cannot give
 # now: a host with the whole want free waits 0 s and grants first, a host with
@@ -728,9 +728,9 @@ _worker_hint() {
 # DEVBOX_MAX_JOBS is a WORST CASE. It is the box's RAM divided by the
 # per-workspace cap: for example, a 10g cap on a 32G host gives 3. That
 # arithmetic assumes every running gate has grown to its cap, and they do not.
-# MEASURED on a shared host: three gates held under half their cap each, the
-# pool read 3/3 and refused a fourth, a third of the tokens sat unusable, jobs
-# queued behind it, and the CPU was mostly idle with almost no iowait.
+# MEASURED on a shared host: the gates held under half their cap each, the
+# pool read its job limit as full and refused the next, tokens sat unusable,
+# jobs queued behind it, and the CPU was mostly idle with almost no iowait.
 #
 # So the count stays as a CEILING and the real question is asked of the machine:
 # is there a fixed headroom free beyond a reserve? The host reads one number,
@@ -747,17 +747,17 @@ _worker_hint() {
 #
 # The rule used to charge every new job the full per-workspace cap, and every
 # job younger than DEVBOX_MEMORY_RAMP_SECONDS a DEVBOX_MEMORY_RAMP_ESTIMATE on
-# top. MEASURED with that rule: one host refused a job with three quarters of a
-# cap free beyond the reserve and the ramp while its CPU ran at under a third,
-# and admitted two thirds of its job limit. Across every host the median
-# lifetime peak of a workspace was between a sixth and three quarters of the
+# top. MEASURED with that rule: a host refused a job with most of a
+# cap free beyond the reserve and the ramp while most of its CPU stood idle,
+# and admitted fewer jobs than its job limit. Across every host the median
+# lifetime peak of a workspace was well under the
 # cap.
 #
 # The ramp guarded a real incident, and that incident stays recorded here. A
 # host with no swap ran out of RAM: every gate on it had been admitted against
 # the same free memory minutes apart, their workers then grew at once, and the
 # kernel killed test workers in several workspaces and the shared RabbitMQ. One
-# gate that lost its workers then hung for hours. The guard against that burst
+# gate that lost its workers then hung. The guard against that burst
 # is no longer an estimate in this rule. server/install.sh gives every host
 # DEVBOX_SWAP_SIZE of swap, and devbox-runner gives every workspace a
 # memory.high below its memory.max, so the same burst now pages and slows the
@@ -877,9 +877,9 @@ fi
 # ── a grant is a CPU limit ───────────────────────────────────────────────────
 #
 # MEASURED: every workspace container on one host read `max` in its cpu.max. A
-# token count only set DEVBOX_TOKENS and PYTEST_WORKERS, so a gate used up to
-# nearly twice its granted tokens in cores, and a host with a full pool ran at a
-# load average of about twice its core count. A gate's duration then depended on
+# token count only set DEVBOX_TOKENS and PYTEST_WORKERS, so a gate used far
+# more than its granted tokens in cores, and a host with a full pool ran at a
+# load average well above its core count. A gate's duration then depended on
 # its neighbours as much as on its grant, and the queue estimate is built on
 # those durations.
 #
@@ -1512,8 +1512,8 @@ _status_grants() {
       age="$((now - granted_at))s"
       # The cap reconcile and the watchdog judge by, devbox_grant_cap: the
       # host cap, or the grant's own longer DEVBOX_GATE_MAX_SECONDS from its
-      # go. MEASURED with the host cap alone: this line read STALE twice for a
-      # gate well inside the longer limit its project set, and the gate finished.
+      # go. MEASURED with the host cap alone: this line read STALE for a gate
+      # well inside the longer limit its project set, and the gate finished.
       devbox_grant_cap "$DIR/meta/$pid" "$granted_at" "$MAX_GRANT"
       if [ "$((now - granted_at))" -ge "$GRANT_CAP" ]; then
         if [ "$GRANT_CAP_OWN" = 1 ]; then
@@ -1545,7 +1545,7 @@ _status_grants() {
 # What the machine is doing, printed beside what the pool has promised.
 #
 # held/total is a RESERVATION and reads the same whatever the box is doing.
-# MEASURED: two gates reserved every token, a third job was refused, and the
+# MEASURED: a few gates reserved every token, the next job was refused, and the
 # load average was a fraction of the core count. The count said full and the
 # machine was mostly idle, and nothing in this output said which of those
 # two numbers was measured. This line does, so nobody reads a reservation as a
@@ -2177,7 +2177,7 @@ _simulate_queue() {
   #
   # So a STUCK grant is modelled as ending now, and a pool whose tokens are
   # all held by hung gates answers `now`. That is this file's own recorded
-  # incident, three times in one day: a leaked test transaction blocked a
+  # incident, again and again: a leaked test transaction blocked a
   # gate forever while `kill -0` kept answering alive. Nothing here can tell
   # that from a gate about to finish, and the error lands in the SAFE
   # direction, which is why it is left: `now` keeps the run remote, the
@@ -2292,8 +2292,8 @@ _simulate_queue() {
   # The hold: under pressure, with a job running, a host whose real rule
   # refuses the head NOW on the job limit, the memory rule, the idle share or
   # a pressure limit grants nothing until a running job ends. MEASURED: the
-  # status view showed "starts now" for a run that had already queued for over
-  # eight minutes, on a host with none of its cores free. The model knew the
+  # status view showed "starts now" for a run that had already queued for
+  # minutes, on a host with none of its cores free. The model knew the
   # job limit and none of the readings, so it granted the head at once, and
   # the probe's estimate of a few seconds kept a client inside the affinity
   # grace of that host while another host stood idle. How long a reading stays
@@ -2518,7 +2518,7 @@ _ticket_lost() {
 }
 
 # MEASURED: most tickets in one host's queue belonged to clients that
-# had exited tens of minutes earlier. The watch of the sshd session process
+# had exited long before. The watch of the sshd session process
 # (cmd_run) ends a ticket only when gate-root named that process and it exits.
 # Each run has a connection of its own, and the path left is a join's ssh that
 # outlived a devbox verify that SIGKILL ended: it still answers keepalives, so
@@ -2706,10 +2706,10 @@ cmd_acquire() {
   # and spins forever. A gate that hangs silently is worse than one that dies.
   #
   # And a fourth, TICKET_LOST_STATUS, for a ticket that is gone and cannot be
-  # written again. MEASURED on a live host: status showed a quarter of the
-  # tokens free, a job slot free and an empty queue, while laptop runs showed
-  # "queued" there for over an hour, and a gate whose min fit the free tokens
-  # waited 60 minutes and was never granted. Only the head ticket's holder may
+  # written again. MEASURED on a live host: status showed free
+  # tokens, a job slot free and an empty queue, while laptop runs showed
+  # "queued" there for a long time, and a gate whose min fit the free tokens
+  # waited and was never granted. Only the head ticket's holder may
   # take tokens, so a waiter whose ticket is gone was never the head: every
   # pass read "not yet" until DEVBOX_POOL_DEADLINE. Each pass now puts a
   # missing ticket back under its original name, so its sequence, and with it
@@ -2995,9 +2995,9 @@ cmd_release() {
 # MEASURED: a client gave up on a gate (a caller's timeout), `devbox-pool run`
 # exited and released its grant, and the `docker exec` client died with it.
 # Docker does NOT stop what an exec started, so the gate's bash got
-# containerd-shim as its parent and kept running: a hung parallel pytest ran for
-# hours holding most of the free memory with no grant. _memory_admits reads the
-# real MemAvailable, so it admitted 0 jobs and agents queued for hours behind
+# containerd-shim as its parent and kept running: a hung parallel pytest ran on
+# holding most of the free memory with no grant. _memory_admits reads the
+# real MemAvailable, so it admitted 0 jobs and agents queued behind
 # work the pool no longer counted. `devbox-runner reconcile` records the same
 # docker behaviour for its orphans; this is the same work stopped at the moment
 # its run ends, instead of hours later.
@@ -3162,7 +3162,7 @@ _watch_parent() {
 #
 # `devbox-runner watchdog` stops a gate that runs past its
 # DEVBOX_GATE_MAX_SECONDS, or whose workspace does no work for
-# DEVBOX_GATE_STALL_SECONDS. MEASURED: test processes spun for days at 100% of
+# DEVBOX_GATE_STALL_SECONDS. MEASURED: test processes spun without end at 100% of
 # one core, and no rule bounded a gate's wall clock. The watchdog does not signal the gate's processes itself. It calls
 # `stop`, which writes the reason to stopped/<pid>.<starttime>, this run's own
 # DEVBOX_POOL_RUN_ID, and sends TERM to this program. The stop is then the marker
@@ -3291,8 +3291,8 @@ cmd_stop() {
 
 # ── a held grant ─────────────────────────────────────────────────────────────
 #
-# MEASURED: tickets waited up to tens of minutes in the queue of a full target
-# while a second target ran at about a third of its CPU and a third was nearly
+# MEASURED: tickets waited a long time in the queue of a full target
+# while another target had most of its CPU idle and one more was nearly
 # empty. The client had chosen the target before it queued, and paid for the
 # workspace, the sync and the setup there first, so nothing could move the run.
 # A client now queues on every eligible target at once and takes the first
@@ -3576,9 +3576,9 @@ cmd_run() {
   # the SAME last line for their whole run, and nobody could tell them apart.
   #
   # MEASURED: a session read a running gate as a blocked queue. It
-  # reported the pool as the thing holding it up while `status` showed a third
-  # of the tokens held and two job slots free, and moved the work to a laptop
-  # already loaded at twice its core count. That is the fallback this pool exists
+  # reported the pool as the thing holding it up while `status` showed few
+  # of the tokens held and job slots free, and moved the work to a laptop
+  # already loaded far past its core count. That is the fallback this pool exists
   # to make unnecessary, and it was reached through a line that never came.
   #
   # A duration is recorded ONLY when the wrapped command below ran to a normal
@@ -3632,9 +3632,9 @@ cmd_run() {
     # tell them apart.
     #
     # MEASURED: a session read a running gate as a blocked queue. It
-    # reported the pool as the thing holding it up while `status` showed a
-    # third of the tokens held and two job slots free, and moved the work to a
-    # laptop already loaded at twice its core count. That is the fallback this
+    # reported the pool as the thing holding it up while `status` showed
+    # few of the tokens held and job slots free, and moved the work to a
+    # laptop already loaded far past its core count. That is the fallback this
     # pool exists to make unnecessary, and it was reached through a line that
     # never came.
     #

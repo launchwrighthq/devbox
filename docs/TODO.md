@@ -131,7 +131,7 @@ transaction open, and everything waiting on it. That is a diagnosis and not a re
 another repository, and nothing in devbox can reach it. A project whose fixtures leak keeps
 hitting this, and reconcile keeps naming it.
 
-**Evidence it is real.** Measured three times in one day: twice on a shared host and once on
+**Evidence it is real.** Measured again and again, on a shared host and on
 a laptop. A fixture opens a transaction and never ends it. The backend holds the
 locks it took and waits for a command that never arrives. A later `TRUNCATE` in the same suite
 waits on one of those locks, and Postgres cannot break the wait. The deadlock detector looks
@@ -276,10 +276,10 @@ the same argument applies here.
 which its test stage stops getting faster. A curve measured on one host is often carried to a
 host with more cores, and nobody runs it again there. The ask is then inherited, not measured.
 
-**Evidence it is real.** Two gates have reserved every token of a host while its load average
-sat near a quarter of its core count, and a third job waited on the token count alone. Memory
-was not the limit: a third workspace at its full cap fitted in what was free. The reservation
-ran about four times the use (`docs/pool.md` section 1.1).
+**Evidence it is real.** A few gates have reserved every token of a host while its load average
+sat far below its core count, and the next job waited on the token count alone. Memory
+was not the limit: one more workspace at its full cap fitted in what was free. The reservation
+ran several times the use (`docs/pool.md` section 1.1).
 
 The critical path is the second reason an ask buys less than it reserves. A gate often has a
 single-threaded stage, such as a typecheck, that takes a third of its wall time. Tokens beyond

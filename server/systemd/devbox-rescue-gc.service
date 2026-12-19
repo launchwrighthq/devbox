@@ -7,7 +7,7 @@
 # image prune -f` freed 0B, `journalctl --vacuum` freed 0B because the journal
 # is on tmpfs and not on the root disk, and there were 0 dangling workspace
 # volumes. devbox-volume-gc.timer had run that morning and had correctly removed the
-# one volume it was allowed to remove. The mass was LIVE workspaces.
+# volumes it was allowed to remove. The mass was LIVE workspaces.
 # devbox-volume-gc.service says in its own comment why it may not touch those: a
 # slug is a one-way hash of a laptop path, so this host cannot tell whose
 # checkout a volume holds, nor whether anybody still wants it.
@@ -20,8 +20,8 @@
 # NOT true of devbox-pgdata, which is a database that no laptop can rebuild.
 #
 # The cost, stated honestly, because eviction is not free. MEASURED: workspaces
-# that had to re-sync after a collection took about twice as long for their next
-# gate as for an ordinary one. Every eviction
+# that had to re-sync after a collection took far longer for their next
+# gate than for an ordinary one. Every eviction
 # buys disk by spending one developer's next gate. That is why this verb stops
 # the instant usage reaches DEVBOX_RESCUE_TARGET_PCT and is not a routine
 # cleaner. A pass that freed one gigabyte more than it needed spent somebody's

@@ -2,7 +2,7 @@
 
 Date: 2026-11-16
 Status: in-progress: D2 to D6 and D8 to D11 released in 4.2.0; the deploy of D1 to D6 and the proofs R5 to R7 are open
-Subject: four fixes for gates that ran three to four times slower than their hosts allow,
+Subject: four fixes for gates that ran several times slower than their hosts allow,
 queue entries that outlived their clients, and learned maps that worktrees reset for each other
 
 ## 1. Why
@@ -13,11 +13,11 @@ cores. `devbox status` and `devbox doctor` from a consumer measured this:
 
 | Measure | Value |
 |---|---|
-| 15-minute load average of the small hosts | between 2.5 and 4 times their core count |
+| 15-minute load average of the small hosts | several times their core count |
 | CPU idle of the large host at the same moment | more than half, with free memory and an empty queue |
-| Wall clock of the gates running on the small hosts | 45 to 75 minutes each |
-| The same project's last full gate alone on the large host | about a third of that wall clock |
-| Cores used by one gate | more than 4 times its grant, every core of its host |
+| Wall clock of the gates running on the small hosts | far longer than the same gate alone |
+| The same project's last full gate alone on the large host | a small part of that wall clock |
+| Cores used by one gate | several times its grant, every core of its host |
 | Gates of one project that finished in the hours before the measure | none |
 | Queued entries on one small host whose client had exited | most of its queue, half an hour and more after the exit |
 | Client versions pinned by that project's live worktrees | several |
@@ -46,7 +46,7 @@ printed nothing while it waited, so its caller read the wait as a hang.
 3. **The first grant wins, from any host.** A run waits in the queue of every eligible target
    and takes the first grant (`docs/specs/2026-11-13-late-binding-queue-design.md`, D1). A full
    host grants at a short idle moment, and the run stays there for the whole gate, while a host
-   with free cores would run it two to three times as fast. The rule is right only when every
+   with free cores would run it far faster. The rule is right only when every
    grant is a good one, and cause 1 makes some grants bad.
 4. **A queued entry outlives its client.** While a run queues, `devbox-pool` watches the sshd
    session process that gate-root names in `DEVBOX_POOL_WATCH_PID`, and it ends the entry when
@@ -299,8 +299,8 @@ No new refusal, so no new exit code. D2's exit 0 is the code an `abort` already 
 ## 9. Risks
 
 - **Every host busy costs up to one wait.** When no host has room, every gate starts up to
-  `DEVBOX_ADMIT_BUSY_DELAY` later than today. With 60 seconds, that is small beside gates of
-  45 to 75 minutes.
+  `DEVBOX_ADMIT_BUSY_DELAY` later than today. With 60 seconds, that is small beside the gates
+  of section 1.
 - **Two hosts with the whole want free tie at 0 seconds.** The first grant then wins as today.
   Both hosts have room for the run's want, so neither grant is a bad one.
 - **The idle share is a 10-second reading.** A gate in its setup reads light, so a host can
@@ -313,7 +313,7 @@ No new refusal, so no new exit code. D2's exit 0 is the code an `abort` already 
 - **P1. Why queued entries outlived their clients.** Measured read-only on every target on
   2026-11-16. On every host, the gate account's effective sshd settings carry
   a keepalive of several minutes from the host's global sshd config, and
-  the journal shows sshd closing the sessions of a laptop that left the network 6 to 12 minutes
+  the journal shows sshd closing the sessions of a laptop that left the network minutes
   later. Each queued run holds its own connection with one channel. So neither a silent
   connection nor a shared one holds an entry for half an hour. The path consistent with this
   is a laptop-side ssh process of the run that outlived its client and kept answering. No dead

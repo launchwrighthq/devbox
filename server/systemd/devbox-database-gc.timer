@@ -2,8 +2,8 @@
 #
 # Every six hours, which is four times what devbox-volume-gc.timer does, and the
 # difference is the accumulation rate rather than a preference. MEASURED:
-# databases appeared a few each minute while gates ran, and came back within
-# hours of a hand sweep, where volume orphans build up over days.
+# databases appeared every minute while gates ran, and came back soon after
+# a hand sweep, where volume orphans build up over days.
 #
 # There is no age floor to wait out either, and that is the other half. A volume
 # is briefly orphaned while its container starts, so that collector holds a 48

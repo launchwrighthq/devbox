@@ -65,28 +65,28 @@ MAX_GRANT_SECONDS="${DEVBOX_MAX_GRANT_SECONDS:-3600}"
 MAX_IDLE_TX_SECONDS="${DEVBOX_MAX_IDLE_TX_SECONDS:-300}"
 # How reconcile --reclaim-idle tells a HUNG gate from a slow one: the CPU its
 # workspace container burned over a short sample. MEASURED: a parallel pytest
-# run lost two workers to the global OOM, and xdist then waited for them for
-# hours. Its container sat under one percent of one core, holding all its
-# tokens, while working gates on the same box used ten cores or more. Five
-# percent of one core is an order of magnitude above that stall and two below
+# run lost workers to the global OOM, and xdist then waited for them without
+# end. Its container sat under one percent of one core, holding all its
+# tokens, while working gates on the same box used many cores. Five
+# percent of one core is an order of magnitude above that stall and far below
 # any real gate.
 IDLE_SAMPLE_SECONDS="${DEVBOX_IDLE_SAMPLE_SECONDS:-10}"
 IDLE_CPU_PCT="${DEVBOX_IDLE_CPU_PCT:-5}"
 # How old orphaned work must be before reconcile --kill-orphans stops it, and how
-# long it gets between TERM and KILL. MEASURED: a parallel pytest ran for most
-# of a day in a workspace with no grant, at 0% CPU and holding gigabytes. Its
+# long it gets between TERM and KILL. MEASURED: a parallel pytest ran for a
+# long time in a workspace with no grant, at 0% CPU and holding gigabytes. Its
 # `devbox-pool run` and its `docker exec` were already gone, and a dying
 # `docker exec` client does not stop what it started inside the container, so
 # nothing on either machine owned it. A real gate costs minutes, so twelve
 # hours is far past any gate and still well before a hung one does a day of harm.
 ORPHAN_KILL_SECONDS="${DEVBOX_ORPHAN_KILL_SECONDS:-43200}"
 # An orphaned GATE gets half an hour, not twelve. MEASURED: a parallel pytest
-# gate ran for hours in a workspace whose grant was gone, its docker exec client
+# gate ran on in a workspace whose grant was gone, its docker exec client
 # gone too, nearly all its processes in futex_wait, at a fraction of a core and
 # holding most of the free memory. devbox-pool admits a job by real
-# MemAvailable, so that memory admitted no job at all, and agents queued for
-# hours while most of the pool's tokens were free. The twelve-hour rule would
-# have let it run for hours more.
+# MemAvailable, so that memory admitted no job at all, and agents queued
+# while most of the pool's tokens were free. The twelve-hour rule would
+# have let it run far longer.
 # A gate is the one orphan check 3 can name for certain, by the fixed argv
 # devbox-verify starts it with, and a gate with no grant is either one whose
 # holder died, so nobody reads its result, or one --reclaim-idle judged hung.
@@ -168,14 +168,14 @@ WATCHDOG_CALL_SECONDS=20
 WATCHDOG_RECONCILE_SECONDS="${DEVBOX_WATCHDOG_RECONCILE_SECONDS:-300}"
 # How long a gate's backend may wait on a lock, and how long the backend that
 # holds the lock may sit idle in a transaction, before the holder is ended. The
-# narrow form of reconcile --reclaim-db: MEASURED three times in one
-# day, a leaked test transaction blocked a gate for good.
+# narrow form of reconcile --reclaim-db: MEASURED again and again, a
+# leaked test transaction blocked a gate for good.
 # Under the 15-minute timer the first rule to reach such a gate was the grant
 # cap, then the orphan rule, about 1h45m in the worst case.
 LOCK_WAIT_KILL_SECONDS="${DEVBOX_LOCK_WAIT_KILL_SECONDS:-300}"
 # How long a gate's workspace may use under DEVBOX_IDLE_CPU_PCT of one core
-# before the gate is stopped. MEASURED: a parallel pytest gate lost two
-# workers to the OOM killer, and xdist waited for them for hours at under one
+# before the gate is stopped. MEASURED: a parallel pytest gate lost
+# workers to the OOM killer, and xdist waited for them without end at under one
 # percent of a core. Twenty minutes is far past any real pause in a gate.
 GATE_STALL_SECONDS="${DEVBOX_GATE_STALL_SECONDS:-1200}"
 # The MemAvailable under which this host reads as degraded. The pool admits the
@@ -192,10 +192,10 @@ HEALTH_SWAP_MAX_PCT="${DEVBOX_HEALTH_SWAP_MAX_PCT:-50}"
 # degraded. It sits ABOVE DEVBOX_RESCUE_TRIGGER_PCT, and the watchdog's startup
 # below holds it there. MEASURED: the host was degraded AT the rescue trigger,
 # so every disk that crossed the trigger refused every gate until gc-rescue
-# had freed it. Two hosts crossed the trigger in the same minute, their passes
-# took both disks back under it within 4 minutes, and every gate started in
+# had freed it. Hosts crossed the trigger in the same minute, their passes
+# took the disks back under it minutes later, and every gate started in
 # that window found no healthy host and exited 8. The timer's 5 minutes and
-# a pass of up to 4 made that window up to about 9 minutes per crossing,
+# the length of a pass set how long that window stayed open at each crossing,
 # while the collector was already fixing the disk.
 HEALTH_DISK_MAX_PCT="${DEVBOX_HEALTH_DISK_MAX_PCT:-95}"
 # The alert channel. infra/deploy writes the URL here at mode 0600. The URL is a
@@ -479,19 +479,19 @@ WORKSPACE_FORWARDS="5435:devbox-postgres:5432 5672:devbox-rabbitmq:5672 15672:de
 
 # MEASURED with 1000 `select 1` round trips on one connection, in idle
 # workspaces: through the socat forwarder on 127.0.0.1:5435 a round trip cost
-# about 1.6 times the direct path on a host with dedicated cores, and about 2
-# times on three hosts with shared virtual CPUs, where every process wakeup is
+# clearly more than the direct path on a host with dedicated cores, and more
+# again on hosts with shared virtual CPUs, where every process wakeup is
 # slow. Inside the Postgres container, with no network at all, the same loop
-# was 4 to 9 times faster than on those hosts, so the rest of the gap is the
+# was several times faster than on those hosts, so the rest of the gap is the
 # hosts. Each round trip through socat wakes socat twice, once per direction.
 #
 # So the workspace's own kernel forwards the port. One nftables table in the
 # WORKSPACE's network namespace rewrites a connect to 127.0.0.1:<port> to the
 # service container's address, and a masquerade gives the reply a way back.
-# No process sits in the path. MEASURED on one host, 1000 fresh connections
-# that each sent a Postgres SSLRequest and read its answer: about 2.5 s
-# through the forward, 2.4 s direct to the container's address, and 4.8 s
-# through socat, which forks a child for every connection.
+# No process sits in the path. MEASURED with 1000 fresh connections
+# that each sent a Postgres SSLRequest and read its answer: the forward took
+# about as long as a connect direct to the container's address, and socat,
+# which forks a child for every connection, took far longer.
 #
 # socat keeps running beside it as the fallback. Every miss below puts the
 # workspace back on socat and prints one warning, and the workspace then
@@ -670,8 +670,8 @@ workspace_kernel_forward() {
 
 # ── the workspace Redis, kept out of swap ────────────────────────────────────
 #
-# MEASURED: one GET of a test took 600 ms inside the server, by Redis's own
-# SLOWLOG, and the client's 500 ms command timeout failed the test. On busy
+# MEASURED: one GET of a test took longer inside the server, by Redis's own
+# SLOWLOG, than the client's command timeout, which failed the test. On busy
 # hosts every workspace redis-server held part of its memory in swap and had
 # taken many major page faults, each a read back from swap, since it started,
 # and a read from swap waits behind every write queued on that device. A
@@ -844,7 +844,7 @@ cmd_ensure_workspace() {
 # 65534 (nobody) while / and /usr/bin/sudo still showed 0. sudo then refused to
 # run at all ("sudo: /etc/sudo.conf is owned by uid 65534, should be 0"), so
 # every `cgroup=nested` step, which needs `sudo -n`, failed in 0 seconds, on
-# each of several hosts, for between half and nearly all of the workspaces that
+# each host, for many of the workspaces that
 # survived the boot. Workspaces created after the boot were sound, and removing
 # a broken container so the next run created it over the same home volume
 # fixed every one. A stopped container fails the same way: every `docker exec`
@@ -1984,7 +1984,7 @@ cmd_gc() {
       done < <(psql_admin -tA -0 -c "${made_cte}select r.rolname from made join pg_roles r on r.oid = made.oid where r.rolname <> '$ident' order by 1")
       # A test template database refuses DROP DATABASE ("cannot drop a template
       # database"), then its role refuses DROP ROLE. MEASURED 2026-11-16: a gc
-      # on two hosts left the role of each gone workspace behind, with several
+      # left the role of each gone workspace behind, with several
       # _tpl databases a test framework had marked IS_TEMPLATE. The flag is
       # cleared first, in its own statement, because DROP DATABASE cannot run
       # in the transaction one psql -c of two statements is. A failed ALTER is
@@ -2052,9 +2052,9 @@ cmd_gc() {
 # project's suite makes more beneath it, one per test worker. Nothing ever
 # removed those. `gc` drops a workspace's own database beside its container, and
 # the per-run ones are neither that database nor a docker object, so no pass on
-# this host looked at them. MEASURED: thousands of per-run databases built up
-# in the shared cluster, a few more each minute while gates ran. They came back
-# within hours of a hand sweep, which is what makes this a schedule rather than
+# this host looked at them. MEASURED: many per-run databases built up
+# in the shared cluster, more each minute while gates ran. They came back
+# soon after a hand sweep, which is what makes this a schedule rather than
 # a one-off.
 #
 # It NAMES NO PROJECT, and that is what the rule is built around. The runner
@@ -2073,7 +2073,7 @@ cmd_gc() {
 # And DROP DATABASE without WITH FORCE, ever. A database that still holds a
 # connection refuses to drop, so the residual race between reading the grants and
 # issuing the drop cannot take a database out from under a session. MEASURED over
-# thousands of hand drops on a live cluster: none refused, so the guard costs
+# many hand drops on a live cluster: none refused, so the guard costs
 # nothing on a quiet box and is the whole safety net on a busy one.
 cmd_gc_databases() {
   local dry_run=0
@@ -2190,7 +2190,7 @@ broker_ctl() { timeout 60 docker exec devbox-rabbitmq rabbitmqctl -s "$@"; }
 
 # Every vhost a test run left on the broker that nothing has used for a while.
 #
-# MEASURED: the broker held dozens of vhosts named <prefix>-<hex>, and
+# MEASURED: the broker held many vhosts named <prefix>-<hex>, and
 # nothing on either machine removed one. They are made by a project's own
 # tests, so a name maps to no workspace and no slug: the only
 # fact this host can judge is whether a vhost is in use. So a vhost is removed
@@ -2293,12 +2293,12 @@ cmd_gc_vhosts() {
 # Declaring is the test, and not `check_running`. MEASURED: after the global OOM
 # killed the broker, docker restarted it, and every health command it has
 # reported a running node. Its quorum-queue system had not recovered, so every
-# quorum queue.declare failed with cluster_not_formed for over an hour. Gates
+# quorum queue.declare failed with cluster_not_formed for a long time. Gates
 # failed on it before a person noticed. A restart fixed it.
 #
 # The queue carries the dead-letter arguments a real gate's queue does, and the
-# supervisor behind them is asked for by name. MEASURED: tests deleted dozens of
-# vhosts in one minute, the rabbit_fifo_dlx_worker processes of their queues
+# supervisor behind them is asked for by name. MEASURED: tests deleted many
+# vhosts at once, the rabbit_fifo_dlx_worker processes of their queues
 # crashed with {badmatch,{error,not_found}} in the same second, and their
 # supervisor rabbit_fifo_dlx_sup gave up and stayed down. From then every
 # declare of a quorum queue with x-dead-letter-strategy at-least-once failed
@@ -2592,7 +2592,7 @@ rescue_human_kb() {
 # When a workspace was last used, in epoch seconds, or a refusal. This is the
 # key the eviction below sorts on, so it decides whose workspace goes first.
 #
-# The volume ROOT mtime is useless for it. MEASURED: it read a date weeks old
+# The volume ROOT mtime is useless for it. MEASURED: it read a date long past
 # on workspaces that had run gates that same morning, because the
 # root of that volume is the home directory and the sync only ever CREATES the
 # project directory inside it once. atime is no better: this filesystem is
@@ -2661,7 +2661,7 @@ rescue_last_use() {
 # freed 0B, `docker image prune -f` freed 0B, `journalctl --vacuum` freed 0B
 # because the journal is on a tmpfs and not on the root disk, and there were 0
 # dangling workspace volumes. The devbox-volume-gc timer had run that morning
-# and had correctly removed the 1 volume there was to remove. The mass was
+# and had correctly removed the volumes there were to remove. The mass was
 # LIVE workspaces, which no collector on this box may judge, because a slug is a
 # one-way hash of a laptop path and this host cannot invert it.
 #
@@ -2677,8 +2677,8 @@ rescue_last_use() {
 # the bug that function's comment records.
 #
 # Eviction is NOT free, and this is the place to say so. MEASURED: workspaces
-# that had to re-sync after a collection took about twice as long for their
-# next gate as for an ordinary one. Every eviction buys disk by
+# that had to re-sync after a collection took far longer for their
+# next gate than for an ordinary one. Every eviction buys disk by
 # spending one developer's next gate. That is why this is a last resort with a
 # target it stops at rather than a routine cleaner: it does nothing at all below
 # DEVBOX_RESCUE_TRIGGER_PCT, and it stops on the first removal that brings usage
@@ -2714,8 +2714,8 @@ cmd_gc_rescue() {
   local keep_recent="${DEVBOX_RESCUE_KEEP_RECENT:-10}"
   # How long one pass may keep evicting before it stops and leaves the rest to
   # the next tick. MEASURED: passes were killed by the unit's 10-minute
-  # TimeoutStartSec, many times in one day. One eviction took from seconds to
-  # minutes on a loaded disk, so a pass that needs a dozen of them does not fit.
+  # TimeoutStartSec, again and again. One eviction took from seconds to
+  # minutes on a loaded disk, so a pass that needs many of them does not fit.
   # A pass killed that way left usage between the target and the trigger with no
   # summary line, and the next pass read that as under the trigger and stopped.
   # The budget ends the pass cleanly instead, with a line, and the marker below
@@ -2740,7 +2740,7 @@ cmd_gc_rescue() {
   #   DEVBOX_RESCUE_KEEP_RECENT=010 reached the `evictable` arithmetic below as
   #   octal 8, and the pass printed "protecting the 7 most recently used
   #   (DEVBOX_RESCUE_KEEP_RECENT=8)". That is two more workspaces evicted than
-  #   the operator wrote down, at the doubled gate each eviction costs.
+  #   the operator wrote down, at the slower gate each eviction costs.
   #
   #   DEVBOX_RESCUE_KEEP_RECENT=08 is not even octal. The same line ended the
   #   pass with `08: value too great for base (error token is "08")` after
@@ -3521,7 +3521,7 @@ cmd_oom_count() {
 
 # ── reconcile ────────────────────────────────────────────────────────────────
 #
-# The incident this verb closes, three times in one day. A test
+# The incident this verb closes, again and again. A test
 # fixture in one project's branch leaks a transaction. The backend sits "idle in
 # transaction" holding a lock, a later TRUNCATE waits on that lock, and Postgres
 # cannot break the wait, because the holder is not itself waiting on anything:
@@ -3562,7 +3562,7 @@ RECONCILE_RECLAIM_DB=0
 # devbox-reconcile.service failed again and again, and its finding count had
 # grown from one to many per pass, almost all of them lock files for
 # workspaces long gone and orphans that were Redis and RabbitMQ forwarders.
-# The one finding that mattered, a grant held for hours by a hung gate, was
+# The one finding that mattered, a grant held long by a hung gate, was
 # printed every quarter hour inside that noise, and nobody read it.
 #
 #   --reclaim-files  removes the stale files check 4 finds, by check 4's rules
@@ -4034,7 +4034,7 @@ workspace_cpu_usec() {
 # oversubscribes the box, and a gate that burns no CPU cannot oversubscribe
 # anything: its cores are already free, and the pool is the only thing that does
 # not know it. The case this closes is MEASURED above IDLE_SAMPLE_SECONDS: a
-# gate's tokens held for hours by a container at under one percent of a core.
+# gate's tokens held long by a container at under one percent of a core.
 #
 # The gate itself is left running, and that is the same decision check 3 makes.
 # Its process is the only thing that knows what it was waiting for. The stuck
@@ -4042,7 +4042,7 @@ workspace_cpu_usec() {
 # accounted set, so check 3 names the hung work that is still inside it.
 #
 # A stuck grant whose CLIENT is gone goes back too, whatever its CPU. MEASURED:
-# several grants sat for hours to days, each a pytest spinning in an endless
+# grants sat for a long time, each a pytest spinning in an endless
 # loop at 100% of one core. Every pass sampled them,
 # called them "slow and still working" and kept them, because a busy loop is
 # exactly what the CPU test reads as work. Their holders' parent was pid 1. A
@@ -4183,7 +4183,7 @@ reconcile_orphans() {
         "socat TCP-LISTEN:5435"*) continue ;;
         # The helpers ensure_workspace_under_lock starts for the redis and
         # rabbitmq features. MEASURED: these three were the whole of every
-        # orphan finding on the box, dozens of workspaces each reported with
+        # orphan finding on the box, many workspaces each reported with
         # "3 process(es) running" and no gate in any of them.
         "redis-server 127.0.0.1:6379"*) continue ;;
         "socat TCP-LISTEN:5672"*) continue ;;
@@ -4862,7 +4862,7 @@ cmd_reconcile() {
 # finding only turned a unit red (docs/operating.md, "Reconciling a devbox": red on most
 # passes, and nobody was told), a leaked
 # transaction was never ended, a gate in a busy loop had no wall-clock limit
-# (test processes spun for days), a host-wide fault failed every gate one at a
+# (test processes spun without end), a host-wide fault failed every gate one at a
 # time, and every rule acted up to 15 minutes late.
 #
 # Each pass writes the health line, ends a transaction that blocks a gate,

@@ -44,8 +44,8 @@ Every host of the deployment exposes it (cgroup v2).
 
 ### 1.3 Cold workspaces
 
-MEASURED 2026-11-15: on every host, about half of the workspaces belonged to one-shot agent
-worktrees. One such workspace's home volume held a few GiB, about half of it the git common dir
+MEASURED 2026-11-15: on every host, many of the workspaces belonged to one-shot agent
+worktrees. One such workspace's home volume held a few GiB, much of it the git common dir
 and most of the rest `node_modules/`, with the npm cache beside them.
 
 Each worktree has its own slug, so an agent worktree gets a new, empty workspace on every
@@ -179,7 +179,7 @@ pass of its queue loop (`DEVBOX_POOL_POLL`, 2 s). The host is healthy when all o
 | running jobs | below `DEVBOX_MAX_JOBS` | unchanged |
 
 **CPU is judged by idle cores, not by CPU pressure.** MEASURED 2026-11-15, over samples every
-30 s on the hosts of one deployment: about one in seven samples at or above 20 % CPU `some`
+30 s on the hosts of one deployment: many samples at or above 20 % CPU `some`
 pressure had fewer than half the cores busy, each one a host running a single gate. The kernel
 weighs each CPU's stall time by that CPU's non-idle time, so a fork-heavy gate on a few cores
 reads as pressure on the whole host. A CPU pressure limit would have refused a second run there

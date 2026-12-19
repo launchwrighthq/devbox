@@ -21,14 +21,14 @@ MEASURED on 2026-11-16, one consumer's full gate on a host that admits on pressu
 workspace with a soft memory limit (`memory.high`):
 
 - With a grant as large as the host's core count, one runner step per token started at once,
-  beside the steps without a runner, which are never held. About a quarter of the steps
+  beside the steps without a runner, which are never held. Many of the steps
   failed on test and hook timeouts, and each failing step ran many times its timeout.
 - With a grant of a few tokens of the same suite, a few steps still failed, most of them on
   install timeouts.
-- A live gate with a large grant spent about a third of its wall clock in memory PSI `full`,
-  read thousands of `memory.events high`, refaulted most of its workspace memory back from
+- A live gate with a large grant spent a large share of its wall clock in memory PSI `full`,
+  read very many `memory.events high`, refaulted most of its workspace memory back from
   swap, and had `cpu.max` at `max` with no throttling. The host used only a few of its cores.
-- One test file took about nine times as long inside the full gate as alone in a
+- One test file took many times as long inside the full gate as alone in a
   workspace.
 
 So the processes waited on reclaim and swap, not on CPU. More tokens made it worse: each
@@ -76,10 +76,10 @@ decides within each kind. A runner step's fair share is `step_workers`: the gran
 budget each split over the runner steps that start or run, divided by its worker memory,
 capped by its file count. The steps without a runner take what the runner steps leave.
 MEASURED on 2026-11-19: in plan order, a gate's short steps without a runner started first
-and reserved most of the budget, and the vitest step started with the 2 workers left. The
-short steps ended within minutes. The vitest step kept 2 workers for over an hour on a grant
-several times as large, and a pytest step of the same gate also ran `-n 2` to its end, while
-most of the host's cores stood idle. vitest and pytest-xdist fix their worker count when they start.
+and reserved most of the budget, and the vitest step started with the few workers left. The
+short steps ended within minutes. The vitest step kept those workers long after, on a grant
+several times as large, and a pytest step of the same gate also ran on its few workers to its
+end, while most of the host's cores stood idle. vitest and pytest-xdist fix their worker count when they start.
 
 ### 3.4 D4. `memory=` in `.devbox/steps`
 

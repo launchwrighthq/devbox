@@ -139,8 +139,8 @@ host that does a little never reads as one that does nothing. The cells are `█
 locale's charmap is UTF-8, else `#` and `.`.
 
 `tokens` is a RESERVATION and `cpu` is a measurement. The two stand side by side for the reason
-`docs/pool.md` section 1.1 gives: two gates have reserved every token of a host while its load
-average sat near a quarter of its core count.
+`docs/pool.md` section 1.1 gives: a few gates have reserved every token of a host while its load
+average sat far below its core count.
 
 The measurement was the load average until a grant became a cgroup `cpu.max` limit in 3.0.0.
 The kernel counts every runnable task in the load average, and a task that its CPU limit
@@ -480,7 +480,7 @@ in that target's answer. The client joins them on target and slug, and the run g
 its own, so one gate never shows two different clocks.
 
 A run in phase `queued` or `gate` for more than 60 seconds, on a target that answered without
-its slug, is `lost`. Verify runs once waited over an hour on gate connections whose far end
+its slug, is `lost`. Verify runs once waited a long time on gate connections whose far end
 was gone, and the first form of the view showed them as gates that ran. The 60 seconds cover
 the moment between the queued phase and the ticket, and between the grant's return and the end
 of the run. A target that did not answer makes no run lost: the run keeps the state of its

@@ -124,8 +124,8 @@ a selection that skipped such a target waited on a shorter estimate alone, or ex
 when every target was over the ceiling. The ceiling ends the wait instead (section 4.1).
 
 MEASURED before protocol 3, when the client chose one target and the choice was final: tickets
-waited up to tens of minutes in the queue of a full target, while a second target ran at about
-a third of its CPU and a third was nearly empty. They had queued where the probe pointed, and
+waited a long time in the queue of a full target, while another target had most of its CPU
+idle and one more was nearly empty. They had queued where the probe pointed, and
 nothing asked again.
 
 A target fits now when its host's verdict is `now`. The client does no token arithmetic of its
@@ -188,7 +188,7 @@ joins that target alone, after a wait for it to clear when it is unhealthy (sect
 `--target hetzner` and `--target digitalocean` are unknown targets.
 
 **The hint of a forced target that queues.** MEASURED on 2026-11-17: agents ran
-`devbox run --target <host>` by habit while that host was saturated, with runs queued 4 to 9
+`devbox run --target <host>` by habit while that host was saturated, with runs queued for
 minutes, and another host the checkout may use stood nearly idle. When the forced deployed
 target's estimate is not `now`, the client probes every other target of `DEVBOX_TARGETS` once,
 in parallel, under the probe's own limits and with the unreachable cache read. When one of them
@@ -346,7 +346,7 @@ run` line and the run file of `devbox status` are not held.
 
 MEASURED: agents that ran gates read `queuing on <t>: no usable queue estimate, so this run
 waits in its queue` and `waiting up to 60s on <t> alone` and told their operator the devbox was
-busy. Every host stood mostly idle, and the grant came about 3 seconds later.
+busy. Every host stood mostly idle, and the grant came seconds later.
 
 Those are hosts on `DEVBOX_ADMISSION=tokens`. A host that admits on pressure sends its
 admission record, and its line names the rule and what the host judged in place of the token
@@ -410,7 +410,7 @@ Timers alone leave five gaps on a shared host:
 |---|---|
 | Nobody is told | a finding turns a unit red, and only `systemctl --failed` shows it |
 | A leaked transaction | a backend `idle in transaction` that holds a lock blocks the gate that waits on it, and Postgres breaks nothing, because its deadlock detector looks for a cycle and the holder waits on nothing |
-| A busy loop | a gate in a busy loop whose client is still attached keeps its grant. A hung test runner can spin for days at 100% of one core while an agent waits |
+| A busy loop | a gate in a busy loop whose client is still attached keeps its grant. A hung test runner can spin without end at 100% of one core while an agent waits |
 | A host-wide fault | Docker not answering, Postgres down or a full disk fails each gate one at a time, and the client keeps sending gates there |
 | Delay | a detector that runs every 15 minutes adds 15 minutes to each rule |
 

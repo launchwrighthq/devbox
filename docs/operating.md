@@ -328,8 +328,8 @@ pool read both names from its own environment alone. Nothing on the host put the
 the job limit to 3 whatever this file said. Both keys were checked and printed back, which
 reads as a key that took effect.
 
-MEASURED: that cost a job. A box reserved all of its tokens for two gates, a
-third job waited, the load average was about a quarter of the core count, and three quarters of
+MEASURED: that cost a job. A box reserved all of its tokens for a few gates, the
+next job waited, the load average was far below the core count, and most of
 the memory was free. The key that would have raised the total had no reader.
 
 Four places can name the total, and the first one that sets it wins. The job limit follows the
@@ -408,9 +408,9 @@ The cpu line is not a budget. A token is a worker slot a project asked for in
 `DEVBOX_WANT_TOKENS`, not a core that job consumes. This work is I/O bound. A gate waits on
 subprocesses, on Postgres and on the disk, and its critical path is often single
 threaded, so reserved tokens sit idle while the gate runs. MEASURED:
-`devbox-pool status` reported every token reserved and 2 of 3 jobs, while the load average was
-about a quarter of the core count and a quarter of the memory was in use. Two gates had
-reserved the whole pool, other workspaces idled, and the token count alone blocked a third job.
+`devbox-pool status` reported every token reserved and a job slot free, while the load average
+was far below the core count and most of the memory was free. A few gates had
+reserved the whole pool, other workspaces idled, and the token count alone blocked the next job.
 Reservations ran several times actual usage.
 
 So a total above `nproc` is a normal setting on a box whose gates wait on I/O. Read the load
@@ -422,7 +422,7 @@ at once, and each one is capped at `DEVBOX_WORKSPACE_MEMORY`.
 Each grant is also a CPU limit since 3.0.0: the workspace's `cpu.max` allows the granted
 tokens in cores until the release. MEASURED before it: every workspace container on one host
 read `max`, a gate used more cores than its granted tokens, and a host with a full pool ran at a
-load average of about twice its core count. With a total above `nproc` the limits can add up
+load average well above its core count. With a total above `nproc` the limits can add up
 past the core count, and `cpu.weight` then shares the CPU in proportion to the grants. A gate
 that the limit makes slow asks for more tokens in its project's `DEVBOX_WANT_TOKENS`, and
 `DEVBOX_CPU_LIMIT=0` turns the limit off on a host without a release: the grant and reconcile
@@ -441,7 +441,7 @@ pressure, and every line that carries the job limit read `-` there. Then a host 
 than its limit: a gate in `npm ci` or rsync leaves its cores idle, so each new gate found the
 host healthy, and minutes later all of them ran their tests at once. From 4.1.4
 `devbox-pool status` prints the limit, `25/16 3/6` in the fixture of `tests/test-pool-pressure.sh`, and the probe line carries the number. CPU is judged by idle cores, never by CPU pressure. MEASURED:
-about one in seven samples at or above 20 % CPU `some` pressure had fewer than half the cores
+many samples at or above 20 % CPU `some` pressure had fewer than half the cores
 busy, each one a host running a single gate. The kernel weighs each CPU's stall time by that
 CPU's non-idle time, so a CPU pressure limit would have refused a second run there while most of
 its cores stood idle. `DEVBOX_TOTAL_TOKENS` is not
@@ -483,7 +483,7 @@ number of at least 1. They also refuse HALF a window, because half a window is n
 value: a trigger of 60 recorded beside the runner's own target of 80 is a collector that has
 already reached its target when it starts, so one pass would evict every live workspace whose
 lock is free, down to the keep-recent floor. Each of those evictions costs a developer a
-gate of about twice the usual time, as **Rescuing a full disk** below explains.
+gate far slower than usual, as **Rescuing a full disk** below explains.
 
 **`DEVBOX_MAX_IDLE_TX_SECONDS` is the fifth check's threshold, and no deployment key writes
 it.** `devbox-runner` defaults it to 300, and it sources `/etc/devbox/config`, so an operator
@@ -683,8 +683,8 @@ anything but the loopback, and a workspace arrives through the forwarder from it
 the devbox network, so without that every gate would meet a refused login.
 
 **The workspace's own kernel forwards those ports, and socat is the fallback.** MEASURED with
-1000 `select 1` round trips on one connection: through socat a round trip cost about 1.6 times
-the direct path on a host with dedicated cores, and about 2 times on hosts with shared virtual
+1000 `select 1` round trips on one connection: through socat a round trip cost clearly more
+than the direct path on a host with dedicated cores, and more again on hosts with shared virtual
 CPUs, where every process wakeup is slow. So after the socat forwarders start,
 `ensure-workspace` enters the workspace's network namespace from the host with
 `nsenter -t <pid> -n`, under sysbox-runc as under runc, and loads one nftables table of its own,
@@ -703,9 +703,9 @@ too. A host without `nft` or `nsenter`, a table nft refuses, a failed connect or
 did not rise each reset `route_localnet`, delete the table and print one
 `devbox-runner: warning:` line. The workspace then runs on socat, as before, and
 `ensure-workspace` still succeeds. A service that does not exist gets no rule and keeps its socat.
-MEASURED on one host, 1000 fresh connections that each sent a Postgres SSLRequest and read its
-answer: about 2.5 s through the forward, 2.4 s direct to the container's address and 4.8 s
-through socat.
+MEASURED with 1000 fresh connections that each sent a Postgres SSLRequest and read its
+answer: the forward took about as long as a connect direct to the container's address, and
+socat took far longer.
 
 **One broker means one namespace, and a consumer has to carry that.** Postgres is shared too, but
 `ensure-workspace` hands each workspace its own role and database, so two gates cannot see each
@@ -723,8 +723,8 @@ to either way, so a deployment that created one could not make anybody use it.
 
 **Under `DEVBOX_ADMISSION=tokens`, `DEVBOX_MAX_JOBS` is a ceiling, and the machine decides the
 rest.** A host that admits on pressure applies the job limit beside its readings. That number is a worst case: the box's RAM divided by the per-workspace cap, which assumes every running gate has
-grown to its cap. They do not. MEASURED: three gates held about half their cap each, the pool
-read `3/3` and refused a fourth while a third of the tokens sat unused, jobs queued behind it,
+grown to its cap. They do not. MEASURED: the gates held under half their cap each, the pool
+read its job limit as full and refused the next while tokens sat unused, jobs queued behind it,
 and the CPU was mostly idle.
 
 So `devbox-pool` asks the machine as well as the count, every time it grants: is
@@ -736,9 +736,9 @@ deployment sets it to the peak of its own gates.
 
 Before 3.0.0 the question was "is there room for one more job at its full cap", and a job
 younger than `DEVBOX_MEMORY_RAMP_SECONDS` was also charged `DEVBOX_MEMORY_RAMP_ESTIMATE`.
-MEASURED with that rule: one host refused a job with three quarters of a cap free beyond the
-reserve and the ramp, while its CPU ran at under a third, and two thirds of its tokens could not be
-granted. The median lifetime peak of a workspace was between a sixth and three quarters of the
+MEASURED with that rule: a host refused a job with most of a cap free beyond the
+reserve and the ramp, while most of its CPU stood idle, and most of its tokens could not be
+granted. The median lifetime peak of a workspace was well under the
 cap. Both ramp keys are gone.
 
 The ramp guarded a real burst. A job admitted a minute ago still holds almost nothing, so
@@ -796,8 +796,8 @@ beside the DSN one, on the same rules.
 `ensure-workspace` creates one database per workspace and grants it `CREATEDB`, because a
 suite makes more underneath it, one per test worker. Nothing removed those: `gc` takes a
 workspace's own database beside its container, and the per-run ones are neither that database
-nor a docker object. MEASURED: thousands of per-run databases accumulated in the shared
-cluster, a few each minute while gates ran. The cost is the catalog rather than the disk, and
+nor a docker object. MEASURED: many per-run databases accumulated in the shared
+cluster, more each minute while gates ran. The cost is the catalog rather than the disk, and
 every gate pays it on each database it creates at startup.
 
 `devbox-runner gc-databases`, on `devbox-database-gc.timer` every six hours, removes them. It
@@ -859,8 +859,8 @@ gh workflow run workspace-image.yml --repo launchwrighthq/devbox --ref <branch> 
 ```
 
 It needs no secret: `permissions: packages: write` lets `GITHUB_TOKEN` push to GHCR, and every
-action is pinned to a SHA. A cold build of every feature took 1725 s on a 24-core laptop, most
-of it downloads, so the job limit is 120 minutes. The image is 2.20 GB on the registry. The
+action is pinned to a SHA. A cold build of every feature took well under an hour on a laptop,
+most of it downloads, so the job limit is 120 minutes. The image is 2.20 GB on the registry. The
 last line of the "Build and push" step is
 `release.image: <image>@sha256:<digest> <image key> <GB>`, and the three words after the colon
 are the line of `server/workspace/release.image`. `<GB>` is the built image's size on disk from
@@ -1004,10 +1004,10 @@ host would let one project's pin decide every other project's server version.
 server does for a gate's wall clock.** The WAL is the one resource every worker of every gate
 shares. With `fsync` on, each commit waits on a disk flush, so workers queue behind each
 other's flush rather than behind each other's CPU, and a bigger box buys nothing. MEASURED: a
-database-heavy suite ran about four times slower with the three settings on than with them
+database-heavy suite ran several times slower with the three settings on than with them
 off, at the same distribution mode and worker count. A batch of DDL transactions from one
-session took about twice as long. The same measurement explains a result that looked absurd
-first: a box with three times the cores ran that suite no faster, and its load average stayed
+session took much longer. The same measurement explains a result that looked absurd
+first: a box with several times the cores ran that suite no faster, and its load average stayed
 low, because the workers were blocked on the WAL rather than on a core.
 
 They are not an instance value and take no config key, because they follow from what this
@@ -1089,7 +1089,7 @@ ones it had.
 
 ## Reconciling a devbox
 
-**Why this exists.** MEASURED three times in one day: twice on a shared host and once on a
+**Why this exists.** MEASURED again and again, on a shared host and on a
 laptop. A test fixture in one project's branch left a transaction open. The backend
 sat `idle in transaction` holding a lock, a later `TRUNCATE` in the same suite waited on that
 lock, and Postgres broke nothing, because its deadlock detector looks for a CYCLE and a holder
@@ -1130,7 +1130,7 @@ its service on every host it installs.
 The scheduled form first ran with no flag, and that was MEASURED to fail. The unit went red
 on most passes, with many findings per pass: lock files for
 workspaces long gone, and orphans that were the Redis and RabbitMQ helpers. The one real
-finding, a grant held for hours by a hung gate at almost no CPU, was buried in that noise. So:
+finding, a grant held long by a hung gate at almost no CPU, was buried in that noise. So:
 
 - `--reclaim-files` removes a stale lock, DSN or env file by check 4's rules. A file it removed
   is not a finding, so a pass whose only problems were stale files exits 0.
@@ -1138,7 +1138,7 @@ finding, a grant held for hours by a hung gate at almost no CPU, was buried in t
   `DEVBOX_IDLE_CPU_PCT` (5) percent of one core over `DEVBOX_IDLE_SAMPLE_SECONDS` (10). A gate
   that burns no CPU cannot oversubscribe anything. It also returns a grant past the cap whose
   holder's parent is pid 1, whatever its CPU: the ssh session that started that gate is gone, so
-  no client will read its result. MEASURED: test processes spun for days at 100% of one core
+  no client will read its result. MEASURED: test processes spun without end at 100% of one core
   in an endless loop, and the CPU test kept every one of their grants as "still working".
   The gate keeps running, the `stuck` finding still turns the unit red, and check 3 then names
   the hung work.
@@ -1155,7 +1155,7 @@ finding, a grant held for hours by a hung gate at almost no CPU, was buried in t
   wrote back is not a finding. `--reclaim` implies it.
 - `--kill-orphans` STOPS work that no grant covers once its oldest process is older than
   `DEVBOX_ORPHAN_KILL_SECONDS` (43200, twelve hours). MEASURED: an orphaned test process ran for
-  most of a day at 0% CPU holding gigabytes, after its `devbox-pool run` and its `docker exec` were gone. A
+  a long time at 0% CPU holding gigabytes, after its `devbox-pool run` and its `docker exec` were gone. A
   dying `docker exec` client does not stop what it started inside the container, so nothing
   owned that work. It gets TERM, then KILL after `DEVBOX_KILL_GRACE_SECONDS` (30). Only pids the
   container's own cgroup confirms are signalled, the workspace helpers never are, and a pass
@@ -1165,9 +1165,9 @@ finding, a grant held for hours by a hung gate at almost no CPU, was buried in t
   that process is older than the limit, it and every process that descends from it are stopped,
   the same way. Nothing else in the workspace is stopped by this rule: the grants are read
   before `docker top`, so a new gate granted in that window may be running beside the stale
-  one. The next pass judges the rest. MEASURED: an orphaned parallel test gate ran for hours
+  one. The next pass judges the rest. MEASURED: an orphaned parallel test gate ran on
   with no grant, at a fraction of one core, holding most of the free memory. `devbox-pool` admits a job by real
-  `MemAvailable`, so it admitted no job for hours while most of its tokens were free. The report
+  `MemAvailable`, so it admitted no job while most of its tokens were free. The report
   says which limit applied. With `--reclaim-idle`, a hung gate loses its grant at the cap and
   is stopped on the same pass.
 
@@ -1293,8 +1293,8 @@ this whole output inside one of its own status lines.
 **The second line says that the first one is a reservation.** `held/total` counts what jobs
 asked for, and nothing in it measures the machine. The line reads `/proc/loadavg`, names the
 source the total came from, and prints the core count beside the three averages, so a reader
-sees both numbers at once. MEASURED: every token reserved at a load average of
-a quarter of the core count, which is a full pool on a quarter-busy box. A `/proc/loadavg` that cannot
+sees both numbers at once. MEASURED: every token reserved at a load average far
+below the core count, which is a full pool on a mostly idle box. A `/proc/loadavg` that cannot
 be read prints one line saying so, because status is a diagnostic and the grant list is what a
 person came for.
 
@@ -1307,7 +1307,7 @@ Seeing the difference used to mean listing `/run/devbox-pool/grants` by hand.
 `docs/targets.md` says how a client reads its health line. It replaced
 `devbox-reconcile.timer`, which left five gaps. A finding only turned a unit red, on most
 passes, and nobody was told. A leaked transaction was never ended. A
-gate in a busy loop had no wall-clock limit: test processes spun for days. A Docker, Postgres or
+gate in a busy loop had no wall-clock limit: test processes spun without end. A Docker, Postgres or
 disk fault failed every gate one at a time while clients kept sending gates. Every rule acted up
 to 15 minutes late.
 
@@ -1413,7 +1413,7 @@ cat /run/devbox/health
 `devbox-rabbitmq` is the one RabbitMQ every workspace reaches on port 5672. Two timers look
 after it.
 
-**`gc-vhosts` removes the vhosts test runs leave behind.** MEASURED: the broker held dozens of
+**`gc-vhosts` removes the vhosts test runs leave behind.** MEASURED: the broker held many
 vhosts that test runs had made, and nothing removed one. A project's
 own tests make them, so a name maps to no workspace. The collector judges only use. The first
 pass that sees a vhost with no connection records the time in `/run/devbox-vhost-idle`, and a
@@ -1423,10 +1423,10 @@ the connections are read once more and the vhost is removed. `/` and every name 
 
 **`broker-check` proves the broker can make a quorum queue.** MEASURED: after an OOM kill, the
 restarted broker reported a running node while every quorum `queue.declare` failed with
-`cluster_not_formed` for over an hour. Gates failed before a person noticed, and one restart
+`cluster_not_formed` for a long time. Gates failed before a person noticed, and one restart
 fixed it.
 
-MEASURED: tests deleted dozens of vhosts in one minute, the dead-letter workers of their queues
+MEASURED: tests deleted many vhosts at once, the dead-letter workers of their queues
 crashed together, and their supervisor `rabbit_fifo_dlx_sup` stayed down. Every declare of a
 quorum queue with a dead-letter strategy then failed with `cluster_not_formed`, while a plain
 quorum queue still declared, so the first form of this check passed through the outage.
@@ -1476,8 +1476,8 @@ removes the container and the volume, and it leaves the workspace's Postgres rol
 databases that role owns alone.
 
 **An eviction is not free, and this is the number to read before you lower the trigger.**
-MEASURED: workspaces that had to re-sync after a collection took about twice as long for their
-next gate as for an ordinary one. Every eviction buys disk by spending
+MEASURED: workspaces that had to re-sync after a collection took far longer for their
+next gate than for an ordinary one. Every eviction buys disk by spending
 one developer's next gate. So this is a last resort with a target it stops at, rather than a
 routine cleaner. It removes nothing below `DEVBOX_RESCUE_TRIGGER_PCT`, and it stops on the
 first removal that brings usage to `DEVBOX_RESCUE_TARGET_PCT`. A pass that freed one gigabyte
@@ -1542,7 +1542,7 @@ the pressure. They are the workspaces somebody is most likely to run next, so th
 evictions that would cost the most today.
 
 **How it decides what is least recently used, and where that is approximate.** The volume ROOT
-mtime is useless for this. MEASURED: it read a date weeks old on workspaces that had run
+mtime is useless for this. MEASURED: it read a date long past on workspaces that had run
 gates that same morning, because that root is the home directory and a sync creates the project
 directory inside it once. atime is no better, because the filesystem is mounted relatime. The
 verb reads two signals instead and takes the newer of the two. The first is the newer mtime of
