@@ -8,3 +8,9 @@ description = "File hashes of the agent-harness lockfile"
 paths = [
   '''(^|/)\.claude/agent-harness/lock\.json$''',
 ]
+
+[[allowlists]]
+description = "The fake RunPod key of the rental tests, a fixture that opens no account"
+regexes = [
+  '''^fixtureRunpodKey0123456789$''',
+]
