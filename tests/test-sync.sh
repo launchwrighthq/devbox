@@ -155,6 +155,11 @@ echo private > "$TMP/source/.devbox/rented/hz1.json"
 mkdir -p "$TMP/source/.git/devbox-runpod" "$TMP/source/.git/devbox-hetzner"
 echo private > "$TMP/source/.git/devbox-runpod/key"
 echo private > "$TMP/source/.git/devbox-hetzner/gate-password"
+# A submodule's git dir is .git/modules/<sub>/, so an older client's rental of a
+# submodule checkout kept its record there, inside an entry the allow list sends.
+mkdir -p "$TMP/source/.git/modules/sub/devbox-runpod" "$TMP/source/.git/modules/sub/devbox-digitalocean"
+echo private > "$TMP/source/.git/modules/sub/devbox-runpod/key"
+echo private > "$TMP/source/.git/modules/sub/devbox-digitalocean/gate-password"
 main_list="$(cd "$TMP/source" && ROOT="$TMP/source" && devbox_sync_filters \
   && rsync -a --dry-run --out-format='%n' "${DEVBOX_SYNC_FILTERS[@]}" "$TMP/source/" "$TMP/main-target/")"; rc=$?
 assert_eq 0 "$rc" 'a dry run of a main checkout with the tree rules runs'
