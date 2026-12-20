@@ -1,7 +1,7 @@
 # One rental path: project rentals wired into `.devbox.env`
 
 Date: 2026-12-18
-Status: approved
+Status: implemented - 12 rows done, audited at main 0c3cbc15c, released in v4.13.0
 Subject: `devbox rent up` is the only way to rent; every VM rental belongs to the project, sits
 in `.devbox.env` as a target that all its checkouts share, carries the project in its name and
 tags, and `devbox verify` never rents

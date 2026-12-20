@@ -1,7 +1,7 @@
 # The sync sends only git's own entries of the git dir
 
 Date: 2026-12-19
-Status: approved (by the operator on 2026-12-19, who started the build after the fix was explained)
+Status: implemented - 8 rows done, audited on the code of main 2a715b8, released in v4.14.1
 Subject: both sync routes send a fixed list of git's own entries of the git dir, and hide every other entry, so a folder another tool writes there never reaches a workspace
 
 ## 1. The problem
