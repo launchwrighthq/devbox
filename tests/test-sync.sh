@@ -195,8 +195,19 @@ ROOT="$TMP/clean"
 SYNC_DEST="$TMP/clean-target"
 mkdir -p "$SYNC_DEST/.git-common/land-gates"
 echo stale > "$SYNC_DEST/.git-common/land-gates/old.log"
+# An older client sent its rental records to the workspace. The rules that keep a
+# record on the laptop must not protect that copy from --delete.
+stale_records=".git-common/devbox-digitalocean/gate-password .git-common/worktrees/clean/devbox-runpod/key
+  .git-common/modules/sub/devbox-hetzner/gate-password"
+for f in $stale_records; do
+  mkdir -p "$(dirname "$SYNC_DEST/$f")"
+  echo private > "$SYNC_DEST/$f"
+done
 cd "$ROOT" || exit
 assert_ok 'a linked worktree syncs with other tools in the common dir' devbox_sync
+for f in $stale_records; do
+  assert_fail "the linked copy loses the stale $f" test -e "$SYNC_DEST/$f"
+done
 allowed="$(printf '%s\n' HEAD config config.worktree packed-refs shallow objects refs reftable info modules worktrees | sort)"
 assert_eq "$allowed" "$(find "$SYNC_DEST/.git-common" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" 'the common dir copy holds the allowed entries alone'
 assert_eq clean "$(ls -A "$SYNC_DEST/.git-common/worktrees")" 'and the folder of this worktree alone'
@@ -216,8 +227,17 @@ echo stale > "$SYNC_DEST/.git/logs/HEAD"
 # A project exclude line that names a git-dir entry protects it on the receiver,
 # so it must not keep an older client's copy of that entry.
 echo 'logs/' >> "$ROOT/.devbox/exclude"
+stale_records=".git/devbox-digitalocean/gate-password .git/modules/sub/devbox-runpod/key"
+for f in $stale_records; do
+  mkdir -p "$(dirname "$SYNC_DEST/$f")"
+  echo private > "$SYNC_DEST/$f"
+done
 cd "$ROOT" || exit
 assert_ok 'a main checkout syncs with other tools in its git dir' devbox_sync
+for f in $stale_records; do
+  assert_fail "the main checkout copy loses the stale $f" test -e "$SYNC_DEST/$f"
+done
+assert_fail 'and the laptop record under .git/modules/ is not sent' test -e "$SYNC_DEST/.git/modules/sub/devbox-digitalocean"
 for e in HEAD config config.worktree packed-refs shallow index objects refs reftable info modules; do
   assert_ok "the main checkout copy holds .git/$e" test -e "$SYNC_DEST/.git/$e"
 done

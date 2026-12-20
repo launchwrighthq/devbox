@@ -66,8 +66,11 @@ list from one function, so the two cannot drift.
 ### 2.3 The rental folders stay out
 
 An older client kept rental records, with a gate password, in a worktree's own git dir
-(`worktrees/<name>/devbox-runpod/` and the like). The allow list includes that folder whole, so the
-existing exclude rules for the three rental folders stay ahead of the include rules.
+(`worktrees/<name>/devbox-runpod/` and the like), and for a submodule checkout in
+`.git/modules/<sub>/`. The allow list includes both folders whole, so the rules for the three
+rental folders stay ahead of the include rules, on both routes. They are `H` rules: an exclude
+rule also protects the workspace's copy from `--delete`, and a record that an older client sent
+would then stay in the workspace.
 
 ### 2.4 What does not change
 
