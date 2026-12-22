@@ -60,7 +60,7 @@ if (act === 'copy') fs.cpSync('data/tree', path.join(out, 'x'), { recursive: tru
 if (act === 'copyfile') fs.copyFileSync('data/two.txt', path.join(out, 'y'));
 if (act === 'env') process.loadEnvFile('data/conf.txt');
 if (act === 'addon') try { process.dlopen({ exports: {} }, path.resolve('data/none.node')); } catch { process.exitCode = 0; }
-if (act === 'loader') nodeModule.register('data:text/javascript,export%20{}');
+if (act === 'loader') nodeModule.register('data:text/javascript,import%20%22node:fs%22');
 if (act === 'execve') process.execve(process.execPath, [process.execPath, '-e', '0'], {});
 if (act === 'absent') await import('../lib/none.mjs').catch(() => {});
 fs.rmSync(out, { recursive: true });
