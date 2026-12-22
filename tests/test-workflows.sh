@@ -421,7 +421,7 @@ cat >"$GATE_TMP/bin/devbox" <<'EOF'
 #!/bin/bash
 case "$*" in
   version) printf 'devbox %s\nprotocol 4\n' "$FAKE_VERSION" ;;
-  "ci matrix") printf '%s\n' "$FAKE_MATRIX" ;;
+  "ci matrix") if [ -n "${FAKE_CI-}" ]; then exec bash "$FAKE_CI" matrix; fi; printf '%s\n' "$FAKE_MATRIX" ;;
   "ci cache") [ -n "${FAKE_CACHE-}" ] || exit 2; printf '%s\n' "$FAKE_CACHE" ;;
   *) exit 2 ;;
 esac
@@ -522,7 +522,7 @@ assert_eq "1" "$gate_rc" "the unexported workflow, with its placeholder, refuses
 
 T="Matrix"
 M='{"include":[{"step":"lint","shard":"1/1"},{"step":"e2e","shard":"1/1"},{"step":"test:unit","shard":"1/2"},{"step":"test:unit","shard":"2/2"}]}'
-run_gate_step plan "$T" "$GATE_TMP" FAKE_MATRIX="$M" SKIP_STEPS=
+run_gate_step plan "$T" "$GATE_TMP" FAKE_MATRIX="$M" SKIP_STEPS= RUNNERS="{}"
 assert_eq "0|$M" "$gate_rc|$(output matrix)" "with no skip-steps the matrix is devbox ci matrix"
 run_gate_step plan "$T" "$GATE_TMP" FAKE_MATRIX="$M" SKIP_STEPS="e2e test:unit"
 assert_eq '{"include":[{"step":"lint","shard":"1/1"}]}' "$(output matrix)" "skip-steps leaves out every entry of each step it names"
@@ -534,6 +534,24 @@ assert_eq "1" "$gate_rc" "a skip-steps name that no step holds fails"
 assert_ok "and names it" contains "skip-steps names eee2" "$gate_out"
 run_gate_step plan "$T" "$GATE_TMP" FAKE_MATRIX='{"include":[{"step":"lint","shard":"1/1"}]}' SKIP_STEPS=
 assert_eq '{"include":[{"step":"lint","shard":"1/1"}]}' "$(output matrix)" "a matrix of one entry passes as it is"
+# The real `devbox ci matrix`, because the workflow and the client share the
+# rule for a group that loses a step.
+steps_dir="$(fixture groups .devbox/steps='types:a -- x
+types:b -- x
+types:c -- x
+lint -- x')"
+git -C "$steps_dir" init -q
+matrix_of() { # matrix_of <skip-steps> <runners>
+  run_gate_step plan "$T" "$steps_dir" FAKE_CI="$REPO/client/libexec/devbox-ci" SKIP_STEPS="$1" RUNNERS="$2"
+  printf '%s|%s' "$gate_rc" "$(output matrix | grep -oE '"step":"[^"]*"' | cut -d'"' -f4 | tr '\n' ' ' | sed 's/ $//')"
+}
+assert_eq '0|types:* lint' "$(matrix_of "" '{}')" "the steps of one prefix are one entry"
+assert_eq '0|types:a types:c lint' "$(matrix_of "types:b" '{}')" "a skipped step of a group leaves the others, each on its own"
+assert_eq '0|types:a types:b types:c lint' "$(matrix_of "" '{ "types:c" : "big", "lint": "small" }')" "a step with a runner label of its own gets a job of its own"
+assert_eq '0|types:* lint' "$(matrix_of "" '{"types:*": "big"}')" "a runner label may name the group"
+assert_eq '0|lint' "$(matrix_of "types:*" '{}')" "skip-steps may name the group"
+assert_eq '0|lint' "$(matrix_of "types:*" '{"types:c": "big"}')" "also when a runner label split it"
+assert_eq '1|' "$(matrix_of "types:z" '{}')" "a skipped name that no step has still fails"
 
 T="Cache key and paths"
 K="devbox-setup-$(printf '%064d' 7)"

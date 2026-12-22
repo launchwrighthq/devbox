@@ -368,6 +368,7 @@ guard per value and why doctor once read values that disagreed with `source`.
 | `DEVBOX_SETUP_OUTPUTS` | no | what a setup writes beside no lock file, such as a generated asset folder or `~/.cache/ms-playwright`; the setup skip asks for each one, and `devbox ci cache` caches them. A setup other than the default install that sets none gets no CI cache |
 | `DEVBOX_SHARED_INPUTS` | no | files every step reads, such as a lock file or a base tsconfig; a change to one runs every step |
 | `DEVBOX_VITEST_MAIN_FILES` | no | patterns of the files that the main vitest process of every vitest step loads by a path the config computes, such as `**/tests/vitest.plugins.mts`; the client reads them as it reads the config (see "Lock file edits" below). Unset, no extra files |
+| `DEVBOX_DIGEST_RULES` | no | which fields of a JSON or TOML file a test can see, such as `package.json:+scripts`; see "Digest rules" below. Unset, the default rules of `package.json` and `pyproject.toml` |
 | `DEVBOX_LOCAL_GATE` | no | with no `.devbox.env`: `ci`, the default since 4.0, runs the gate on this machine only with `CI` set or `--local`, `always` runs it here, the default before 4.0, `never` exits 2 |
 | `DEVBOX_ENVIRONMENT` | no | a command run in the same shell before every other one, to export test-service settings |
 | `DEVBOX_PROVISION` | no | a command RunPod runs as root before setup, to install system packages |
@@ -510,11 +511,12 @@ developer's own.
 `..`, no leading `/` or `-`, and only letters, digits and `. _ + @ / -`. A `DEVBOX_SETUP_OUTPUTS`
 path may also start with `~/`. A `DEVBOX_VITEST_MAIN_FILES` path is a pattern and may also hold
 `*`, which matches within one folder. A `**` part matches any number of folders, none included.
-A pattern that matches no file is no error. All four, and
-`DEVBOX_LOCAL_GATE`, come from the committed file alone: an exported `DEVBOX_SETUP_INPUTS` would
+A pattern that matches no file is no error. All four,
+`DEVBOX_DIGEST_RULES` and `DEVBOX_LOCAL_GATE`, come from the committed file alone: an exported `DEVBOX_SETUP_INPUTS` would
 skip a setup the lock files say must run, an exported `DEVBOX_SETUP_OUTPUTS` would let a CI cache
 restore a setup key without the outputs, an exported `DEVBOX_VITEST_MAIN_FILES` would select by
-trace a step whose main process loads a changed package, and an exported
+trace a step whose main process loads a changed package, an exported `DEVBOX_DIGEST_RULES` would
+carry a test over an edit that the project counts, and an exported
 `DEVBOX_LOCAL_GATE` would run a gate on a laptop the project refused. `DEVBOX_RERUN` may also
 come from the environment, which wins over the file.
 
@@ -584,7 +586,7 @@ its attributes. The words after it are the command, which the workspace bash run
 ```
 <name> [each=<dir>/] [after=<step>,<step>] [runner=vitest|pytest] [narrow=failed]
        [dir=<dir>/] [shards=<n>] [requires=<token>,<token>] [inputs=<path>,<path>]
-       [memory=<size>] [workers=<n>] [cgroup=nested] [rerun=always] -- <command>
+       [memory=<size>] [workers=<n>] [cgroup=nested] [rerun=always] [retry=1] -- <command>
 ```
 
 | Attribute | Default | Meaning |
@@ -601,6 +603,7 @@ its attributes. The words after it are the command, which the workspace bash run
 | `workers` | none | the least number of workers the step starts with, 1 to 9999. Needs `runner`. See "workers=" under Workers. It is not part of the step's key |
 | `cgroup` | none | `nested`: the step's processes run in a cgroup at depth 2 or more. See "cgroup=nested" below. It is part of the step's key |
 | `rerun` | none | `always`: the step runs in full whatever `DEVBOX_RERUN` says |
+| `retry` | 0 | `1`: after the step's first pass, its failed test files run once more, without the other files. `0` is no retry, and any other value exits 2. Needs `runner`. See "retry=1" below. It is not part of the step's key |
 
 `select=related` exits 2 since release 4.0, by its line, and the line says to remove it: every
 runner step selects its test files by what they read. Release 3.4 read it and ignored it with a
@@ -623,6 +626,20 @@ project writes:
 ```
 cgtest cgroup=nested -- npm run test:cgroup
 ```
+
+**retry=1.** When the command of the step ends with code 1 and its ledger names each failure, the
+runner starts the command once more with the failed test files alone, all in one command. A file
+that passes there is flaky. The step is green when every failed file passes, and red with the
+files that failed twice when one does not. The record names each flaky file, and the gate prints
+`devbox: flaky <step> <path>` before its verdict. A flaky file keeps no pass, and its step neither,
+so the next gate runs that file again and no other file of the step.
+
+These failures get no retry, because the failed files do not explain them: a code other than 1, no
+named file, a file that still ran at the end, an error outside every test, a file that could not be
+collected, and a run that stopped early (`bail`, `-x` or `--maxfail`). A retry works on a target,
+with `--local`, in a shard and in a resumed gate, for both runners. A gate that resumes after a
+failure counts the rerun of a failed file as its retry. A gate on a rented RunPod pod keeps no
+ledger, so it has no retry. `devbox flaky` lists the flaky files of the records.
 
 A name is `[a-z0-9][a-z0-9:_-]*` after expansion, unique in the file. A step with `runner` ends
 where that runner's options may follow: `npx vitest run --project api`, not `npm test`. An `each`
@@ -671,7 +688,9 @@ the content of its inputs. Its inputs are its `inputs=` when the line sets them,
 last trace read (below), else every synced file. Under `DEVBOX_RERUN=changed`, the default:
 
 - a step whose key passed in a complete record of any worktree of this repository carries and
-  does not run. When every step carries, `devbox verify` prints green and asks no host;
+  does not run. So does a step whose inputs hold the content of a stored pass of any live branch
+  ("The pass store" below). When every step carries, `devbox verify` prints green and asks no
+  host;
 - a runner step whose key changed runs only the test files that can see the change
   ("Learned selection" below). When no test file can, it carries with the reason
   `no test read a changed file`;
@@ -686,6 +705,9 @@ with `rerun=always` runs in full under both values. `devbox verify --plan` print
 plan and its reason, and under a step that selects or narrows one line per test file with its
 reason, and runs nothing. `devbox verify --step <name>` runs only the named steps, as a CI
 shard does: its record is partial and never prints green, and a step it passed carries later.
+`--file` and `--failed` run a part of a step's test files. Its step line then has the mode `shard`,
+so the step does not carry from it. The pass of each test file counts for later selections, and a
+file that failed in the newest full result of its step still runs in the next gate.
 The client starts no run by itself. No timer, no age rule and no forced full run exist: a full
 run is `--full`, or a CI job that runs every step.
 
@@ -722,15 +744,10 @@ under `node_modules/` or `.venv/`. Until the new map exists, the plan reads the 
 the step under the same config, step line and forwarded values ("Lock file edits" below), and
 the first gate writes the new map and leaves that one as it was. A lock file edit that only bumps the devbox client keeps the
 map of a runner step too, while the setup still runs again. A bump also rewrites the pin in
-`package.json` or `pyproject.toml`, which test files read, so selection compares each file of
-those two names, at any depth, with every line that names the client left out: the
-`"@launchwrighthq/devbox-client"` dependency line of `package.json`, and each key line or quoted
-item naming `devbox-client` in `pyproject.toml`. MEASURED: after a client bump every vitest test
-file read `package.json`, and selection picked every test file with the reason
-`read package.json`. A complete gate keeps those hashes as `<run-id>.unpinned` beside its record.
-A pass that an older client recorded has none, so the first bump after the upgrade selects its
-readers once. Another line of either file still selects the test files that read it, and the
-record key, the setup key and the sync keep the real hash. The client's entries in a lock file
+`package.json` or `pyproject.toml`, which test files read, so selection compares those files by a
+digest that leaves the client's entry out ("Digest rules" below). MEASURED: after a client bump
+every vitest test file read `package.json`, and selection picked every test file with the reason
+`read package.json`. The client's entries in a lock file
 are found by its name, `@launchwrighthq/devbox-client` or `devbox-client`: in
 `package-lock.json` its spec line and its `node_modules/` entry, in `pnpm-lock.yaml` and
 `yarn.lock` each key that names it with the lines under it, and in `uv.lock` its `[[package]]`
@@ -742,6 +759,44 @@ map for each runner step. Each step keeps its 8 newest
 maps. A map named `<step>.map`, which an older client writes, is never read or changed.
 Only a complete gate updates the maps. A map that cannot be read runs its step in full, with one
 warning line.
+
+**Digest rules.** Almost every test process reads the root `package.json`, so a new entry of
+`scripts` once selected every test file. Selection therefore compares a file that a rule covers by
+a digest: the sha256 of the fields that count, in the order of the file. White space, comments and
+the devbox client's own entry never count. The default rules:
+
+| File, at any depth | What counts |
+|---|---|
+| `package.json` | `dependencies`, `devDependencies`, `peerDependencies`, `optionalDependencies`, `type`, `exports`, `imports`, `main`, `module`, `types`, `typings`, `typesVersions`, `engines`, `packageManager`, `pnpm`, `workspaces`, `name` and `version` |
+| `pyproject.toml` | every table but `tool`, of which `tool.pytest` and `tool.uv` count, and but `project.scripts` and `project.description` |
+
+`DEVBOX_DIGEST_RULES` holds more rules, separated by spaces, each `<pattern>:<fields>`:
+
+```
+DEVBOX_DIGEST_RULES="package.json:+scripts pyproject.toml:+tool.coverage data/*.json:-stamp"
+```
+
+- The pattern ends in `.json` or `.toml`. Without a `/` it is a file name at any depth, `./` names
+  the file at the root alone, and `*` stands for any text.
+- `+scripts` adds a field to the rule the file has, and `-stamp` takes one out. A file with no
+  default starts with every field. Names with no sign replace the rule: only those fields count.
+- A dot goes one level down, as in `tool.pytest`. The longest name that holds a field decides, and
+  of two equal ones the later. A key that holds a dot itself cannot be named, so name its parent.
+- `<pattern>:*` counts the whole file. Write it for a file whose text the tests read, such as a
+  test of the scripts in `package.json`.
+
+The whole file counts when the client cannot read it, such as a JSON file with comments or an
+escaped key. It also counts for a step whose `inputs=` names the file: its path, or a pattern whose
+last part is more than `*`. A folder in `inputs=` names no file. A rule applies to the test files
+of a runner step and to the runner configuration. A step with no runner counts the whole file,
+because its command may be a script of `package.json`, or a tool that reads its own table of
+`pyproject.toml`. The one exception is a learned step whose command is a single `tsc`, also behind
+`pnpm exec` or `npx`: it reads no script, so the digest is in its key.
+
+A complete gate keeps the digests as `<run-id>.unpinned` beside its record. A file is unchanged
+when its real hash or its digest equals that of the pass, so a client with other rules still reads
+the pass of an unchanged file. The setup key and the sync
+keep the real hash.
 
 **Learned selection.** A runner step that runs is traced every time, inside the runner. The
 vitest reporter, and a hook the runner loads into every vitest worker through
@@ -755,13 +810,18 @@ these reasons, which `--plan` prints:
 |---|---|
 | `changed` | the test file differs from its last pass |
 | `failed` | it failed in the step's newest result |
+| `flaky` | it passed only on the retry of the step's newest result |
 | `unfinished` | it was still running when the step's newest result ended |
-| `lock <package>` | a lock file entry of a package it read changed since its last pass, or the entry of a package that package depends on |
+| `lock <package>` | a lock file entry of a package it read, or of a Python distribution it imported, changed since its last pass, or the entry of one that it depends on |
 | `lock <lock file>` | that lock file changed since its last pass, and it read under `node_modules/` or `.venv/` with no package named |
+| `named` | `--file` named it |
 | `new` | it matches the runner's name rule under the step's `dir=` and no map holds it: `test_*.py` and `*_test.py` for pytest, `*.test.*` and `*.spec.*` with a script extension for vitest |
-| `no trace` | it has never passed, or the record of its last pass was pruned |
+| `no trace` | it has never passed, or its last pass is in no record and no stored pass |
 | `partial` | its trace may miss reads, for a reason under "What makes a test file partial", so a change of its step's inputs or of a lock file since its last pass runs it |
 | `read <path>` | a file it read differs, or a directory it listed holds other entries |
+
+A test file with one of these reasons still carries when its current content matches a stored pass
+of any live branch ("The pass store" below). `failed`, `unfinished` and `flaky` always run.
 
 The client passes exactly those files to the runner, in path order. A file every test reads,
 such as `package.json` or a root `conftest.py`, is in every file's reads, so a change to it
@@ -769,8 +829,8 @@ selects every file. A change to the runner's own configuration runs the step in 
 runner decides what it collects: `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini` or
 `setup.cfg` for pytest, `vitest.config.*`, `vite.config.*` or `vitest.workspace.*` for vitest,
 in the step's `dir=` or a folder above it. The client compares them with the step's last full
-run, and for a narrow with the record it narrows by. A move of the devbox client pin alone is
-no change. MEASURED: a project took a folder out of its pytest `testpaths`, the selection still
+run, and for a narrow with the record it narrows by. An edit of a field that no digest rule
+counts is no change. MEASURED: a project took a folder out of its pytest `testpaths`, the selection still
 passed that folder's test files by path, pytest loaded their `conftest.py` anyway, and the step
 died at load. A full run that passes with a complete trace removes from the map every test
 file it did not run, because its runner no longer collects it. A map an older client wrote kept
@@ -787,10 +847,47 @@ no change therefore runs its failed and unfinished files alone. MEASURED: a reru
 with no change ran partial test files beside its failed file, and the partial files had passed in
 the red run.
 
+**The pass store.** A map keeps one pass per test file, the last one of any worktree. The store in
+`<git common dir>/devbox/passes/` keeps the newest clean pass of each test file and each step for
+every branch, with the content that pass read. Every worktree of the clone shares it. MEASURED:
+after a gate of another branch, each test file that branch had changed a read of ran again here.
+
+- A test file carries when the content of each path it read, the entries of each folder it listed
+  and its own content equal those of a stored pass, on the same config, step line, forwarded values,
+  trace format and runner configuration. A pass with a partial trace also needs every input of the
+  step the same. A lock file change is judged as "Lock file edits" says.
+- A step carries when its inputs, `DEVBOX_SHARED_INPUTS`, the client version and that same config
+  equal those of a stored pass of the step.
+- A pass holds the content it needs, so it stays when its record goes past the 200 newest.
+- Only a clean pass is stored. A test file that fails takes away the pass its content matched, and
+  the failed files of a branch's newest result run again there, whatever another branch passed.
+- Two branches with one content share one entry. The passes of a deleted branch go at the next
+  gate. A detached HEAD keeps one set of passes for its worktree, whatever commit it is on, and the
+  set goes with the worktree.
+- `--full`, `rerun=always` and `DEVBOX_RERUN=full` read no stored pass, and store the new ones.
+- With `CI` set, nothing reads or writes the store. No target keeps a copy.
+
+`names` holds each path once, `trees` each content line once with one line of id ranges per gate,
+`steps/<step>` the passes, and `branches/<id>` which of them one branch holds. A gate writes the
+files by rename under the lock `<git common dir>/devbox/passes.lock`. It takes over the lock of a
+process that is gone, and after 60 s it leaves the store as it was, with one line. A file the
+client cannot read is renamed `<name>.bad` with one line on stderr, and the plan goes without it.
+Remove the folder to drop every stored pass.
+
+`devbox why <step> [<test file>]` prints the plan of the step, then its nearest stored pass or that
+of the test file, and each path whose content differs:
+
+```
+unit  select 1 files  selected 1 of 212 test files
+nearest pass of tests/test_a.py in step unit: branch main, run 0123456789abcdef.4242, target lan1, stored 2026-01-15 10:12
+  reason read, paths that differ: 1
+  changed  src/a.py
+```
+
 **Lock file edits.** The trace names the package of each read under `node_modules/`: the
 folder after the last `node_modules`, `@scope/name` for a scoped one, so a pnpm store path
-names its package too. A read under `.venv/` names no package, because the pytest trace does
-not follow one library's imports of another. A complete gate keeps a gzip copy of each
+names its package too. A pytest trace names the distribution of each read under `.venv/`, as
+"Python distributions" below says. A complete gate keeps a gzip copy of each
 `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock` and `uv.lock` of its tree in
 `<git common dir>/devbox/locks/`, after its maps name its passes. It keeps every copy that a
 pass of a map of any step names, and removes the others. Past 64 copies it removes the
@@ -807,10 +904,9 @@ tree, with the devbox client's own entries left out:
   dependencies. A change of any other section, such as
   `settings:` or `overrides:`, or of another line of an importer, cannot be mapped. Nor can a
   `lockfileVersion` below 6, whose keys join the peers to the version with `_`.
-- `uv.lock`: any change runs each test file that read under `.venv/`, with the reason
-  `lock uv.lock`. MEASURED with pytest 9: the pytest process itself reads the `.dist-info`
-  folder of every installed distribution for its plugins before any test file, and those reads
-  count for every test file, so a selection by Python package would select them all.
+- `uv.lock`: the `[[package]]` blocks, by name. A changed line of the header, such as
+  `requires-python`, a changed `source` and a new registry cannot be mapped. A block of this
+  repository, with an `editable`, `virtual` or `directory` source, counts by its dependency lines.
 - `yarn.lock`, a setup input of `DEVBOX_SETUP_INPUTS` that is no lock file, a lock file added or
   removed, and a pass whose copy is gone cannot be mapped.
 
@@ -818,7 +914,28 @@ A changed package selects each test file that read it or a package that depends 
 the dependencies the lock file lists, peer dependencies included. A package named `@types/...`
 holds type declarations, which no test loads, so a change of one selects the test files that
 read it and none through the packages that depend on it. A vitest step's own `vitest` package
-counts for every test file, and so does `.venv/` for a pytest step.
+counts for every test file, and so do the distributions that a pytest step's own process imports.
+
+**Python distributions.** The pytest process reads the `.dist-info` folder of every installed
+distribution for its entry points before any test file, and a test that asks `importlib.metadata`
+for all of them does the same. Such a scan of a folder counts for no distribution. What counts for
+a test file:
+
+- an import of a module of the distribution, by the test, by repository code it loads or by
+  another library, also when the module was in memory already;
+- a read of a file of the distribution, and a question for its metadata by name;
+- an import that found no module, `lock uv.lock`: a new distribution could answer it, so any added
+  or removed one selects the file.
+
+What the step's own process imports before the first test file counts for every test file: pytest,
+its loaded plugins, and each distribution that they depend on. A new distribution that depends on
+`pytest`, or that is one of a few known plugins that do not declare it, selects every test file,
+because pytest would load it.
+
+Three limits. A new plugin that neither declares `pytest` nor is a known one selects no file by
+itself. A library that looks for an optional module and goes on without it is matched by the name
+of that module alone. A trace that an older client wrote names no distribution, so the first
+`uv.lock` change after an upgrade selects every test file that read under `.venv/`.
 
 The main vitest process loads the config, its plugins, the reporters and the `globalSetup` files,
 and no trace holds those reads. So for a vitest step, the client reads these files on the laptop
@@ -861,13 +978,26 @@ MEASURED: a one-entry `package-lock.json` edit, one dev dependency moved from on
 another, ran the whole suite in full again.
 
 **What makes a test file partial.** A `worker_threads` Worker that a vitest test starts records
-its reads for that test file. So does a `node` child that the test starts directly with `spawn`,
-`execFile` or `fork`. The hook loads in each one through `NODE_OPTIONS` and confirms at once that
-it loaded, so the test file stays complete. A test file is still partial when:
+its reads for that test file. So does a `node` child that the test starts with `spawn`,
+`execFile` or `fork`. The hook loads in each one through `NODE_OPTIONS`, which the start adds
+again when a test setup removed it, and confirms at once that it loaded. So the test file stays
+complete. The same holds for the children of that child, and:
 
-- it starts a Worker with `eval: true` or `env: SHARE_ENV`, or a Worker or child whose
-  environment drops `NODE_OPTIONS`, because no hook confirms there;
-- it starts node under a shell, or through `npx` or `npm exec`;
+- `npm`, `npx`, `pnpm` and `corepack`, when the program is their node script;
+- `sh -c` of one plain `node` command, where simple quotes, a leading `exec` and `NAME=value` words
+  are allowed. When the shell forks to start it, Linux alone can prove the parent;
+- a shell script whose only work is to start one node program, in the forms that pnpm and npm write
+  to `node_modules/.bin`, or `exec node <file> "$@"`. The script file is a read of the test file too.
+
+Such a child also records the files that its modules resolve through, with their `package.json`
+files. That needs Node 22.15 or later, and an older one makes the test file partial. A test file
+is still partial when:
+
+- it starts a Worker with `eval: true` or `env: SHARE_ENV`, or a child through a shell command that
+  clears `NODE_OPTIONS`, because no hook confirms there;
+- a node child gives no sign that the hook loaded, runs with an option that loads code the hook
+  does not see, such as `--require`, `--loader` or `--env-file`, loads a native addon, or registers
+  a module loader, as `tsx` does;
 - it starts another program, such as `bash` or `git`, that may read repository files;
 - under vitest's `isolate: false`, it may reach a live Worker or child that an earlier test file
   started, with the reason `shared worker`;
@@ -953,7 +1083,8 @@ its list of files. A resumed step runs its test files less those whose last ledg
 `pass`, as file arguments. It runs every test file that failed or was still running in its own
 ledger, and every file of a step it never started, and it never reads another branch's record to
 decide what it owes. A step that failed in the stopped run is never counted as passed on the
-resume. A fresh gate narrows a `narrow=failed` step only by the newest complete record of the
+resume. A test file that passed before the stop has no trace. When it or a path it read differs
+from its last pass, its reads are unknown, so the next gate runs it once more. A fresh gate narrows a `narrow=failed` step only by the newest complete record of the
 same branch. With none, or on a detached HEAD, the step runs in full, and `devbox verify --plan`
 says why. `devbox result` still falls back to the newest record of any branch. MEASURED: a vitest 2 release ignored an `--exclude` from the command line in
 a project that set its own `exclude`, and ran every passed file again. Every file of such a
@@ -1022,7 +1153,8 @@ a service's exports, such as a URL derived from the database URL a service sets.
 workspace and under the private dir with `--local`. The runner writes a ledger `step` line for
 each step itself, and for a `runner=` step it adds the ledger plug-in on the command line, so a
 project changes no test configuration. A plan in which one step runs streams that step's
-output. With several, the log of each failed step follows the summary. The runner sends each
+output. With several, the log of each failed step, and of each step with a flaky file, follows the
+summary. The runner sends each
 step's trace back on the same output, gzipped in base64 lines that the client keeps off the
 terminal, so the host stores nothing. The last line is the verdict:
 
@@ -1036,14 +1168,27 @@ A gate whose record does not carry ends in `devbox: incomplete (run <run-id> doe
 `stopped by SIGTERM`, `stopped by SIGINT`, `cancelled by a newer gate of this checkout`,
 `stopped by the watchdog on <target>: <reason>` or `OOM-killed on <target>`.
 
-A gate whose every step passed, and whose synced files changed while it ran, ends in this last
-line and exits 0:
+**An edit during a gate.** A gate on a target runs the files the sync sent, and its results are
+stored for that content. The client hashes the files again after the sync. When one differs from
+the plan, or was written since the sync began, it plans the new content and syncs again, at most
+three times. A tree that still changes runs as synced and stores nothing. So does a gate whose
+`.devbox/config.env` or `.devbox/steps` changed in that window. An edit after the sync changes no
+result: the gate's record is complete and carries, and the next gate runs only what read the edited
+files. When every step passed, the last line is this one, and the gate exits 0:
+
+```
+devbox: incomplete (run <run-id> passed on the files it synced, and <n> of them changed while it ran)
+```
+
+A gate with `--local` reads the live tree. There each step and test file that read an edited path
+keeps no pass, and every other one does. When a step that ran read one, the record does not carry,
+and the last line is:
 
 ```
 devbox: incomplete (run <run-id> does not carry: files changed while it ran)
 ```
 
-That result does not describe the files on disk, so a caller that reads the output takes only
+Neither result describes the files on disk, so a caller that reads the output takes only
 `devbox: green (` as a pass. A caller that reads the exit code sets `DEVBOX_STRICT_TREE=1`, and
 the same gate exits 13 (**Exit codes**).
 
@@ -1077,10 +1222,81 @@ returned, as the gate of one command returned it before `.devbox/steps`.
 **The record.** Every gate writes `<git common dir>/devbox/records/<run-id>.record`, plain
 text with one field per tab, beside `<run-id>.files`, the list of hashed files, and
 `<run-id>.log`, the gate's output. The 200 newest records stay. A cancelled, stopped or killed
-gate, and one during which a synced file changed, writes `complete 0` and the verdict's reason
-in a `reason` line, and nothing carries from it. A step's mode is `full`, `narrowed`,
+gate, and one whose verdict says that it does not carry, writes `complete 0` and the verdict's
+reason in a `reason` line, and no step carries from its record. A step's mode is `full`, `narrowed`,
 `selected` or `shard`. `selected` is also the mode of a step that carried because no test read
 a changed file. A shard ran a part of its step by design, so nothing ever carries, narrows or selects from it.
+
+The record also says why each step ran. These lines follow the `step` and `file` lines:
+
+| Line | Fields |
+|---|---|
+| `plan` | the step, then `carried`, `selected`, `narrowed` or `full`, the reason, and the first input that differs, or `none` |
+| `why` | the step, a selected test file, its reason, and the path that selected it, or `-` |
+| `tree` | the sha256 of the hashed file list, equal for two gates of one content |
+| `edited` | the count of the files that changed after the sync, only when there are any |
+
+The reason of a `selected` or `narrowed` step counts its files by reason, as
+`changed=2,read=10`. A `why` line has the reasons of `--plan`, with `no-trace` for `no trace`, and
+`runner-config`. The reasons of the other plans:
+
+| Reason | When |
+|---|---|
+| `pass`, `stored-pass`, `no-change`, `empty-shard` | carried: a record's pass, a stored pass, no test read a changed file, or a shard with no file |
+| `flag`, `always` | `DEVBOX_RERUN=full` or its flags, or `rerun=always` |
+| `no-pass`, `no-map` | the step has no earlier pass, or its map is absent or cannot be read |
+| `step-line`, `config`, `client-version`, `forward`, `setup` | that part of the key differs from the nearest pass |
+| `runner-config` | the runner's own configuration changed |
+| `lock-unmapped`, `main-process-package` | a lock file change with no package, or one the main vitest process can load |
+| `failed`, `crash` | the newest result failed, for a runner step with no failed file named |
+| `inputs`, `shared-inputs`, `inputs-all` | an input changed, a shared input changed, or a step with no learned inputs saw any change |
+
+`devbox waste [--days <n>] [--step <name>]` sums the step-seconds of the records of the last `<n>`
+days, 7 without the option, over every worktree. It prints one line per plan and reason, per plan
+and per step, the largest first, with the seconds, the share and the count of gates. A step of a
+record with no `plan` line counts as `unknown`. Then it prints each gate that ran a step again on
+the content an earlier gate had run it on, with the seconds of those steps. Only the 200 newest
+records exist, and a line says when they do not reach back the whole period. `--json` prints the
+same as one object: `days`, `since`, `oldest_record`, `gates`, `seconds`, `full_test_seconds`,
+`steps`, `plans`, `reasons`, `rerun_seconds` and `reruns`.
+
+A `file` line of a flaky test file has the state `flaky` and one more field, `fail`, the result of
+its first pass.
+
+`devbox flaky [--days <n> | --run <run-id>] [--json]` lists the flaky test files of the records of
+the last `<n>` days, 7 without the option, or of one run, with the count of each.
+
+**The reach of a path.** `devbox reach <path>...` prints how many test files of each runner step
+read a path, from the newest map of each step:
+
+```
+6 lib/all.txt  web 4  api 2
+```
+
+A path that the step's own process read counts for every test file of the step. A folder counts the
+test files that listed it. `--branch <name>` counts only the passes that branch wrote, from the pass
+store. With no map the command exits 1 with
+`no devbox test map under <dir>: run the gate once`.
+
+`devbox reach --hubs [--step <name>]` prints for each step the median count of paths per test file,
+its hubs, and its test files by the paths they read. A hub is a path that more than half of the
+test files of the step read, and at least two of them. No setup folder is a hub.
+
+`devbox reach --hubs --save` writes the count of test files and the hubs of each step to
+`.devbox/reach.json`, a file to commit. `devbox reach --hubs --check` compares the newest maps with
+it. It is red for two reasons:
+
+- a saved hub has more readers, and gained more of them than the step gained test files;
+- a path that is not saved is a hub now.
+
+A step with no map or no saved entry is green, with one line that names it. When the checkout holds
+`.devbox/reach.json`, a full `devbox verify` runs this check after it writes the maps, as the step
+`reach-budget` of its record and verdict. A red one exits 1. The gate keeps the hubs it read as
+`<run-id>.reach` beside its record. A later gate that carries a step from that run reads them there,
+because the newest map can hold the reads of other content, such as those of an edit since taken
+back. With no such file it reads the newest map. `--plan` never runs the check, a gate with `--step`,
+`--file` or `--failed` skips it, and a gate with `CI` set, or with no map, skips it with one line. A
+project step may not have that name while the file exists.
 
 The ledger names a test file's runner, not its step. When several steps of that runner ran, the
 record gives the file to the steps whose plan names it, else to the steps whose `dir=` is the
@@ -1100,7 +1316,7 @@ come for a complete and an incomplete record alike. `--log <step>` prints the sa
 `result` and `untraced` lines are left out. `--json` prints the whole record as one
 JSON object on one line: `run`, `at`, `client`, `branch`, `commit`, `target`, `scope`,
 `complete`, `steps`, each with `name`, `key`, `outcome`, `seconds`, `code`, `mode` and
-`failed_files`, and `unfinished_files`, each with `step` and `path`. The unfinished files are a
+`failed_files` and `flaky_files`, and `unfinished_files`, each with `step` and `path`. The unfinished files are a
 key of their own, because a stopped gate has no step line for the step that still ran. A landing script reads these and parses no text.
 
 **Probing another revision.** `devbox probe <rev>` checks `<rev>` out in a worktree at
@@ -1152,14 +1368,18 @@ Both forms take one lock per repository. By default a second probe is refused at
 still holds it.
 
 **CI runs the same steps file.** `devbox ci matrix` prints the GitHub Actions matrix of
-`.devbox/steps`, one entry per step and one per shard of a step with `shards=`:
+`.devbox/steps`, one entry per step and one per shard of a step with `shards=`. GitHub refuses a
+matrix of more than 256 jobs, so the steps with no runner whose names share the part before the
+first `:` are one entry, such as `typecheck:*`. A prefix with one step keeps the name of the step.
+So does each step of a prefix that a runner step has too, or of which `DEVBOX_CI_APART`, step names
+separated by spaces, holds one:
 
 ```
-{"include":[{"step":"lint","shard":"1/1"},{"step":"test","shard":"1/4"},{"step":"test","shard":"2/4"},...]}
+{"include":[{"step":"typecheck:*","shard":"1/1"},{"step":"lint","shard":"1/1"},{"step":"test","shard":"1/4"},{"step":"test","shard":"2/4"},...]}
 ```
 
 A CI job runs `devbox verify --local --step <step> --shard <i>/<n>` per entry. `--shard` takes
-one `--step` of a runner step and runs shard `<i>` of `<n>` of its test files. `--shard 1/1`, the one entry of a step with no runner, runs that whole step. A shard carries
+one `--step` of a runner step and runs shard `<i>` of `<n>` of its test files. `--shard 1/1`, the one entry of a step with no runner and of a group, runs all of it. A shard carries
 or selects inside its part as the whole step would. The shards are disjoint and together hold
 every test file. The client splits them by the seconds the records
 give each file, longest first, each to the shard with the least time so far, and by path when
@@ -1865,8 +2085,8 @@ Every input is optional:
 | `client-from` | the root `package.json`, else the root `pyproject.toml` | the package file that holds the pin |
 | `prepare` | none | a shell command run in the setup job and in each step job before devbox, for system packages such as jq or a JDK, or a `git config` |
 | `runs-on` | `ubuntu-latest` | the runner label of every job |
-| `runners` | `{}` | a JSON object of step name to runner label, such as `{"test": "ubuntu-latest-8-cores"}`; a step it does not name runs on `runs-on` |
-| `skip-steps` | none | step names, separated by spaces, that the matrix leaves out. A name that no step holds fails the run |
+| `runners` | `{}` | a JSON object of step name to runner label, such as `{"test": "ubuntu-latest-8-cores"}`; a step it does not name runs on `runs-on`. It may name a group, `typecheck:*`; a step of a group that it names gets a job of its own, and so does each other step of that group |
+| `skip-steps` | none | step names, separated by spaces, that the matrix leaves out, or a name that ends in `*` for each step that starts with the rest. The other steps of a group that loses one get a job each. A name that no step holds fails the run |
 | `timeout-minutes` | 30 | the time limit of the setup job and of each step job |
 
 ```yaml
@@ -1955,13 +2175,20 @@ creates a `.devbox.env`, so the client takes the local path before it reaches ss
 | `devbox verify` | Plans the steps of `.devbox/steps` (**The steps of a gate**), and cancels this checkout's older gate. Then it waits in the queue of every eligible target (**Choosing a target**), holding a free lane of this worktree on each, and on the first that grants syncs the tree, runs `DEVBOX_SETUP` and every step that does not carry there, writes the record, and exits with the code of the first failed step. A gate whose every step carries asks no host. | Every gate run. This is the default path. |
 | `devbox verify --target <name>` | The same, on one target: a name from `DEVBOX_TARGETS`, a rented VM among them, or `runpod` for this checkout's ready pod. | You want one target, to compare two or to warm a workspace. |
 | `devbox verify --full`, `--changed`, `--fresh` | Sets `DEVBOX_RERUN` for this run: `--full` carries, narrows and selects nothing and traces every step again, `--changed` does whatever the config says. `--fresh` is `--full`, and discards the ledger of a stopped gate instead of resuming it. | A landing that wants every test file from one run, or a check after a host redeploy. |
-| `devbox verify --step <name>` | Runs only the named steps; repeat it for more. The record is partial and never makes the gate green. | A CI shard. |
+| `devbox verify --step <name>` | Runs only the named steps; repeat it for more. A name that ends in `*`, such as `--step 'typecheck:*'`, is every step that starts with the rest. The record is partial and never makes the gate green. | A CI shard. |
+| `devbox verify --file <path>` | Runs exactly that test file, in the step that owns it, whatever carries; repeat it for more. The path is relative to the checkout root. A path that no runner step owns exits 2. `--step` beside it adds steps. The record is partial, and no carry reads it as a pass of the step. | You wrote or changed one test. |
+| `devbox verify --failed` | Runs the failed and the unfinished test files of the newest record of this branch, and its failed steps with no runner. A runner step that failed and named no file runs as a whole. With nothing to run it says so and exits 0. | After a red gate, when you fixed the cause. |
 | `devbox verify --step <name> --shard <i>/<n>` | Runs shard `<i>` of `<n>` of one runner step's test files, split by the seconds the records give each file. A pytest step's test files are the files its pytest collects: with `--local` the client asks it before the plan, and on a target the step runner asks it in the workspace. The record is partial. | A CI job of `devbox ci matrix`. |
-| `devbox verify --plan` | Prints what each step would do, `carry`, `narrow <n> files`, `select <n> files` or `run`, and why, with one line per test file and its reason under a step that narrows or selects. Nothing runs and no host is asked. | Before a run, to see why a step runs or carries. |
+| `devbox verify --plan` | Prints what each step would do, `carry`, `narrow <n> files`, `select <n> files` or `run`, and why, with one line per test file and its reason under a step that narrows or selects. Nothing runs and no host is asked. With `--json` it prints a JSON list with one object per step: `step`, `action` (`carry`, `narrow`, `select` or `run`), `plan`, `reason` and `firstDiff` as the `plan` line of the record has them, and `files`, each with its `path`, `reason` and `firstDiff`. | Before a run, to see why a step runs or carries. |
 | `devbox result [--failed-steps \| --failed-files [<step>] \| --log <step> \| --json]` | Prints this checkout's newest record, one line per step with its outcome, seconds and code, then the verdict; or its failed steps or failed test files, one per line, the unfinished test files after the failed ones with the suffix ` (unfinished)`; or the saved log of one step; or the whole record as one JSON object. Exit 1 when there is no record. | A landing script that needs the failed steps and files, or the log of a step that failed. |
 | `devbox probe [--local] <rev>` | Runs each failed test file of the newest record at `<rev>`, in a temporary worktree, through `devbox run` or here with `--local`, and prints `probe <step> <path> pass\|fail` per file. | A landing script that must tell a failure the branch made from one `<rev>` already had. |
 | `devbox probe --record [--local] [--from <worktree>] [--wait <s>] <files...>` | Runs the named failed test files in the current checkout, with no worktree, through `devbox run` or here with `--local`. Prints `probe <step> <path> pass\|fail` per file, then the `verify: failures {json}` line when a file fails. `--from` names the checkout whose newest record and steps file give each file its step. `--wait` waits that many seconds for the lock of another probe. | A landing script that runs the failed files of a gate again in a detached worktree of the merged base. |
-| `devbox ci matrix` | Prints the GitHub Actions matrix of `.devbox/steps`: one entry per step, and one per shard of a step with `shards=`. | The CI workflow's first job. |
+| `devbox why <step> [<test file>]` | Prints the nearest stored pass of the step, or of one of its test files: its branch, run and target, and the paths whose content differs here (**The pass store**). Runs nothing. | A test ran, or carried, and you want to know why. |
+| `devbox waste [--days <n>] [--step <name>] [--json]` | Prints the step-seconds of the gates of the last `<n>` days, 7 without the option, by plan and reason, by plan and by step, and the steps that ran twice on one content. | To find what your gates spend their time on. |
+| `devbox flaky [--days <n> \| --run <run-id>] [--json]` | Prints the test files that passed only on a retry, with their counts. | A gate was green and named a flaky file. |
+| `devbox reach [--branch <name>] <path>...` | Prints how many test files of each step read each path (**The reach of a path**). | Before you edit a shared file, or when one edit runs many tests. |
+| `devbox reach --hubs [--step <name>] [--branch <name>]` | Prints the paths that most test files of a step read, and what each test file reads. `--save` writes them to `.devbox/reach.json`, and `--check` compares with it. | To find the import that makes every test run. |
+| `devbox ci matrix` | Prints the GitHub Actions matrix of `.devbox/steps`: one entry per step, one per shard of a step with `shards=`, and one for the steps with no runner of one prefix. | The CI workflow's first job. |
 | `devbox ci cache` | Prints the CI cache key and paths of the setup as one JSON object (**The setup of a local gate**). | The CI workflow's first job, for its setup job and its step jobs. |
 | `devbox setup` | Runs `DEVBOX_SETUP` on this machine, with the setup skip and the key of `devbox verify --local`, and no step. Exits with the setup's status. | The CI workflow's setup job, before it saves the cache. |
 | `devbox cancel` | Cancels this checkout's running gate, on this machine and on its target. The cancelled gate exits 14. Exit 1 when no gate of this checkout runs. | A gate you started by mistake. |
@@ -2317,13 +2544,13 @@ gate of its checkout cancelled.
 | 10 | The watchdog on the target stopped this gate: it ran past `DEVBOX_GATE_MAX_SECONDS`, or its workspace used under 5% of one core for `DEVBOX_GATE_STALL_SECONDS`. The message names the reason. This is not a test result. Do not rerun the gate unchanged. `devbox-pool` exits 79 with the reason on stderr, and the client maps that pair to 10. |
 | 11 | The pool on the target lost this gate's queue ticket and could not write it again, so the gate did not run. This is not a test result. The pool's state directory on the host is gone or not writable: run `devbox doctor`. `devbox-pool` exits 78 with a `lost its queue ticket` line on stderr, and the client maps that pair to 11. A ticket the pool CAN write again comes back with its place in line, and the gate waits on (`docs/pool.md` section 3.5). |
 | 12 | The pool on the granted target released the grant because the gate did not start within `DEVBOX_HOLD_PREP_SECONDS`, on two tries. The sync and the setup run under the grant, and took longer. The first release does not exit: the run queues once more, and the sync and the setup it finished make that target warm for the second try. The gate did not run. This is not a test result. The lane is warm after the second try too. `devbox-pool` exits 80 with a `released the grant: no go within` line on stderr, and the client maps that pair to 12. |
-| 13 | Only with `DEVBOX_STRICT_TREE=1`: every step passed, and the synced files changed while the gate ran. The last line is `devbox: incomplete (run <run-id> does not carry: files changed while it ran)`. This is not a test result. Run the gate again on the files as they are now. |
+| 13 | Only with `DEVBOX_STRICT_TREE=1`: every step passed, and the synced files changed while the gate ran. The last line begins with `devbox: incomplete (` (**An edit during a gate**). The files on disk are not the ones that passed. Run the gate again on the files as they are now. |
 | 14 | A newer `devbox verify` of this checkout, or `devbox cancel`, cancelled this gate. This is not a test result. When the `cancel` verb stopped the gate on its target, `devbox-pool` exits 79 with `devbox-pool: the cancel verb stopped this gate: <reason>` on stderr, or, from a host that predates that line, `devbox-pool: the watchdog stopped this gate: cancelled by a newer gate of this checkout`, and the client maps either pair to 14. |
 | 75 | The pool on the host gave up waiting for tokens and ran nothing. Passed through from `devbox-pool`. |
 
 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 and 75 are devbox's own: 75 from the pool on the host, the
 rest from this client. A steps file that breaks a rule of `dir=`, `shards=`, `requires=`, `memory=`, `workers=` or `cgroup=`, a
-`--shard` that is not `<i>/<n>` with one `--step` of a runner step (or `1/1` of any step), a refused `DEVBOX_SERVICES`,
+`--shard` that is not `<i>/<n>` with one `--step` of a runner step (or `1/1` of a step or a group with no runner), a `--file` that no runner step owns, `--failed` on a detached HEAD, a refused `DEVBOX_SERVICES`,
 `DEVBOX_SERVICE_ENV`, `DEVBOX_WORKER_MEMORY` or `DEVBOX_STEP_MEMORY`, a `--setup` or `--no-setup` without `--local`, and a `--local` gate that declares services on a
 machine with no docker each exit 2 before any target is asked. Every other non-zero code belongs to the project's gate. A gate that exits 79
 of its own prints no watchdog line, so its 79 passes through as the gate's code, and a gate's
@@ -2408,7 +2635,7 @@ The operator's commands on a host have codes of their own. No client runs them.
 | `devbox-runner drain wait [<seconds>]` | no gate runs on the host | the drain was lifted while it waited, or the pool gave no answer 12 times in a row | a usage error, or a host that is not drained | | | | a gate still runs after the seconds; the host stays drained |
 | `./deploy restart <target> --yes` | restarted and back in service, or kept drained when it was drained before | a step failed on the host, or the health line does not read `ok` after the undrain | a refusal | the host did not answer ssh, before the restart or after the reboot | `--yes` is missing, and nothing changed | the host did not go idle within `--timeout`, and it stays drained | |
 
-### `devbox result`, `devbox probe`, `devbox ci` and `devbox setup`
+### `devbox result`, `devbox why`, `devbox waste`, `devbox flaky`, `devbox reach`, `devbox probe`, `devbox ci` and `devbox setup`
 
 These read the records, the steps file or the config and run no gate of their own, so strict
 mode does not apply to them.
@@ -2416,6 +2643,10 @@ mode does not apply to them.
 | Command | 0 | 1 | 2 |
 |---|---|---|---|
 | `devbox result` | printed | no record, or no saved log of that step | a usage error, or a directory outside a git checkout |
+| `devbox why` | a stored pass was found, whether it matches or not | no stored pass, or `CI` is set | a usage error, an unknown step, a test file of a step with no `runner=`, or a directory outside a git checkout |
+| `devbox waste` | printed | no record in the period: `no gate record since <date> under <dir>` | a usage error, or a directory outside a git checkout |
+| `devbox flaky` | printed, also with no flaky file | no record in the period, or no record of that run | a usage error, or a directory outside a git checkout |
+| `devbox reach` | printed, saved, or the check is green | no map, or the check is red | a usage error, a step with no `runner=`, a `.devbox/reach.json` that is missing for `--check` or cannot be read, or a directory outside a git checkout |
 | `devbox probe <rev>` | every file ran, whatever its outcome, or no step failed | no record, or a file could not run | a usage error, a revision that names no commit, or a directory outside a git checkout |
 | `devbox probe --record <files...>` | every file passed | a file failed, and the last stdout line is `verify: failures {json}` | it could not run: a usage error, no file, a file the record does not name as failed, no record, a lock that another probe holds, or a run that ended before a file |
 | `devbox ci matrix` | printed | | a usage error, a directory outside a git checkout, or a steps file that is missing, broken or names no step |

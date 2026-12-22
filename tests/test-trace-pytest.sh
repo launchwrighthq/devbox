@@ -398,7 +398,7 @@ assert_fail "4.0.1 D3a: a program under .venv/ gives its test file no setup line
 assert_eq "tests/test_i.py
 tests/test_k.py
 tests/test_l.py" "$(awk -F '\t' '$1 == "partial" { print $2 }' "$L" | sort -u)" "only the tests whose children may read the repository are partial"
-assert_ok "a read under .venv/ is a setup line with the .venv/ folder, since no Python package is named" \
+assert_ok "a read under .venv/ that no distribution installed is a setup line with the .venv/ folder" \
   has "$L" setup tests/test_h.py .venv/
 assert_fail "a read under .venv/ leaves no read line" grep -q $'^\\(read\\|list\\)\t.*\t.venv/' "$L"
 assert_fail "a read outside the repository root is dropped" grep -q 'outside.txt' "$L"
@@ -440,6 +440,125 @@ python3 "$TMP/trace-driver.py" "$TOOLS" "$F" off >"$TMP/off.out" 2>&1 || rc=$?
 assert_eq "0" "$rc" "the driver runs with DEVBOX_TRACE_DIR unset"
 assert_eq "none" "$(sed -n 's/^tracer=//p' "$TMP/off.out")" "with DEVBOX_TRACE_DIR unset no trace starts"
 assert_eq "0" "$(sed -n 's/^registered=//p' "$TMP/off.out")" "with DEVBOX_TRACE_DIR and DEVBOX_LEDGER unset the plugin registers nothing"
+
+# ── the distributions a test file imported ───────────────────────────────────
+#
+# pytest opens the metadata of every installed distribution at each start, to
+# find its plugins. A trace that counts those reads selects every test file for
+# any change of the lock file, and one that misses an import carries a test
+# file over the new version of a library it runs on.
+
+D="$TMP/dists"
+SITE="$D/.venv/lib/python3/site-packages"
+mkdir -p "$D/.devbox" "$D/tests" "$SITE"
+: >"$D/.devbox/config.env"
+# dist <name> <version> <file>...: one installed distribution, its files
+# already written, with the RECORD its installer leaves.
+dist() {
+  local name="$1" info="$SITE/$1-$2.dist-info" file
+  shift 2
+  mkdir -p "$info"
+  printf 'Metadata-Version: 2.1\nName: %s\nVersion: 1.0\n' "$name" >"$info/METADATA"
+  printf '[pytest11]\nx_%s = nowhere_%s\n' "$name" "$name" >"$info/entry_points.txt"
+  for file in "$@"; do printf '%s,sha256=x,1\n' "$file"; done >"$info/RECORD"
+  printf '%s-1.0.dist-info/RECORD,,\n' "$name" >>"$info/RECORD"
+}
+module() { mkdir -p "$(dirname "$SITE/$1")"; printf '%s\n' "${@:2}" >"$SITE/$1"; }
+module _pytest/__init__.py ''
+module _pytest/outcomes.py 'def importorskip(name):' '    try:' '        return __import__(name)' '    except ImportError:' '        return None'
+module _pytest/loader.py 'import importlib.metadata' 'def scan():' '    return [ep for d in importlib.metadata.distributions() for ep in d.entry_points]' \
+  'def load(name):' '    return __import__(name)'
+dist pytest 1.0 _pytest/__init__.py _pytest/outcomes.py _pytest/loader.py
+module plug.py 'import plugdep'; dist pytest_plug 1.0 plug.py
+module plugdep.py ''; dist plug.dep 1.0 plugdep.py
+module yamlish/__init__.py 'import lazy'; dist PyYamlish 1.0 yamlish/__init__.py
+module lazy.py 'def go():' '    import undeclared' '    return undeclared'; dist Lazy_Lib 1.0 lazy.py
+module undeclared.py ''; dist undeclared 1.0 undeclared.py
+module withdata/__init__.py ''; module withdata/table.txt 'x'; dist withdata 1.0 withdata/__init__.py withdata/table.txt
+module skipped.py ''; dist skipped 1.0 skipped.py
+module versioned.py ''; dist versioned 1.0 versioned.py
+module spec_only.py ''; dist spec-only 1.0 spec_only.py
+module optional.py 'try:' '    import not_installed' 'except ImportError:' '    pass'; dist optional 1.0 optional.py
+module norecord.py ''; mkdir -p "$SITE/norecord-1.0.dist-info"
+module ns/one.py ''; dist ns_one 1.0 ns/one.py
+module ns/two.py ''; dist ns_two 1.0 ns/two.py
+module '_virtualenv.py' ''
+module never.py ''; dist never 1.0 never.py
+
+T_D() { printf '%s\n' "${@:2}" >"$D/tests/test_$1.py"; }
+T_D none 'def go():' '    pass'
+T_D scan 'import importlib.metadata as m' 'def go():' '    assert [d.metadata["Name"] for d in m.distributions()]' '    assert list(m.entry_points())'
+T_D list 'import os, _virtualenv' 'def go():' '    os.listdir(os.path.dirname(_virtualenv.__file__))'
+T_D direct 'import helper' 'def go():' '    pass'
+T_D second 'from helper import yamlish' 'def go():' '    pass'
+T_D lazy 'import lazy' 'def go():' '    lazy.go()'
+T_D data 'import os, sys' 'def go():' '    open(os.path.join(os.environ["TRACE_TEST_SITE"], "withdata", "table.txt")).read()'
+T_D metadata 'import os, sys' 'def go():' '    open(os.path.join(os.environ["TRACE_TEST_SITE"], "never-1.0.dist-info", "METADATA")).read()'
+T_D skip 'from _pytest.outcomes import importorskip' 'def go():' '    importorskip("skipped")' '    importorskip("absent")'
+T_D version 'import importlib.metadata as m' 'def go():' '    m.version("Versioned")'
+T_D find 'import importlib.util' 'def go():' '    assert importlib.util.find_spec("spec_only")'
+T_D absent 'import importlib' 'def go():' '    try:' '        importlib.import_module("absent")' '    except ImportError:' '        pass'
+T_D optional 'import optional' 'def go():' '    pass'
+T_D norecord 'import norecord' 'def go():' '    pass'
+T_D ns 'import ns.two' 'def go():' '    pass'
+printf 'import yamlish\n' >"$D/tests/helper.py"
+
+cat >"$TMP/dist-driver.py" <<'PY'
+import os
+import sys
+
+tools, proj, with_site = sys.argv[1:4]
+site = os.environ["TRACE_TEST_SITE"]
+if with_site == "site":
+    sys.path.insert(0, site)
+sys.path[:0] = [tools, os.path.join(proj, "tests")]
+if with_site == "site":
+    import _pytest.loader  # noqa: E402
+    import _pytest.outcomes  # noqa: E402
+import devbox_ledger  # noqa: E402
+
+tracer = devbox_ledger._TRACER
+if with_site == "site":
+    # The session: the entry point scan, then one plugin.
+    assert _pytest.loader.scan()
+    _pytest.loader.load("plug")
+for name in sys.argv[4:]:
+    path = os.path.join(proj, "tests", "test_%s.py" % name)
+    previous = tracer.enter(path)
+    __import__("test_" + name).go()
+    tracer.leave(previous)
+    tracer.ran.add(path)
+tracer.write(os.environ["DEVBOX_TRACE_DIR"], proj, None)
+PY
+export TRACE_TEST_SITE="$SITE"
+# dists <lines file> <owner>: the setup folders of one owner, on one line.
+dists() { awk -F '\t' -v o="$2" '$1 == "setup" && $2 == o { sub(/^\.venv\/site-packages\//, "", $3); print ($3 == "" ? "(none)" : $3) }' "$1" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }
+rc=0
+DEVBOX_TRACE_DIR="$TMP/trace-dists" python3 "$TMP/dist-driver.py" "$TOOLS" "$D" site \
+  none scan list direct second lazy data metadata skip version find absent optional norecord ns 2>"$TMP/dists.err" || rc=$?
+assert_eq "0" "$rc" "the distribution driver runs: $(tail -3 "$TMP/dists.err")"
+LD="$TMP/dists.lines"
+joined "$TMP/trace-dists" >"$LD"
+assert_eq "plug-dep/ pytest-plug/ pytest/" "$(dists "$LD" -)" "the session names pytest, a loaded plugin and what the plugin imports, and no scanned distribution"
+assert_eq "" "$(dists "$LD" tests/test_none.py)" "a test file that imports no library names no distribution"
+assert_eq "" "$(dists "$LD" tests/test_scan.py)" "a scan of every distribution's metadata counts for no distribution"
+assert_eq "" "$(dists "$LD" tests/test_list.py)" "a listing of the site folder counts for no distribution"
+assert_eq "lazy-lib/ pyyamlish/ undeclared/" "$(dists "$LD" tests/test_direct.py)" \
+  "an import through a repository module names the distribution, and each one it uses"
+assert_eq "lazy-lib/ pyyamlish/ undeclared/" "$(dists "$LD" tests/test_second.py)" "a module-cache hit names the same distributions"
+assert_eq "lazy-lib/ undeclared/" "$(dists "$LD" tests/test_lazy.py)" "an import inside a library function names the undeclared distribution"
+assert_eq "withdata/" "$(dists "$LD" tests/test_data.py)" "a read of a distribution's data file names it"
+assert_eq "never/" "$(dists "$LD" tests/test_metadata.py)" "a direct read of a distribution's metadata names it"
+assert_eq "?/ pytest/ skipped/" "$(dists "$LD" tests/test_skip.py)" "importorskip names the module it found, and marks the one it did not find"
+assert_eq "versioned/" "$(dists "$LD" tests/test_version.py)" "importlib.metadata.version names its one distribution"
+assert_eq "spec-only/" "$(dists "$LD" tests/test_find.py)" "find_spec names the distribution it found"
+assert_eq "?/" "$(dists "$LD" tests/test_absent.py)" "an import that repository code tries and that fails leaves the unknown mark"
+assert_eq "not-installed/ optional/" "$(dists "$LD" tests/test_optional.py)" "an import that a library tries and that fails names the missing distribution"
+assert_eq ".venv/" "$(dists "$LD" tests/test_norecord.py)" "a module of a distribution with no RECORD stands for every package"
+assert_eq "ns-two/" "$(dists "$LD" tests/test_ns.py)" "a module of a shared namespace folder names its own distribution only"
+DEVBOX_TRACE_DIR="$TMP/trace-nosite" python3 "$TMP/dist-driver.py" "$TOOLS" "$D" none absent 2>/dev/null
+joined "$TMP/trace-nosite" >"$TMP/nosite.lines"
+assert_eq ".venv/" "$(dists "$TMP/nosite.lines" tests/test_absent.py)" "an interpreter with no site folder of the project names no distribution"
 
 # ── a real pytest with pytest-xdist, when one is importable ──────────────────
 
@@ -513,9 +632,10 @@ PYF
   real plain -p no:xdist; rc=$?
   assert_eq "0" "$rc" "real pytest, no xdist: the fixture passes"
   [ "$rc" = 0 ] || tail -5 "$TMP/plain.out"
-  assert_eq "$(cat "$TMP/two.lines")" "$(cat "$TMP/plain.lines")" \
+  # xdist loads its own libraries, so the session's distributions differ.
+  assert_eq "$(grep -v $'^setup\t-\t' "$TMP/two.lines")" "$(grep -v $'^setup\t-\t' "$TMP/plain.lines")" \
     "real pytest: two workers and one process record the same lines"
-  assert_eq "$(cat "$TMP/one.lines")" "$(cat "$TMP/plain.lines")" \
+  assert_eq "$(grep -v $'^setup\t-\t' "$TMP/one.lines")" "$(grep -v $'^setup\t-\t' "$TMP/plain.lines")" \
     "real pytest: one worker and one process record the same lines"
 fi
 

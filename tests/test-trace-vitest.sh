@@ -202,7 +202,8 @@ assert_fail "section 5.4: deciding a child records no read of the paths it teste
 # of .git-common/. The shell of one plain command is judged by the command it
 # runs. A command string with any character of shell syntax stays partial,
 # because the words the hook splits are then not the words the shell runs: a
-# quote, a glob or a variable can name a repository file no word names.
+# glob or a variable can name a repository file no word names. A quoted word is
+# read as the shell reads it, so one that names a repository file is partial.
 # esbuild's service binary under node_modules/ stays partial, with no word
 # that names a repository file: its build() reads entry files inside the
 # binary, where the hook sees nothing. A script there stays partial too.
@@ -469,7 +470,7 @@ if (mode === 'handoff') {
   set('src/c-npx.test.mjs');
   child('c-npx', spawnSync(path.join(fakebin, 'npx'), ['data/npx.txt']));
   set('src/c-grand.test.mjs');
-  child('c-grand', spawnSync(process.execPath, ['src/mid.mjs', 'data/grand.txt'], { env: { ...bare, DEVBOX_TEST_HOOK_OPTIONS: hookOptions } }));
+  child('c-grand', spawnSync('sh', ['-c', 'NODE_OPTIONS= node src/mid.mjs data/grand.txt'], { env: { ...bare, DEVBOX_TEST_HOOK_OPTIONS: hookOptions } }));
   const parentLeak = ['DEVBOX_TRACE_OWNER', 'DEVBOX_TRACE_TOKEN', 'DEVBOX_TRACE_PARENT'].some((k) => k in process.env);
   say(`leak parent ${parentLeak}`);
 } else if (mode === 'shared-worker') {
@@ -526,30 +527,24 @@ assert_eq "$(awk -F'\t' '$1 == "partial" && NF == 4' <<<"$TH" | wc -l)" \
 assert_ok "A1a: an eval Worker leaves the plain partial worker_threads" has_line "$TH" $'partial\tsrc/w-eval.test.mjs\tworker_threads'
 assert_ok "A1a: a SHARE_ENV Worker leaves the plain partial worker_threads" has_line "$TH" $'partial\tsrc/w-share.test.mjs\tworker_threads'
 assert_fail "A1a: a SHARE_ENV Worker records no read, because it has no owner" grep -qF 'data/share.txt' <<<"$TH"
-assert_ok "A1a: a Worker whose env leaves out NODE_OPTIONS gets a tokened partial" \
-  test -n "$(token_of "$TH" src/w-noopts.test.mjs worker_threads)"
-assert_fail "A1a: and no covered line, because the hook never loaded there" grep -qP '^covered\tsrc/w-noopts\.test\.mjs\t' <<<"$TH"
-for f in w-eval w-share w-noopts; do
+assert_ok "A1a: a Worker whose env leaves out NODE_OPTIONS still loads the hook and confirms" \
+  confirmed "$TH" src/w-noopts.test.mjs worker_threads
+assert_ok "A1a: and its read is under the test file" has_line "$TH" $'read\tsrc/w-noopts.test.mjs\tdata/noopts.txt'
+for f in w-eval w-share; do
   assert_eq "worker_threads" "$(reasons "$RH" "src/$f.test.mjs")" "A1a $f: after the runner's rule the test file stays partial"
 done
-for c in c-fork:fork c-node:node c-path:path-node c-script:script; do
+for c in c-fork:fork c-node:node c-path:path-node c-script:script c-sh:sh-node c-npx:npx; do
   f="src/${c%%:*}.test.mjs"
   assert_ok "A2 ${c%%:*}: the node child's read is under the test file that started it" \
     has_line "$TH" $'read\t'"$f"$'\tdata/'"${c#*:}"'.txt'
   assert_ok "A2 ${c%%:*}: its tokened partial has a covered line of the same token" confirmed "$TH" "$f" child_process
   assert_eq "" "$(reasons "$RH" "$f")" "A2 ${c%%:*}: after the runner's rule the test file is complete"
 done
-assert_ok "A2: node under sh -c keeps the plain partial child_process" has_line "$TH" $'partial\tsrc/c-sh.test.mjs\tchild_process'
-assert_fail "A2: and its node records nothing for the test file" grep -qF 'data/sh-node.txt' <<<"$TH"
-assert_ok "A2: a node script named npx keeps the plain partial child_process" has_line "$TH" $'partial\tsrc/c-npx.test.mjs\tchild_process'
-assert_fail "A2: and confirms nothing" grep -qP '^covered\tsrc/c-npx\.test\.mjs\t' <<<"$TH"
 assert_ok "A2: a child the hook did not reach has a tokened partial" test -n "$(token_of "$TH" src/c-grand.test.mjs child_process)"
 assert_fail "A2: its node grandchild, which inherited the handoff, does not confirm in its place" \
   grep -qP '^covered\tsrc/c-grand\.test\.mjs\t' <<<"$TH"
 assert_fail "A2: and records nothing for the test file" grep -qF 'data/grand.txt' <<<"$TH"
-for f in c-sh c-npx c-grand; do
-  assert_eq "child_process" "$(reasons "$RH" "src/$f.test.mjs")" "A2 $f: after the runner's rule the test file stays partial"
-done
+assert_eq "child_process" "$(reasons "$RH" src/c-grand.test.mjs)" "A2 c-grand: after the runner's rule the test file stays partial"
 
 TR="$TMP/trace-shared"
 mkdir -p "$TR"
@@ -771,7 +766,7 @@ TS
       assert_eq "0" "$rc" "A5 real vitest $version $pool: the handoff run passes: $(grep -m1 -i error "$R/out")"
       RT="$(traces "$R/trace")"
       RR="$(resolve "$RT")"
-      for c in w:worker:worker_threads f:fork:child_process n:node:child_process; do
+      for c in w:worker:worker_threads f:fork:child_process n:node:child_process s:sh-node:child_process; do
         IFS=: read -r t data reason <<<"$c"
         assert_ok "A5 real vitest $version $pool: src/$t.test.ts holds the read of data/$data.txt" \
           has_line "$RT" $'read\tsrc/'"$t"$'.test.ts\tdata/'"$data"'.txt'
@@ -780,7 +775,6 @@ TS
         assert_eq "" "$(reasons "$RR" "src/$t.test.ts")" "A5 real vitest $version $pool: src/$t.test.ts is complete"
       done
       assert_eq "worker_threads" "$(reasons "$RR" src/e.test.ts)" "A5 real vitest $version $pool: an eval Worker leaves its file partial"
-      assert_eq "child_process" "$(reasons "$RR" src/s.test.ts)" "A5 real vitest $version $pool: node under a shell leaves its file partial"
 
       # A5: two files share one Worker under isolate: false. The file that
       # starts it is complete, and the other is partial with shared worker.
