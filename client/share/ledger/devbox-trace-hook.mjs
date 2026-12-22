@@ -685,6 +685,11 @@ function noteTree(w, cur, abs, caller) {
 // innermost repository module. It takes a stack trace, so a path that names no
 // repository file never asks: a type check stats thousands under node_modules.
 function note(w, cur, kind, abs, caller) {
+  // The module cache of vitest holds the compiled text of repository modules,
+  // which the import graph records. MEASURED 2026-12-22: 1949 of 2035 test
+  // files read it, so any edit of pnpm-lock.yaml selected each of them. A
+  // cache that the config moves to another folder still counts.
+  if (/\/node_modules\/\.vitest-cache(\/|$)/.test(abs)) return;
   const c = classifyPath(cur.root, abs);
   if (c === null) return;
   // The git database of a workspace, the `.git` file of a worktree and

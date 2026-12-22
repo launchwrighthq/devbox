@@ -55,6 +55,8 @@ printf '{"x":1}\n' >"$PROJ/data/data.json"
 printf 'one\n' >"$PROJ/fixtures/one.txt"
 printf 'dep\n' >"$PROJ/node_modules/dep/index.txt"
 printf 'outside\n' >"$TMP/outside.txt"
+mkdir -p "$PROJ/node_modules/.vitest-cache"
+printf 'compiled\n' >"$PROJ/node_modules/.vitest-cache/0a1b"
 cat >"$PROJ/src/helper.mjs" <<'JS'
 import { readFileSync } from 'node:fs';
 export const data = JSON.parse(readFileSync('data/data.json', 'utf8'));
@@ -62,12 +64,13 @@ JS
 # The body of a test file: named ESM imports of fs, so the hook must reach the
 # bindings a module took when it loaded, and fs.promises.
 cat >"$PROJ/src/a.test.mjs" <<'JS'
-import { readdirSync, existsSync, openSync, closeSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, openSync, closeSync, statSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 export async function run() {
   readdirSync('fixtures');
   existsSync('missing.txt');
   statSync('node_modules/dep/index.txt');
+  readFileSync('node_modules/.vitest-cache/0a1b');
   closeSync(openSync('written.txt', 'w'));
   await fsp.readFile('fixtures/one.txt');
 }
@@ -113,6 +116,8 @@ assert_ok "a stat of a missing file counts, because the test depends on its abse
 assert_ok "fs.promises reads are traced" has_line "$T1" $'read\tsrc/a.test.mjs\tfixtures/one.txt'
 assert_ok "a read under node_modules is a setup line with the folder of its package" \
   has_line "$T1" $'setup\tsrc/a.test.mjs\tnode_modules/dep/'
+assert_fail "a read of the module cache of vitest names no installed package" \
+  has_line "$T1" $'setup\tsrc/a.test.mjs\tnode_modules/'
 assert_fail "a file opened only to write is no read" grep -qF 'written.txt' <<<"$T1"
 assert_fail "a path outside the repository is dropped" grep -qF 'outside' <<<"$T1"
 assert_fail "a read with no test file running is no line" grep -qP '^read\t-\t' <<<"$T1"

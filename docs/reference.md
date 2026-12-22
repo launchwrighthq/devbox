@@ -884,7 +884,8 @@ nearest pass of tests/test_a.py in step unit: branch main, run 0123456789abcdef.
   changed  src/a.py
 ```
 
-**Lock file edits.** The trace names the package of each read under `node_modules/`: the
+**Lock file edits.** A read of vitest's module cache, `node_modules/.vitest-cache/`, is no read of
+an installed package. The trace names the package of each read under `node_modules/`: the
 folder after the last `node_modules`, `@scope/name` for a scoped one, so a pnpm store path
 names its package too. A pytest trace names the distribution of each read under `.venv/`, as
 "Python distributions" below says. A complete gate keeps a gzip copy of each
