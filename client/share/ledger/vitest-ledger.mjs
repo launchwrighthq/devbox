@@ -214,11 +214,24 @@ function projectEntries(ctx, project) {
   return out;
 }
 
+// Whether every test file of a project gets a worker of its own, so no module
+// comes from the cache of an earlier file. The hook then saw each read of the
+// file itself. A module that wraps fs, such as a test guard in a setup file, is
+// the innermost frame of every read, and its module reads would give each test
+// file the reads of all others. vitest 2 and 3 hold the switch per pool. A
+// config that names it nowhere, or gives some files another pool, keeps them.
+function freshWorkers(project, ctx) {
+  const c = project?.config ?? ctx?.config;
+  if (!['forks', 'threads'].includes(c?.pool) || (c.poolMatchGlobs ?? []).length > 0) return false;
+  return c.isolate === true && (c.poolOptions?.[c.pool]?.isolate ?? true) === true;
+}
+
 // One test file at a time, with the lines of every project that ran it in one
 // set, so each line is written once and no set outlives its test file.
 function writeGraph(ctx, dir, runs) {
   const root = traceRoot(ctx?.config?.root ?? process.cwd());
   const moduleReads = readModuleReads(dir);
+  const none = new Map();
   const byFile = new Map();
   for (const [file, project] of runs) {
     if (typeof file !== 'string' || file === '') continue;
@@ -232,7 +245,8 @@ function writeGraph(ctx, dir, runs) {
     for (const project of projects) {
       const graph = viteOf(project ?? ctx)?.moduleGraph ?? viteOf(ctx)?.moduleGraph;
       for (const line of graphTraceLines({
-        root, testFile, entries: projectEntries(ctx, project), importedOf: importedOf(graph), moduleReads,
+        root, testFile, entries: projectEntries(ctx, project), importedOf: importedOf(graph),
+        moduleReads: freshWorkers(project, ctx) ? none : moduleReads,
       })) lines.add(line);
     }
     for (const line of lines) writer.add(line);

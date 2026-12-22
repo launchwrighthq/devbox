@@ -719,6 +719,21 @@ if [ -n "${DEVBOX_TEST_VITEST_INSTALLS-}" ]; then
         assert_ok "D1 real vitest $version $pool isolate false: src/$t.test.ts lists the data file its helper reads" \
           has_line "$RT" $'read\tsrc/'"$t"$'.test.ts\tdata/data.json'
       done
+      # A setup file that wraps fs is the innermost frame of every read. With a
+      # worker per test file, one file's read must not reach the others.
+      printf "import fs from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\nconst orig = fs.readFileSync;\nfs.readFileSync = (...a) => orig(...a);\nsyncBuiltinESMExports();\n" >"$R/src/guard.ts"
+      mkdir -p "$R/guarded" "$R/trace-own"
+      printf "import { test, expect } from 'vitest';\nimport { data } from '../src/helper';\ntest('x', () => { expect(data.x).toBe(1); });\n" >"$R/guarded/c.test.ts"
+      printf "import { test } from 'vitest';\ntest('x', () => {});\n" >"$R/guarded/d.test.ts"
+      printf "export default { test: { include: ['guarded/*.test.ts'], setupFiles: ['src/guard.ts'] } };\n" >"$R/own.config.mjs"
+      (cd "$R" && DEVBOX_TRACE_DIR="$R/trace-own" NODE_OPTIONS="--import=$HOOK" \
+        "$install/node_modules/.bin/vitest" run --pool="$pool" --config own.config.mjs \
+        --reporter=default --reporter="$TOOLS/vitest-ledger.mjs" >"$R/out" 2>&1)
+      rc=$?
+      assert_eq "0" "$rc" "real vitest $version $pool: the run behind an fs wrapper passes: $(grep -m1 -i error "$R/out")"
+      RO="$(traces "$R/trace-own")"
+      assert_ok "real vitest $version $pool isolated: a file has its own read through the wrapper" has_line "$RO" $'read\tguarded/c.test.ts\tdata/data.json'
+      assert_fail "real vitest $version $pool isolated: and no other file gets it" has_line "$RO" $'read\tguarded/d.test.ts\tdata/data.json'
 
       # A5: the handoff of section 5.7 under real vitest, one test file per case.
       R="$TMP/real-$version-$pool-handoff"
@@ -735,7 +750,7 @@ test('a Worker reads a data file, then the test terminates it', async () => {
   const w = new Worker(path.resolve('src/reader.mjs'), { workerData: { file: 'data/worker.txt', hold: true } });
   const m = await new Promise((ok, no) => w.once('message', ok).once('error', no));
   await w.terminate();
-  expect(m).toEqual({ leak: false });
+  expect(m).toEqual({ leak: false, fake: false });
 });
 TS
       cat >"$R/src/f.test.ts" <<'TS'

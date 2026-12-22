@@ -25,7 +25,8 @@
 // vitest-<pid>[-<thread id>].modules as `<kind>\t<module>\t<path>`. With
 // isolate: false a second test file gets the helper from the module cache, the
 // helper does not run again, and this hook sees no read for that file. The
-// reporter gives the module's reads to every test file whose graph holds it.
+// reporter gives the module's reads to every test file whose graph holds it,
+// unless each test file had a worker of its own.
 //
 // A worker_threads Worker or a node child that a test starts gets the test file
 // and a token in a copy of its environment (spec section 5.7). The hook loads
