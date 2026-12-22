@@ -311,9 +311,8 @@ function plainShellCommand(program, argv) {
 // test file partial, and selection then gave that suite nothing.
 //
 // A program under node_modules/ or .venv/ is inside the repository, so it
-// stays partial. esbuild's service binary is one: its build() reads entry
-// files of the repository inside the binary, where this hook sees nothing, and
-// a test file that called it would look complete with those reads missing.
+// stays partial. esbuild's service binary is the exception: its requests tell
+// whether it reads files (esbuildService below).
 function childMayRead(root, name, args) {
   let { program, cwd, words, argv, env } = childCommand(name, args);
   const inner = plainShellCommand(program, argv);
@@ -345,6 +344,46 @@ function childMayRead(root, name, args) {
     }
   }
   return false;
+}
+
+// esbuild's service binary takes its requests on stdin. `build` reads entry
+// files inside the binary, where this hook sees nothing. The commands below
+// carry their text in the request, and tsx, which loads a TypeScript config,
+// sends `transform` only. MEASURED on esbuild 0.18, 0.21, 0.25 and 0.28: a
+// packet is a length, an id whose low bit marks a response, and an object
+// whose first key is `command`. A packet of any other form may read.
+const ESBUILD_TEXT_ONLY = new Set(['transform', 'error', 'format-msgs', 'analyze-metafile']);
+const ESBUILD_COMMAND = Buffer.from('\x07\0\0\0command\x03');
+
+function esbuildMayRead(bytes) {
+  if (!(bytes instanceof Uint8Array)) return true;
+  const packet = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (packet.length < 9 || packet.readUInt32LE(0) !== packet.length - 4) return true;
+  if ((packet.readUInt32LE(4) & 1) === 1) return false;
+  const at = 13 + ESBUILD_COMMAND.length;
+  if (packet[8] !== 6 || packet.length < at + 4 || !packet.subarray(13, at).equals(ESBUILD_COMMAND)) return true;
+  return !ESBUILD_TEXT_ONLY.has(packet.toString('latin1', at + 4, at + 4 + packet.readUInt32LE(at)));
+}
+
+// The service of one child_process call, or null: its program, and the one
+// request of a synchronous call.
+function esbuildService(name, args) {
+  if (name !== 'spawn' && name !== 'execFileSync') return null;
+  const { program, argv } = childCommand(name, args);
+  if (program === null || path.basename(program) !== 'esbuild' || !argv.some((word) => word.startsWith('--service='))) return null;
+  return { program, input: (Array.isArray(args[1]) ? args[2] : args[1])?.input };
+}
+
+// The service of esbuild lives as long as its process, so each request counts
+// for the test file that runs when it goes out.
+function watchEsbuild(child, starter) {
+  const stdin = child?.stdin;
+  if (typeof stdin?.write !== 'function') return;
+  const write = stdin.write;
+  stdin.write = function (...args) {
+    if (esbuildMayRead(args[0])) quietly(() => writers().trace.write(formatTraceLine('partial', (current() ?? starter).owner, 'child_process')));
+    return Reflect.apply(write, this, args);
+  };
 }
 
 // A child is node when it is a fork, when its program is a node binary or a
@@ -598,6 +637,11 @@ function record(kind, target) {
   }
   if (kind === 'child') {
     if (!childMayRead(cur.root, target.name, target.args)) return undefined;
+    const service = esbuildService(target.name, target.args);
+    if (service !== null && (target.name === 'spawn' || !esbuildMayRead(service.input))) {
+      note(w, cur, 'read', service.program, null);
+      return { args: target.args, started: target.name === 'spawn' ? (child) => watchEsbuild(child, cur) : null };
+    }
     const started = target.name.endsWith('Sync') ? null : (child) => track(child, cur.owner, false);
     const node = nodeStart(target.name, target.args);
     if (node !== null) {
@@ -733,6 +777,20 @@ function resolveModule(specifier, context, nextResolve) {
   return found;
 }
 
+// A loader of another thread reads files this hook does not see. One whose
+// source stands in a data: URL and names no way to reach a module or a global
+// that reads only changes what node's own resolution returns.
+function loaderMayRead(specifier) {
+  const m = /^data:text\/javascript(;charset=utf-8)?,/i.exec(String(specifier));
+  if (m === null) return true;
+  try {
+    return /\b(?:import|require|process|globalThis|global|self|fetch|eval|Function|constructor|WebAssembly)\b|\\u/.test(decodeURIComponent(String(specifier).slice(m[0].length)));
+  } catch {
+    // A source that does not decode is not known, so its test file is partial.
+    return true;
+  }
+}
+
 // open reads unless its flags only write: `w` and `a` truncate or append, so
 // the file's old content is no input of the test.
 function openTarget(args) {
@@ -778,7 +836,7 @@ if (TRACE_DIR) {
     if (typeof nodeModule.registerHooks === 'function') nodeModule.registerHooks({ resolve: resolveModule });
     if (workerThreads.isMainThread) {
       wrap(process, 'dlopen', 'unseen', () => 'native addon');
-      wrap(nodeModule, 'register', 'unseen', () => 'module loader');
+      wrap(nodeModule, 'register', 'unseen', (args) => (loaderMayRead(args[0]) ? 'module loader' : undefined));
     }
     if (seesAll()) writers().trace.write(tokenLine('covered', handed.owner, handed.token));
   }

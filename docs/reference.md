@@ -997,7 +997,8 @@ is still partial when:
   clears `NODE_OPTIONS`, because no hook confirms there;
 - a node child gives no sign that the hook loaded, runs with an option that loads code the hook
   does not see, such as `--require`, `--loader` or `--env-file`, loads a native addon, or registers
-  a module loader, as `tsx` does;
+  a module loader of another thread with `module.register`, as `tsx` does before Node 22.15. A loader
+  in a `data:` URL that imports nothing marks nothing partial;
 - it starts another program, such as `bash` or `git`, that may read repository files;
 - under vitest's `isolate: false`, it may reach a live Worker or child that an earlier test file
   started, with the reason `shared worker`;
@@ -1012,8 +1013,9 @@ file of a suite partial, and selection gave that suite nothing.
 `sh -c` or `bash -c` of one plain command marks nothing partial either, because that command
 is judged alone. `execSync("git rev-parse --short HEAD")` starts one. A command string with any
 other character, such as `;`, `&&`, `|`, `$`, a quote, a glob or a redirection, stays partial. A
-program under `node_modules/` or `.venv/`, such as esbuild's service binary, stays partial,
-because it can read repository files where no trace sees them.
+program under `node_modules/` or `.venv/` stays partial, because it can read repository files where
+no trace sees them. esbuild's service binary is judged by each request: a `transform` carries its
+text and marks nothing partial, and a `build` makes the test file that sends it partial.
 
 A partial file runs whenever an input of its step changed since its last pass, or a lock file
 changed under a step that read under `node_modules/` or `.venv/`, whatever its own reads hold.

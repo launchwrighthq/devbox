@@ -204,9 +204,9 @@ assert_fail "section 5.4: deciding a child records no read of the paths it teste
 # because the words the hook splits are then not the words the shell runs: a
 # glob or a variable can name a repository file no word names. A quoted word is
 # read as the shell reads it, so one that names a repository file is partial.
-# esbuild's service binary under node_modules/ stays partial, with no word
-# that names a repository file: its build() reads entry files inside the
-# binary, where the hook sees nothing. A script there stays partial too.
+# esbuild's service binary under node_modules/ is judged by its requests: a
+# `transform` carries its text, and a `build` reads entry files inside the
+# binary, where the hook sees nothing. A script there stays partial.
 mkdir -p "$PROJ/node_modules/@esbuild/linux-x64/bin" "$PROJ/node_modules/.bin" "$PROJ/.git-common/refs/heads" "$PROJ/.github"
 cp "$(type -P true)" "$PROJ/node_modules/@esbuild/linux-x64/bin/esbuild"
 printf '#!/bin/sh\nexit 0\n' >"$PROJ/node_modules/.bin/tool"
@@ -218,9 +218,16 @@ printf 'on: push\n' >"$PROJ/.github/ci.yml"
 cat >"$TMP/shell-driver.mjs" <<'JS'
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 const [proj] = process.argv.slice(2);
 process.chdir(proj);
+// One esbuild packet: a length, the id, and an object with `command` first.
+const text = (s) => Buffer.concat([Buffer.from(Uint32Array.of(s.length).buffer), Buffer.from(s)]);
+const packet = (command, { id = 0, key = 'command', source = '' } = {}) => {
+  const body = Buffer.concat([Buffer.from(Uint32Array.of(id).buffer), Buffer.from([6, 2, 0, 0, 0]),
+    text(key), Buffer.from([3]), text(command), text('input'), Buffer.from([3]), text(source)]);
+  return Buffer.concat([Buffer.from(Uint32Array.of(body.length).buffer), body]);
+};
 const set = (file) => { globalThis.__vitest_worker__ = { filepath: path.join(proj, file), config: { root: proj } }; };
 const shell = (command) => {
   try {
@@ -251,6 +258,26 @@ set('src/sh-args.test.mjs');
 spawnSync('sh', ['-c', 'git rev-parse HEAD', 'data/data.json'], { stdio: 'ignore' });
 set('src/esbuild.test.mjs');
 spawnSync(esbuild, ['--service=0.0.0', '--ping'], { stdio: 'ignore' });
+const syncCall = (input) => {
+  try {
+    execFileSync(esbuild, ['--service=0.0.0'], { input, stdio: ['pipe', 'ignore', 'ignore'] });
+  } catch {
+    // The stand-in reads no stdin, so the write can fail with EPIPE.
+  }
+};
+set('src/esbuild-sync-transform.test.mjs');
+syncCall(packet('transform', { source: 'const command = "build"' }));
+set('src/esbuild-sync-build.test.mjs');
+syncCall(packet('build'));
+set('src/esbuild-odd.test.mjs');
+syncCall(packet('build', { key: 'comment' }));
+set('src/esbuild-transform.test.mjs');
+const service = spawn(esbuild, ['--service=0.0.0', '--ping'], { stdio: ['pipe', 'ignore', 'ignore'] });
+service.stdin.on('error', () => {});
+service.stdin.write(packet('transform', { source: 'text' }));
+service.stdin.write(packet('ok', { id: 1 }));
+set('src/esbuild-build.test.mjs');
+service.stdin.write(packet('build'));
 set('src/setup-script.test.mjs');
 spawnSync('node_modules/.bin/tool', [], { stdio: 'ignore' });
 set('src/git.test.mjs');
@@ -270,8 +297,16 @@ assert_fail "4.0.1 D3: sh -c, /bin/sh -c, bash -c and shell: true of one plain g
 for f in semicolon and quote glob variable file args; do
   assert_ok "4.0.1 D3: a shell command with $f stays partial" has_line "$TSH" $'partial\tsrc/sh-'"$f"$'.test.mjs\tchild_process'
 done
-assert_ok "4.0.1 D3a: a binary under node_modules/ stays partial, though no word names a repository file" \
+assert_ok "an esbuild service with an unknown request stays partial" \
   has_line "$TSH" $'partial\tsrc/esbuild.test.mjs\tchild_process'
+for f in transform sync-transform; do
+  assert_fail "an esbuild $f marks nothing partial" grep -qF $'partial\tsrc/esbuild-'"$f"$'.test.mjs' <<<"$TSH"
+  assert_ok "an esbuild $f records the program it ran" grep -qF $'setup\tsrc/esbuild-'"$f"$'.test.mjs\tnode_modules/' <<<"$TSH"
+done
+for f in build sync-build odd; do
+  assert_ok "an esbuild $f request makes the test file that sends it partial" \
+    has_line "$TSH" $'partial\tsrc/esbuild-'"$f"$'.test.mjs\tchild_process'
+done
 assert_fail "4.0.1 D3a: and gives its test file no setup line in place of the partial" \
   has_line "$TSH" $'setup\tsrc/esbuild.test.mjs'
 assert_ok "4.0.1 D3a: a script under node_modules/ stays partial" \
@@ -686,6 +721,42 @@ if pack="$(cd "$REPO" && npm pack --dry-run --json --ignore-scripts 2>/dev/null)
 else
   _fail "npm pack --dry-run lists the package" "npm pack --dry-run failed in $REPO"
 fi
+
+# ── a node child that registers a module loader ──────────────────────────────
+#
+# A loader runs in a thread of its own, where the hook sees no read. One in a
+# data: URL that names no import and no global that reads cannot read a file.
+cat >"$TMP/loader-child.mjs" <<'JS'
+import { register } from 'node:module';
+register(process.argv[2]);
+JS
+cat >"$TMP/loader-driver.mjs" <<'JS'
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+const [proj, child] = process.argv.slice(2);
+process.chdir(proj);
+const inline = (source) => `data:text/javascript,${encodeURIComponent(source)}`;
+const plain = 'export async function resolve(s, c, next) { return next(s, c); }';
+for (const [name, url] of Object.entries({
+  plain: inline(plain),
+  imports: inline(`import 'node:fs';\n${plain}`),
+  builtin: inline(`process.getBuiltinModule('fs');\n${plain}`),
+  coded: `data:text/javascript;base64,${Buffer.from(plain).toString('base64')}`,
+})) {
+  globalThis.__vitest_worker__ = { filepath: path.join(proj, `src/l-${name}.test.mjs`), config: { root: proj } };
+  const r = spawnSync(process.execPath, [child, url], { stdio: 'inherit' });
+  if (r.status !== 0) process.exit(1);
+}
+JS
+TR="$TMP/trace-loader"
+mkdir -p "$TR"
+out="$(DEVBOX_TRACE_DIR="$TR" NODE_OPTIONS="--import=$HOOK" node "$TMP/loader-driver.mjs" "$PROJ" "$TMP/loader-child.mjs" 2>&1)"; rc=$?
+assert_eq "0" "$rc" "the loader driver runs: $(head -3 <<<"$out")"
+TL="$(resolve "$(traces "$TR")")"
+assert_eq "" "$(reasons "$TL" src/l-plain.test.mjs)" "a loader in a data: URL that imports nothing marks nothing partial"
+for f in imports builtin coded; do
+  assert_eq "module loader" "$(reasons "$TL" "src/l-$f.test.mjs")" "a loader that can read files stays partial: $f"
+done
 
 # ── real vitest installs, when named ─────────────────────────────────────────
 
