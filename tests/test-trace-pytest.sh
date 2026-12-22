@@ -468,7 +468,7 @@ module _pytest/__init__.py ''
 module _pytest/outcomes.py 'def importorskip(name):' '    try:' '        return __import__(name)' '    except ImportError:' '        return None'
 module _pytest/loader.py 'import importlib.metadata' 'def scan():' '    return [ep for d in importlib.metadata.distributions() for ep in d.entry_points]' \
   'def load(name):' '    return __import__(name)'
-dist pytest 1.0 _pytest/__init__.py _pytest/outcomes.py _pytest/loader.py
+dist pytest 1.0 _pytest/__init__.py _pytest/outcomes.py _pytest/loader.py ../../../bin/pytest
 module plug.py 'import plugdep'; dist pytest_plug 1.0 plug.py
 module plugdep.py ''; dist plug.dep 1.0 plugdep.py
 module yamlish/__init__.py 'import lazy'; dist PyYamlish 1.0 yamlish/__init__.py
@@ -513,6 +513,10 @@ if with_site == "site":
     sys.path.insert(0, site)
 sys.path[:0] = [tools, os.path.join(proj, "tests")]
 if with_site == "site":
+    # `uv run pytest` starts pytest through its script, the __main__ module.
+    entry = type(sys)("entry_script")
+    entry.__file__ = os.path.join(proj, ".venv", "bin", "pytest")
+    sys.modules["entry_script"] = entry
     import _pytest.loader  # noqa: E402
     import _pytest.outcomes  # noqa: E402
 import devbox_ledger  # noqa: E402
@@ -539,7 +543,7 @@ DEVBOX_TRACE_DIR="$TMP/trace-dists" python3 "$TMP/dist-driver.py" "$TOOLS" "$D" 
 assert_eq "0" "$rc" "the distribution driver runs: $(tail -3 "$TMP/dists.err")"
 LD="$TMP/dists.lines"
 joined "$TMP/trace-dists" >"$LD"
-assert_eq "plug-dep/ pytest-plug/ pytest/" "$(dists "$LD" -)" "the session names pytest, a loaded plugin and what the plugin imports, and no scanned distribution"
+assert_eq "plug-dep/ pytest-plug/ pytest/" "$(dists "$LD" -)" "the session names pytest, also for its script in .venv/bin, a loaded plugin and what the plugin imports, and no scanned distribution"
 assert_eq "" "$(dists "$LD" tests/test_none.py)" "a test file that imports no library names no distribution"
 assert_eq "" "$(dists "$LD" tests/test_scan.py)" "a scan of every distribution's metadata counts for no distribution"
 assert_eq "" "$(dists "$LD" tests/test_list.py)" "a listing of the site folder counts for no distribution"

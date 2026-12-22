@@ -310,6 +310,10 @@ class SiteIndex:
     def __init__(self, site):
         self.files = {}
         self.folders = {}
+        # A script such as .venv/bin/pytest, by its absolute path. It is the
+        # __main__ module of `uv run pytest`, so with no owner it stood for
+        # every package, in the session and so in every test file.
+        self.scripts = {}
         for entry in sorted(os.listdir(site)):
             name = self.of_metadata(entry)
             if not entry.endswith(METADATA_FOLDERS[0]) or name is None:
@@ -323,7 +327,9 @@ class SiteIndex:
                 continue
             for row in rows:
                 path = row[1:].split('"', 1)[0] if row.startswith('"') else row.split(",", 1)[0]
-                if path and not path.startswith(".."):
+                if path.startswith(".."):
+                    self.scripts.setdefault(os.path.normpath(os.path.join(site, path)), set()).add(name)
+                elif path:
                     self.add(path, name)
 
     def add(self, path, name):
@@ -931,6 +937,11 @@ class Distributions:
             found = self.memo[full] = self.resolve(full)
         return found
 
+    def index(self, site):
+        if self.sites[site] is None:
+            self.sites[site] = SiteIndex(site)
+        return self.sites[site]
+
     def resolve(self, full):
         split = split_site(full)
         if split is not None and split[0] in self.sites:
@@ -939,11 +950,11 @@ class Distributions:
             # for the environment, and it changes with no lock file.
             if path in ("", "_virtualenv.py"):
                 return set()
-            if self.sites[site] is None:
-                self.sites[site] = SiteIndex(site)
-            owners = self.sites[site].owners(path)
-            if owners:
-                return {("dist", name) for name in owners}
+            owners = self.index(site).owners(path)
+        else:
+            owners = set().union(*(self.index(site).scripts.get(full, ()) for site in self.sites))
+        if owners:
+            return {("dist", name) for name in owners}
         return {("folder", self.tracer.setup_root(full))}
 
     def folders(self, nodes):

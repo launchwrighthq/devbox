@@ -831,7 +831,9 @@ _devbox_plan_pkg_name() {
 # (import ... from, import(), require()), `setup <string>` for each string of
 # a `globalSetup:` value, `bad globalSetup` for such a value with no string,
 # `coverage` for a `coverage:` key and `projects` for a `projects:` or
-# `workspace:` key. A match inside a comment counts, which only runs more.
+# `workspace:` key. A match inside a comment counts, which only runs more. A
+# relative import inside a quoted string is `quoted <specifier>`: a plugin can
+# hold the code of another module there, so it counts only when it names a file.
 # shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
 _DEVBOX_PLAN_JS_SCAN='
 BEGIN {
@@ -855,16 +857,28 @@ function setup_value(s,   i, c, L, d, n, j) {
   }
   return n
 }
-function flush(   s, m, q, pre) {
+function in_string(at,   i, c, open) {
+  i = at
+  while (i > 1 && substr(t, i - 1, 1) != "\n") i--
+  for (open = ""; i < at; i++) {
+    c = substr(t, i, 1)
+    if (c == "\\") i++
+    else if (open != "") { if (c == open) open = "" }
+    else if (c == "\"" || c == sq || c == "`") open = c
+  }
+  return open != ""
+}
+function flush(   s, m, q, pre, at) {
   if (f == "") return
   s = t
   while (match(s, re_imp)) {
+    at = length(t) - length(s) + RSTART
     pre = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
     m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
     if (pre ~ /[A-Za-z0-9_$.]/) continue
     q = m; sub("^[^\"" sq "]*" qc, "", q); q = substr(q, 1, length(q) - 1); sub(/[?#].*/, "", q)
     if (substr(m, 1, 3) == "URL") { if (q ~ /^\.\.?\//) print f "\turl\t" q }
-    else if (q ~ /^\.\.?\// || q ~ /^\//) print f "\tlocal\t" q
+    else if (q ~ /^\.\.?\// || q ~ /^\//) print f (in_string(at) ? "\tquoted\t" : "\tlocal\t") q
     else if (q !~ /^[A-Za-z][A-Za-z0-9+.-]*:/) print f "\tbare\t" q
   }
   s = t
@@ -1048,7 +1062,7 @@ _devbox_plan_vitest_main() {
           if [[ "$val" == /* ]] || ! r="$(_devbox_plan_resolve "$d" "$val")"; then
             printf 'the import %s of %s names no file of the checkout\n' "$val" "$f"; return 3
           fi ;;
-        url) r="$(_devbox_plan_resolve "$d" "$val")" || continue ;;
+        url|quoted) r="$(_devbox_plan_resolve "$d" "$val")" || continue ;;
         setup)
           r="$(_devbox_plan_resolve "$dir" "./$val")" || r="$(_devbox_plan_resolve "$d" "./$val")" || r=""
           if [ -z "$r" ]; then
@@ -1199,7 +1213,10 @@ _devbox_plan_lock_info() {
       _plan_info+="lock"$'\t'"$run"$'\t'"$fam"$'\t'"$p"$'\n'
       while IFS= read -r line; do
         case "$line" in
-          "name "*) _plan_info+="pkg"$'\t'"$run"$'\t'"${line#name }"$'\n'; changed[${line#name }]=1 ;;
+          "name "*)
+            _plan_info+="pkg"$'\t'"$run"$'\t'"${line#name }"$'\n'
+            # Node loads no Python distribution, so uv.lock says nothing about the main process.
+            [ "$fam" = python ] || changed[${line#name }]=1 ;;
         esac
       done <<<"$res"
     done < <(printf '%s\n' "${!oldl[@]}" "${!newl[@]}" | LC_ALL=C sort -u)

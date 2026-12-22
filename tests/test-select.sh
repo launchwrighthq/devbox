@@ -1179,6 +1179,39 @@ assert_eq "web=run" "$(actions)" "a config whose local import the client cannot 
 assert_ok "and the plan line says why" \
   contains "the client cannot read what the vitest main process loads: the import ./vitest.shared of web/vitest.config.ts names no file of the checkout" "$(reason_of web)"
 
+# MEASURED: a plugin of the main process wrote the code of a module as a string,
+# with an import of a file beside that module. The client took it for an import
+# of the plugin, so each lock file edit ran every vitest step in full.
+new_repo quoted
+add_step web runner=vitest dir=web/
+printf "import { code } from './plugin'\nexport default code\n" >web/vitest.config.ts
+printf 'import vp from "vite-plugin-quoted";\nexport const code = [vp, "() => import('"'./beside.tsx'"')", "import('"'./real'"')"];\n' >web/plugin.ts
+printf 'import "left-pad-fixture";\n' >web/real.ts
+lock_json 1.0.0 1.0.0
+uvlock() { printf 'version = 1\nrequires-python = ">=3.12"\n\n[[package]]\nname = "one"\nversion = "%s"\nsource = { registry = "https://pypi.org/simple" }\n' "$1" >uv.lock; }
+uvlock 1.0
+plan changed
+w_trace
+gate
+lock_json 1.0.1 1.0.1
+plan changed
+assert_eq "web=run" "$(actions)" "an import in a quoted string that names a file of the checkout still counts"
+assert_ok "and the plan line names its package" contains "loads: left-pad-fixture" "$(reason_of web)"
+rm web/real.ts
+plan changed
+w_trace
+gate
+lock_json 1.0.1 1.0.2
+plan changed
+assert_eq "web=carry" "$(actions)" "an import in a quoted string that names no file does not stop the selection"
+printf "import './gone'\n" >>web/plugin.ts
+plan changed
+w_trace
+gate
+uvlock 1.1
+plan changed
+assert_fail "a uv.lock edit never asks what the vitest main process loads" contains "main process" "$(reason_of web)"
+
 # MEASURED: the scan printed a `pkg` line for the package before it found that
 # the package exports no file, and that line joined the reason, so --plan
 # printed a stray line under the step's line.
