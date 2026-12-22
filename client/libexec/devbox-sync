@@ -51,7 +51,7 @@
 # gate runs. MEASURED: two release gates in a row ended with "files changed while it ran" on a
 # clean tree with an unmoved base, because a session's goal-spec state file there changed
 # between the gate's first and last hash, and neither pass could carry.
-# __pycache__/ is the laptop's own bytecode. MEASURED: 44 such files of one worktree entered
+# __pycache__/ is the laptop's own bytecode. MEASURED: such files of one worktree entered
 # the file list, so an identical tree in a second worktree carried no step that listed a folder.
 # Every rule but /.git-common/ is perishable (`p`): it holds only outside a folder that
 # `--delete` removes. A protect or exclude rule also guards a path from `--delete`, so
