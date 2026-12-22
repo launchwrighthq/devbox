@@ -362,7 +362,7 @@ confirmed() {
   [ -n "$tok" ] && [ "$(wc -l <<<"$tok")" = 1 ] && has_line "$1" "covered"$'\t'"$2"$'\t'"$tok"
 }
 
-for f in worker worker2 eval share noopts fork node path-node script sh-node grand npx sa sb sc sd sg sh; do
+for f in worker worker2 eval share noopts proxy fork node path-node script sh-node grand npx sa sb sc sd sg sh; do
   printf '%s\n' "$f" >"$PROJ/data/$f.txt"
 done
 # The Worker script: it reads the file it is given, tells the parent whether a
@@ -372,7 +372,7 @@ import { readFileSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
 readFileSync(workerData.file);
 const leak = ['DEVBOX_TRACE_OWNER', 'DEVBOX_TRACE_TOKEN', 'DEVBOX_TRACE_PARENT'].some((k) => k in process.env);
-parentPort.postMessage({ leak });
+parentPort.postMessage({ leak, fake: 'DEVBOX_TEST_FAKE' in process.env });
 if (workerData.hold) setInterval(() => {}, 1000);
 JS
 # The node child: it reads its argument, exits 3 when a handoff variable is
@@ -455,6 +455,14 @@ if (mode === 'handoff') {
   set('src/w-noopts.test.mjs');
   r = await start({ workerData: { file: 'data/noopts.txt' }, env: bare });
   await r.exited;
+  // Node starts a Worker with the environment of the thread, not with a proxy at process.env.
+  set('src/w-proxy.test.mjs');
+  const real = process.env;
+  process.env = new Proxy({ DEVBOX_TEST_FAKE: 'x' }, {});
+  r = await start({ workerData: { file: 'data/proxy.txt' } });
+  process.env = real;
+  say(`leak w-proxy ${r.m.leak || r.m.fake}`);
+  await r.exited;
   set('src/c-fork.test.mjs');
   say(`status c-fork ${await new Promise((ok) => fork(path.join(proj, 'src/child.mjs'), ['data/fork.txt']).on('exit', ok))}`);
   set('src/c-node.test.mjs');
@@ -511,7 +519,7 @@ TH="$(traces "$TR")"
 RH="$(resolve "$TH")"
 assert_eq "" "$(grep -v '^status .* 0$\|^leak .* false$' <<<"$out")" \
   "section 5.7: every Worker and child ran, and none of them nor the parent kept a handoff variable"
-for c in w-term:worker w-empty:worker2; do
+for c in w-term:worker w-empty:worker2 w-proxy:proxy; do
   f="src/${c%%:*}.test.mjs"
   assert_ok "A1 ${c%%:*}: the Worker's read of a fixture file is under the test file that started it" \
     has_line "$TH" $'read\t'"$f"$'\tdata/'"${c#*:}"'.txt'

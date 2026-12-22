@@ -53,6 +53,9 @@ import { randomBytes } from 'node:crypto';
 import { TraceWriter, classifyPath, formatTraceLine, traceFileName, traceRoot, validUnit } from './ledger-core.mjs';
 
 const TRACE_DIR = process.env.DEVBOX_TRACE_DIR;
+// The environment of this thread, also after a program puts a proxy at
+// process.env. Node starts a Worker with this one, and a child with process.env.
+const THREAD_ENV = process.env;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LOAD_HOOK = `--import="${fileURLToPath(import.meta.url)}"`;
 
@@ -181,7 +184,7 @@ function callerModule(root) {
   let sites;
   try {
     Error.prepareStackTrace = (_, callSites) => callSites;
-    Error.stackTraceLimit = 25;
+    Error.stackTraceLimit = 28;
     const holder = {};
     Error.captureStackTrace(holder, callerModule);
     sites = holder.stack;
@@ -590,7 +593,7 @@ function record(kind, target) {
     }
     const token = newToken();
     w.trace.write(tokenLine('partial', cur.owner, 'worker_threads', token));
-    return { args: [file, { ...options, env: handoffEnv(options.env, cur, token, false) }, ...rest], started };
+    return { args: [file, { ...options, env: handoffEnv(options.env ?? THREAD_ENV, cur, token, false) }, ...rest], started };
   }
   if (kind === 'child') {
     if (!childMayRead(cur.root, target.name, target.args)) return undefined;
@@ -611,14 +614,15 @@ function record(kind, target) {
   }
   const abs = toAbs(target);
   if (abs === null) return;
-  const mod = callerModule(cur.root);
-  if (kind === 'copy') noteTree(w, cur, abs, mod);
-  else note(w, cur, kind, abs, mod);
+  let mod;
+  const caller = () => (mod === undefined ? (mod = callerModule(cur.root)) : mod);
+  if (kind === 'copy') noteTree(w, cur, abs, caller);
+  else note(w, cur, kind, abs, caller);
 }
 
 // Every file and folder a recursive copy of abs reads, down to a setup output.
-function noteTree(w, cur, abs, mod) {
-  note(w, cur, 'read', abs, mod);
+function noteTree(w, cur, abs, caller) {
+  note(w, cur, 'read', abs, caller);
   const c = classifyPath(cur.root, abs);
   if (c === null || c.kind !== 'read' || /^\.git(-common)?(\/|$)/.test(c.rel)) return;
   let entries;
@@ -628,13 +632,14 @@ function noteTree(w, cur, abs, mod) {
     // A file, or a path that is not there: the read above names it.
     return;
   }
-  note(w, cur, 'list', abs, mod);
-  for (const entry of entries) noteTree(w, cur, path.join(abs, entry), mod);
+  note(w, cur, 'list', abs, caller);
+  for (const entry of entries) noteTree(w, cur, path.join(abs, entry), caller);
 }
 
-// The trace line of one read or listing of the path abs, whose innermost
-// repository module is mod.
-function note(w, cur, kind, abs, mod) {
+// The trace line of one read or listing of the path abs. caller gives its
+// innermost repository module. It takes a stack trace, so a path that names no
+// repository file never asks: a type check stats thousands under node_modules.
+function note(w, cur, kind, abs, caller) {
   const c = classifyPath(cur.root, abs);
   if (c === null) return;
   // The git database of a workspace, the `.git` file of a worktree and
@@ -655,6 +660,7 @@ function note(w, cur, kind, abs, mod) {
     return;
   }
   w.trace.write(line);
+  const mod = caller === null ? null : caller();
   if (mod !== null && mod !== cur.owner) {
     const modLine = formatTraceLine(kind, mod, c.rel);
     if (modLine !== null) w.modules.write(modLine);

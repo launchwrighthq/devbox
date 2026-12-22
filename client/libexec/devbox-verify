@@ -776,7 +776,7 @@ STEPS_SYNC_ROUNDS=3
 # syncs again. A tree that never settles runs as synced, and keeps no result.
 steps_sync() {
   local round=0 same files
-  : >"${STEPS_DIR:+$STEPS_DIR/}stamp" 2>/dev/null || true
+  [ -z "${STEPS_DIR:-}" ] || : >"$STEPS_DIR/stamp"
   devbox_sync
   [ "$STEPS_ACTIVE" = 1 ] && [ "$STEPS_NO_MANIFEST" = 0 ] || return 0
   while :; do
