@@ -22,6 +22,11 @@ secretFiles = [
   { pattern = "pgpassword", hint = "Prove the file exists with test -s, never print it." },
 ]
 
+# The projects that pin the devbox client sit beside this repository's parent folder, and a
+# release bumps each pin. The default, "../*", reached only this folder's siblings.
+[harness.workspace]
+repos = [ "../../*" ]
+
 # devbox's own hook scripts before agent-harness. An older worktree keeps a settings file that
 # calls them, so each path runs the harness hook that replaced it.
 [harness.legacyHooks]
