@@ -1,6 +1,6 @@
 {
   "name": "@launchwrighthq/devbox-client",
-  "version": "4.15.0",
+  "version": "4.16.0",
   "description": "Run a project's verify gate in a workspace on a remote host.",
   "//": [
     "This manifest sits at the REPO ROOT, not in packaging/npm/, because npm resolves",
