@@ -151,6 +151,7 @@ The gate itself is `.devbox/steps` beside this file. A `.devbox/config.env` with
 | `DEVBOX_SETUP_INPUTS` | no | files, such as lock files, whose content decides whether `DEVBOX_SETUP` runs again |
 | `DEVBOX_SHARED_INPUTS` | no | files every step reads; a change to one runs every step |
 | `DEVBOX_LOCAL_GATE` | no | with no `.devbox.env`: `ci` (the default since 4.0) runs the gate on this machine only with `CI` set or `--local`, `always` runs it here, `never` exits 2 |
+| `DEVBOX_GIT_OBJECTS` | no | `none` (the default since 4.16) sends no git object to a workspace, so `git ls-files` and `git rev-parse HEAD` work there; `head` sends the current commit and its tree, for `git status` and `git rev-parse HEAD:<dir>`; no value sends the history |
 | `DEVBOX_ENVIRONMENT` | no | a command that runs in the same shell before every other command |
 | `DEVBOX_PROVISION` | no | a command that RunPod runs as root before setup |
 | `DEVBOX_REQUIRES` | no | what the workspace image must carry |
@@ -316,7 +317,8 @@ Every gate writes a record under `<git common dir>/devbox/records/`. It gives ea
 the step whose plan names it, else to the step whose `dir=` is the closest folder above it, a
 step without `dir=` counting as the checkout root. `devbox result` prints the newest;
 `--failed-steps`, `--failed-files` and `--json` give a landing tool what it needs, and
-`devbox probe <rev>` runs the failed test files at another revision.
+`devbox probe <rev>` runs the failed test files at another revision. A red verdict comes after one
+`devbox: failed <step> <path> <seconds>s` line per failed test file.
 `devbox probe --record <files...>` runs the named failed files in the current checkout, and
 prints the `verify: failures {json}` line of a gate as its last stdout line when one fails. A new `devbox verify`
 cancels the older gate of the same worktree, which exits 14; `devbox cancel` does the same by

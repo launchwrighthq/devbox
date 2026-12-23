@@ -385,7 +385,11 @@ every option is one word of rsync's option characters, and only when the destina
 linked worktree needs.
 
 Of the git dir, the client sends git's own entries alone: `HEAD`, `config`, `config.worktree`,
-`packed-refs`, `shallow`, `objects/`, `refs/`, `reftable/`, `info/` and `modules/`. A main
+`packed-refs`, `shallow`, `refs/`, `reftable/`, `info/` and `modules/`, and `objects/` empty,
+a submodule's too. No git object travels, because the objects are the history, and one
+project's history was many GB on the first gate of each new worktree. A project that sets
+`DEVBOX_GIT_OBJECTS=head` gets one pack of the current commit, which a second push sends
+beside the first, and which the first push protects by name on the receiver. A main
 checkout adds `.git/index` and the `.git/sharedindex.*` files of a split index, and a linked
 worktree adds its own `worktrees/<name>/` folder. Other tools write
 into the git dir too, such as an agent tool's gate logs and another tool's worktree archive,

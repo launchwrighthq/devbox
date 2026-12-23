@@ -370,6 +370,7 @@ guard per value and why doctor once read values that disagreed with `source`.
 | `DEVBOX_VITEST_MAIN_FILES` | no | patterns of the files that the main vitest process of every vitest step loads by a path the config computes, such as `**/tests/vitest.plugins.mts`; the client reads them as it reads the config (see "Lock file edits" below). Unset, no extra files |
 | `DEVBOX_DIGEST_RULES` | no | which fields of a JSON or TOML file a test can see, such as `package.json:+scripts`; see "Digest rules" below. Unset, the default rules of `package.json` and `pyproject.toml` |
 | `DEVBOX_LOCAL_GATE` | no | with no `.devbox.env`: `ci`, the default since 4.0, runs the gate on this machine only with `CI` set or `--local`, `always` runs it here, the default before 4.0, `never` exits 2 |
+| `DEVBOX_GIT_OBJECTS` | no | the git objects a workspace receives: `none`, the default since 4.16, sends none, so `git ls-files` and `git rev-parse HEAD` work and a command that reads an object fails; `head` sends one pack of the current commit and its tree, for `git status`, `git diff`, `git archive HEAD` and `git rev-parse HEAD:<dir>`. No value sends the history. See "Git in a workspace" below |
 | `DEVBOX_ENVIRONMENT` | no | a command run in the same shell before every other one, to export test-service settings |
 | `DEVBOX_PROVISION` | no | a command RunPod runs as root before setup, to install system packages |
 | `DEVBOX_REQUIRES` | no | what the image must carry; see below |
@@ -517,8 +518,18 @@ skip a setup the lock files say must run, an exported `DEVBOX_SETUP_OUTPUTS` wou
 restore a setup key without the outputs, an exported `DEVBOX_VITEST_MAIN_FILES` would select by
 trace a step whose main process loads a changed package, an exported `DEVBOX_DIGEST_RULES` would
 carry a test over an edit that the project counts, and an exported
-`DEVBOX_LOCAL_GATE` would run a gate on a laptop the project refused. `DEVBOX_RERUN` may also
+`DEVBOX_LOCAL_GATE` would run a gate on a laptop the project refused. `DEVBOX_GIT_OBJECTS` comes
+from the committed file alone too. `DEVBOX_RERUN` may also
 come from the environment, which wins over the file.
+
+**Git in a workspace.** A workspace gets git's index, `HEAD`, the refs and the config of the
+checkout, and an empty `objects/` folder, so git there knows the branch, the commit and the
+tracked files. It gets no history: release 4.15 and earlier sent every git object, which for one
+project was many GB on the first gate of each new worktree. With `DEVBOX_GIT_OBJECTS=head` the
+client builds one pack of the current commit and its tree, once per commit, in `<git common
+dir>/devbox/git-objects/`, and sends it. `git log` past the current commit fails in either case.
+A test that reads the history of the project's own commits, such as a check of every commit's
+author, belongs in the land step or in CI, where the history is.
 
 ### Services
 
@@ -1199,6 +1210,11 @@ A step that reads
 pass while a test file of it failed makes the verdict red, as
 `devbox: red (test passed with 2 failed files)`. `--failed-steps` names that step, and
 `devbox verify` exits 1.
+
+Each failed test file of the record has one line before the verdict, `devbox: failed <step>
+<path> <seconds>s`, with `-` for a file whose seconds the record lacks. A test file whose every
+test skipped ended, so it has no line in the record and is never read as still running; a
+resume runs it again.
 
 After a red verdict, `devbox verify` prints one more line on stdout, for a landing script:
 
