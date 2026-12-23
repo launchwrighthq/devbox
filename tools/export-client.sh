@@ -196,7 +196,11 @@ grep -qxF "  DEVBOX_WORKFLOW_MAJOR: \"$major\"" "$target/.github/workflows/gate.
   || die "gate.yml carries no DEVBOX_WORKFLOW_MAJOR line for major $major"
 cp "$ROOT/packaging/client/LICENSE" "$target/LICENSE"
 cp "$ROOT/packaging/client/gitignore" "$target/.gitignore"
-cp "$ROOT/tests/lib.sh" "$ROOT/tests/gate-stub-hold.sh" "$ROOT/tests/run-tests.sh" "$target/tests/"
+# The helpers the exported tests read. test-verify-learn.sh copies the step
+# runner stub, and the export once left it out: 17 of that file's checks failed
+# in the client tree, and passed in this repository.
+cp "$ROOT/tests/lib.sh" "$ROOT/tests/gate-stub-hold.sh" "$ROOT/tests/step-runner-stub.sh" \
+  "$ROOT/tests/run-tests.sh" "$target/tests/"
 for t in "${TESTS[@]}"; do
   cp "$ROOT/tests/$t" "$target/tests/"
 done
