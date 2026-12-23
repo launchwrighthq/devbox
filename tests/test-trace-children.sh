@@ -207,7 +207,8 @@ await at('p-execve', () => execFileSync('node', ['src/act.mjs', 'execve']));
 JS
 
 mkdir "$TMP/trace"
-out="$(DEVBOX_TRACE_DIR="$TMP/trace" NODE_OPTIONS="--import=\"$HOOK\"" node "$TMP/driver.mjs" "$P" "$TMP/runner" 2>&1)"
+# Node 24 warns with DEP0190 about the arguments of the shell-option case.
+out="$(DEVBOX_TRACE_DIR="$TMP/trace" NODE_OPTIONS="--import=\"$HOOK\"" node --disable-warning=DEP0190 "$TMP/driver.mjs" "$P" "$TMP/runner" 2>&1)"
 rc=$?
 assert_eq "0 " "$rc $out" "the driver runs every case"
 # The rule of devbox-steps: a token that a covered line confirms drops its
